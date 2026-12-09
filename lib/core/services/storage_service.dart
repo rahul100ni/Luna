@@ -1,4 +1,6 @@
 ﻿import 'dart:convert';
+import 'dart:io';
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as path;
 import 'package:sqflite/sqflite.dart';
@@ -9,16 +11,125 @@ import '../models/log_entry.dart';
 import '../models/period_entry.dart';
 import '../models/luna_memory_entry.dart';
 
+class AccountContainerInfo {
+  final String scope;
+  final String? uid;
+  final String? email;
+  final String? displayName;
+  final DateTime? lastActiveAt;
+  final DateTime? lastBackedUpAt;
+
+  const AccountContainerInfo({
+    required this.scope,
+    this.uid,
+    this.email,
+    this.displayName,
+    this.lastActiveAt,
+    this.lastBackedUpAt,
+  });
+
+  bool get isGuest => scope == StorageService.guestScope;
+
+  Map<String, dynamic> toMap() => {
+        'scope': scope,
+        'uid': uid,
+        'email': email,
+        'displayName': displayName,
+        'lastActiveAt': lastActiveAt?.toIso8601String(),
+        'lastBackedUpAt': lastBackedUpAt?.toIso8601String(),
+      };
+
+  factory AccountContainerInfo.fromMap(Map<String, dynamic> map) =>
+      AccountContainerInfo(
+        scope: map['scope'] as String? ?? StorageService.guestScope,
+        uid: map['uid'] as String?,
+        email: map['email'] as String?,
+        displayName: map['displayName'] as String?,
+        lastActiveAt: map['lastActiveAt'] != null
+            ? DateTime.tryParse(map['lastActiveAt'] as String)
+            : null,
+        lastBackedUpAt: map['lastBackedUpAt'] != null
+            ? DateTime.tryParse(map['lastBackedUpAt'] as String)
+            : null,
+      );
+}
+
 class StorageService {
+  static const String guestScope = 'guest';
+  static const String _activeScopePrefsKey = 'luna_active_account_scope';
+  static const String _accountRegistryPrefsKey = 'luna_account_registry_v1';
+  static const Set<String> _accountScopedKeys = {
+    'user_profile',
+    'onboarding_complete',
+    'diet_preference',
+    'cycle_length_unknown',
+    'period_length_unknown',
+    'last_chat_session',
+    'legacy_starts_migrated',
+    'sync_meta_v1',
+    'cloud_sync_dirty',
+    'cloud_sync_id',
+    'last_cloud_sync_time',
+    'notif_daily_checkin',
+    'notif_period_soon',
+    'notif_phase_change',
+    'notif_pms',
+    'notif_daily_hour',
+    'notif_daily_minute',
+    'cycle_refinement_count',
+    'last_refined_cycle_length',
+    'google_vault_enabled',
+    'google_vault_uid',
+    'google_vault_email',
+    'google_vault_sync_status',
+    'google_vault_last_error',
+    'google_vault_last_verified_at',
+  };
+
   static Database? _db;
   static SharedPreferences? _prefs;
+  static String _activeScope = guestScope;
   static final ValueNotifier<int> chatSessionVersion = ValueNotifier<int>(0);
+  static final ValueNotifier<String> activeScopeNotifier =
+      ValueNotifier<String>(guestScope);
+  static bool get isInitialized => _prefs != null && _db != null;
+  static String get activeScope => _activeScope;
   static Database get _database =>
       _db ?? (throw StateError('Local storage is unavailable.'));
+
+  static String uidScope(String uid) => 'uid:${uid.trim()}';
+
+  static String _scopeSlug(String scope) {
+    if (scope == guestScope || scope.trim().isEmpty) return guestScope;
+    return sha256.convert(utf8.encode(scope)).toString().substring(0, 16);
+  }
+
+  static String _dbFilenameForScope(String scope) {
+    if (scope == guestScope) return 'luna.db';
+    return 'luna_acct_${_scopeSlug(scope)}.db';
+  }
+
+  static String _prefPrefixForScope(String scope) {
+    if (scope == guestScope) return '';
+    return 'acct_${_scopeSlug(scope)}__';
+  }
+
+  static bool _isScopedKey(String key) =>
+      _accountScopedKeys.contains(key) ||
+      key.startsWith('cloud_sync_base_v1_') ||
+      key.startsWith('cloud_sync_base_v2_');
+
+  static String _k(String baseKey, [String? scopeOverride]) {
+    final scope = scopeOverride ?? _activeScope;
+    if (scope == guestScope || !_isScopedKey(baseKey)) return baseKey;
+    return '${_prefPrefixForScope(scope)}$baseKey';
+  }
 
   @visibleForTesting
   static Future<void> closeForTest() async {
     _lastSyncMicros = 0;
+    _activeScope = guestScope;
+    activeScopeNotifier.value = guestScope;
     final db = _db;
     _db = null;
     if (db != null && db.isOpen) {
@@ -26,41 +137,69 @@ class StorageService {
     }
   }
 
-  static Future<void> init() async {
-    _prefs = await SharedPreferences.getInstance();
-    try {
-      final dbPath = path.join(await getDatabasesPath(), 'luna.db');
-      _db = await openDatabase(
-        dbPath,
-        version: 5,
-        onCreate: (db, version) async {
+  static Future<Database> _openDatabaseForScope(String scope) async {
+    final dbPath = path.join(await getDatabasesPath(), _dbFilenameForScope(scope));
+    return openDatabase(
+      dbPath,
+      version: 5,
+      onCreate: (db, version) async {
+        await db.execute('''
+          CREATE TABLE log_entries (
+            id TEXT PRIMARY KEY,
+            date TEXT NOT NULL,
+            mood INTEGER,
+            energyLevel INTEGER,
+            sleepQuality INTEGER,
+            flow INTEGER,
+            cramps INTEGER,
+            symptoms TEXT,
+            notes TEXT,
+            periodStarted INTEGER DEFAULT 0
+          )
+        ''');
+        await db.execute('''
+          CREATE TABLE period_history (
+            id TEXT PRIMARY KEY,
+            start_date TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT 'logged',
+            end_date TEXT,
+            bleed_duration_days INTEGER,
+            is_user_specified_duration INTEGER DEFAULT 0,
+            actual_cycle_length INTEGER
+          )
+        ''');
+        await db.execute('''
+          CREATE TABLE luna_memories (
+            id TEXT PRIMARY KEY,
+            category TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            last_surfaced TEXT
+          )
+        ''');
+      },
+      onUpgrade: (db, oldVersion, newVersion) async {
+        if (oldVersion < 2) {
+          final logCols = await db.rawQuery('PRAGMA table_info(log_entries)');
+          final logNames = logCols.map((row) => row['name']).toSet();
+          if (!logNames.contains('sleepQuality')) {
+            await db.execute(
+              'ALTER TABLE log_entries ADD COLUMN sleepQuality INTEGER',
+            );
+          }
+        }
+        if (oldVersion < 3) {
           await db.execute('''
-            CREATE TABLE log_entries (
-              id TEXT PRIMARY KEY,
-              date TEXT NOT NULL,
-              mood INTEGER,
-              energyLevel INTEGER,
-              sleepQuality INTEGER,
-              flow INTEGER,
-              cramps INTEGER,
-              symptoms TEXT,
-              notes TEXT,
-              periodStarted INTEGER DEFAULT 0
-            )
-          ''');
-          await db.execute('''
-            CREATE TABLE period_history (
+            CREATE TABLE IF NOT EXISTS period_history (
               id TEXT PRIMARY KEY,
               start_date TEXT NOT NULL,
-              source TEXT NOT NULL DEFAULT 'logged',
-              end_date TEXT,
-              bleed_duration_days INTEGER,
-              is_user_specified_duration INTEGER DEFAULT 0,
-              actual_cycle_length INTEGER
+              source TEXT NOT NULL DEFAULT 'logged'
             )
           ''');
+        }
+        if (oldVersion < 4) {
           await db.execute('''
-            CREATE TABLE luna_memories (
+            CREATE TABLE IF NOT EXISTS luna_memories (
               id TEXT PRIMARY KEY,
               category TEXT NOT NULL,
               content TEXT NOT NULL,
@@ -68,54 +207,58 @@ class StorageService {
               last_surfaced TEXT
             )
           ''');
-        },
-        onUpgrade: (db, oldVersion, newVersion) async {
-          if (oldVersion < 2) {
-            final logCols = await db.rawQuery('PRAGMA table_info(log_entries)');
-            final logNames = logCols.map((row) => row['name']).toSet();
-            if (!logNames.contains('sleepQuality')) {
-              await db.execute(
-                'ALTER TABLE log_entries ADD COLUMN sleepQuality INTEGER',
-              );
+        }
+        if (oldVersion < 5) {
+          final columns = await db.rawQuery('PRAGMA table_info(period_history)');
+          final names = columns.map((row) => row['name']).toSet();
+          for (final column in [
+            'end_date TEXT',
+            'bleed_duration_days INTEGER',
+            'is_user_specified_duration INTEGER DEFAULT 0',
+            'actual_cycle_length INTEGER',
+          ]) {
+            if (!names.contains(column.split(' ').first)) {
+              await db.execute('ALTER TABLE period_history ADD COLUMN $column');
             }
           }
-          if (oldVersion < 3) {
-            await db.execute('''
-              CREATE TABLE IF NOT EXISTS period_history (
-                id TEXT PRIMARY KEY,
-                start_date TEXT NOT NULL,
-                source TEXT NOT NULL DEFAULT 'logged'
-              )
-            ''');
-          }
-          if (oldVersion < 4) {
-            await db.execute('''
-              CREATE TABLE IF NOT EXISTS luna_memories (
-                id TEXT PRIMARY KEY,
-                category TEXT NOT NULL,
-                content TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                last_surfaced TEXT
-              )
-            ''');
-          }
-          if (oldVersion < 5) {
-            final columns = await db.rawQuery('PRAGMA table_info(period_history)');
-            final names = columns.map((row) => row['name']).toSet();
-            for (final column in ['end_date TEXT', 'bleed_duration_days INTEGER',
-                'is_user_specified_duration INTEGER DEFAULT 0', 'actual_cycle_length INTEGER']) {
-              if (!names.contains(column.split(' ').first)) {
-                await db.execute('ALTER TABLE period_history ADD COLUMN $column');
-              }
-            }
-          }
-        },
-      );
-      await _ensureNullableLogColumns(_database);
-      await _finishPendingRestore();
-      await migrateLegacyPeriodStarts();
-      await _consolidateDuplicatePeriodStarts(_database);
-      await _consolidateDuplicateDailyLogs(_database);
+        }
+      },
+    );
+  }
+
+  static Future<void> _activateScope(String scope) async {
+    _activeScope = scope.trim().isEmpty ? guestScope : scope.trim();
+    activeScopeNotifier.value = _activeScope;
+    await _prefs?.setString(_activeScopePrefsKey, _activeScope);
+    final prevDb = _db;
+    final targetPath = path.join(
+      await getDatabasesPath(),
+      _dbFilenameForScope(_activeScope),
+    );
+    if (prevDb != null && prevDb.isOpen && path.equals(prevDb.path, targetPath)) {
+      // Reuse the open database instance for this exact path rather than closing it
+      // under callers (or tests) holding the same Database reference.
+      _db = prevDb;
+    } else {
+      _db = null;
+      if (prevDb != null && prevDb.isOpen) {
+        await prevDb.close();
+      }
+      _db = await _openDatabaseForScope(_activeScope);
+    }
+    await _ensureNullableLogColumns(_database);
+    await _finishPendingRestore();
+    await migrateLegacyPeriodStarts();
+    await _consolidateDuplicatePeriodStarts(_database);
+    await _consolidateDuplicateDailyLogs(_database);
+    await _updateCycleGaps(_database);
+  }
+
+  static Future<void> init({String? scope}) async {
+    _prefs = await SharedPreferences.getInstance();
+    try {
+      final resolvedScope = scope ?? (_prefs?.getString(_activeScopePrefsKey) ?? guestScope);
+      await _activateScope(resolvedScope);
     } catch (e) {
       _db = null;
       rethrow;
@@ -187,12 +330,12 @@ class StorageService {
 
   // â”€â”€ User Profile â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   static Future<void> saveProfile(UserProfile profile) async {
-    await _prefs?.setString('user_profile', jsonEncode(profile.toMap()));
+    await _prefs?.setString(_k('user_profile'), jsonEncode(profile.toMap()));
     await _recordProfileMutation();
   }
 
   static UserProfile? getProfile() {
-    final json = _prefs?.getString('user_profile');
+    final json = _prefs?.getString(_k('user_profile'));
     if (json == null) return null;
     try {
       return UserProfile.fromMap(jsonDecode(json) as Map<String, dynamic>);
@@ -202,7 +345,7 @@ class StorageService {
   }
 
   static Future<void> clearProfile() async {
-    await _prefs?.remove('user_profile');
+    await _prefs?.remove(_k('user_profile'));
   }
 
   // ── Log Entries ───────────────────────────────────────────────────────────
@@ -485,16 +628,85 @@ class StorageService {
     }
   }
 
-  // â”€â”€ Clear All Data (full reset to factory) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+  // â”€â”€ Clear All Data (full reset of ACTIVE account container only) â”€â”€â”€â”€â”€
   static Future<void> clearAllData() async {
+    final wipedScope = _activeScope;
     await _database.transaction((txn) async {
       await txn.execute('DROP TABLE IF EXISTS pending_restore');
       for (final table in ['log_entries', 'period_history', 'luna_memories']) {
         await txn.delete(table);
       }
     });
-    await _prefs!.clear();
+    await _clearScopedPreferencesOnly(wipedScope);
+    if (wipedScope != guestScope) {
+      await _removeRegistryEntry(wipedScope);
+      final oldDb = _db;
+      _db = null;
+      if (oldDb != null && oldDb.isOpen) {
+        await oldDb.close();
+      }
+      await _deleteDatabaseFile(wipedScope);
+      await _activateScope(guestScope);
+    } else {
+      await _prefs?.remove('slot_spins_$_todayKey');
+      await invalidateDailyAiCaches();
+    }
     chatSessionVersion.value++;
+  }
+
+  static Future<void> _clearScopedPreferencesOnly(String scope) async {
+    final prefs = _prefs;
+    if (prefs == null) return;
+    if (scope == guestScope) {
+      for (final baseKey in _accountScopedKeys) {
+        await prefs.remove(baseKey);
+      }
+      for (final k in prefs.getKeys().toList()) {
+        if (k.startsWith('cloud_sync_base_v1_') ||
+            k.startsWith('cloud_sync_base_v2_') ||
+            k.startsWith('ai_cache_') ||
+            k.startsWith('prescription_') ||
+            k.startsWith('ai_req_count_') ||
+            k.startsWith('slot_spins_') ||
+            k == 'deepseek_api_key' ||
+            k == kUnlimitedAiMode) {
+          await prefs.remove(k);
+        }
+      }
+      return;
+    }
+    final prefix = _prefPrefixForScope(scope);
+    for (final k in prefs.getKeys().toList()) {
+      if (k.startsWith(prefix)) {
+        await prefs.remove(k);
+      }
+    }
+  }
+
+  static Future<void> _deleteDatabaseFile(String scope) async {
+    if (scope == guestScope) return;
+    try {
+      final dbPath = path.join(await getDatabasesPath(), _dbFilenameForScope(scope));
+      final f = File(dbPath);
+      if (await f.exists()) {
+        await f.delete();
+      }
+      final wal = File('$dbPath-wal');
+      if (await wal.exists()) await wal.delete();
+      final shm = File('$dbPath-shm');
+      if (await shm.exists()) await shm.delete();
+    } catch (_) {}
+  }
+
+  static Future<void> invalidateDailyAiCaches() async {
+    final prefs = _prefs;
+    if (prefs == null) return;
+    final keys = prefs.getKeys().where(
+          (k) => k.startsWith('ai_cache_') || k.startsWith('prescription_'),
+        );
+    for (final k in keys.toList()) {
+      await prefs.remove(k);
+    }
   }
 
   static Future<void> replaceSnapshotRows(List<PeriodEntry> periods,
@@ -599,9 +811,18 @@ class StorageService {
     if (pending.isEmpty) return;
     final values = jsonDecode(pending.single['metadata'] as String) as Map<String, dynamic>;
     for (final entry in values.entries) {
+      final targetKey = _k(entry.key);
       final value = entry.value;
-      final ok = value is bool ? await _prefs!.setBool(entry.key, value) :
-          await _prefs!.setString(entry.key, value as String);
+      final bool ok;
+      if (value is bool) {
+        ok = await _prefs!.setBool(targetKey, value);
+      } else if (value is int) {
+        ok = await _prefs!.setInt(targetKey, value);
+      } else if (value is num) {
+        ok = await _prefs!.setInt(targetKey, value.toInt());
+      } else {
+        ok = await _prefs!.setString(targetKey, value.toString());
+      }
       if (!ok) throw StateError('Could not restore local settings.');
     }
     await _database.delete('pending_restore', where: 'id = 1');
@@ -614,10 +835,10 @@ class StorageService {
       });
 
   static bool get onboardingComplete =>
-      _prefs?.getBool('onboarding_complete') ?? false;
+      _prefs?.getBool(_k('onboarding_complete')) ?? false;
 
   static Future<void> setOnboardingComplete() async {
-    await _prefs?.setBool('onboarding_complete', true);
+    await _prefs?.setBool(_k('onboarding_complete'), true);
   }
 
   static int get slotMachineSpinsToday =>
@@ -635,10 +856,11 @@ class StorageService {
 
   // â”€â”€ Diet Preference â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   static String get dietPreference =>
-      _prefs?.getString('diet_preference') ?? 'veg';
+      _prefs?.getString(_k('diet_preference')) ?? 'veg';
 
   static Future<void> setDietPreference(String preference) async {
-    await _prefs?.setString('diet_preference', preference);
+    await _prefs?.setString(_k('diet_preference'), preference);
+    await recordSettingsMutation();
   }
 
   // â”€â”€ Daily Prescription Cache â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -710,7 +932,7 @@ class StorageService {
     final trimmed = messages.length > 60
         ? messages.sublist(messages.length - 60)
         : messages;
-    await _prefs?.setString('last_chat_session', jsonEncode(trimmed));
+    await _prefs?.setString(_k('last_chat_session'), jsonEncode(trimmed));
     if (markDirty && trimmed.isNotEmpty) {
       await markCloudSyncDirty();
     }
@@ -718,7 +940,7 @@ class StorageService {
   }
 
   static List<Map<String, dynamic>> getLastChatSession() {
-    final json = _prefs?.getString('last_chat_session');
+    final json = _prefs?.getString(_k('last_chat_session'));
     if (json == null) return [];
     try {
       final list = jsonDecode(json) as List<dynamic>;
@@ -731,23 +953,13 @@ class StorageService {
   }
 
   static Future<void> clearLastChatSession({bool markDirty = true}) async {
-    final hadChat = _prefs?.getString('last_chat_session')?.isNotEmpty ?? false;
-    await _prefs?.remove('last_chat_session');
+    final hadChat =
+        _prefs?.getString(_k('last_chat_session'))?.isNotEmpty ?? false;
+    await _prefs?.remove(_k('last_chat_session'));
     if (markDirty && hadChat) {
       await markCloudSyncDirty();
     }
     chatSessionVersion.value++;
-  }
-
-  static Future<void> invalidateDailyAiCaches() async {
-    final prefs = _prefs;
-    if (prefs == null) return;
-    final keys = prefs.getKeys().where(
-          (k) => k.startsWith('ai_cache_') || k.startsWith('prescription_'),
-        );
-    for (final k in keys.toList()) {
-      await prefs.remove(k);
-    }
   }
 
   // ── Period History ────────────────────────────────────────────────────────
@@ -933,7 +1145,9 @@ class StorageService {
   /// Lossless migration of historical cycle starts from legacy log_entries into period_history.
   /// Enforces VISION.md Pillar Nine: Her history is sacred and must never be lost across app updates.
   static Future<void> migrateLegacyPeriodStarts() async {
-    if (_db == null || _prefs!.getBool('legacy_starts_migrated') == true) return;
+    if (_db == null || _prefs!.getBool(_k('legacy_starts_migrated')) == true) {
+      return;
+    }
     {
       // Find all log entries that have periodStarted = 1, '1', or 'true'
       final legacyRows = await _db!.rawQuery('''
@@ -1023,24 +1237,122 @@ class StorageService {
       if (insertedLegacy) {
         await _updateCycleGaps(_database);
       }
-      await _prefs!.setBool('legacy_starts_migrated', true);
+      await _prefs!.setBool(_k('legacy_starts_migrated'), true);
     }
   }
 
   static bool isCycleLengthUnknown() {
-    return _prefs?.getBool('cycle_length_unknown') ?? false;
+    return _prefs?.getBool(_k('cycle_length_unknown')) ?? false;
   }
 
   static Future<void> setCycleLengthCalibrated() async {
-    await _prefs?.setBool('cycle_length_unknown', false);
+    await _prefs?.setBool(_k('cycle_length_unknown'), false);
+    await recordSettingsMutation();
   }
 
   static bool isPeriodLengthUnknown() {
-    return _prefs?.getBool('period_length_unknown') ?? false;
+    return _prefs?.getBool(_k('period_length_unknown')) ?? false;
   }
 
   static Future<void> setPeriodLengthCalibrated() async {
-    await _prefs?.setBool('period_length_unknown', false);
+    await _prefs?.setBool(_k('period_length_unknown'), false);
+    await recordSettingsMutation();
+  }
+
+  // ── Persistent Notification & Refinement Preferences ─────────────────────
+  static const List<String> notificationBoolKeys = [
+    'notif_daily_checkin',
+    'notif_period_soon',
+    'notif_phase_change',
+    'notif_pms',
+  ];
+
+  static Future<bool> getNotificationBool(
+    String key, {
+    bool defaultValue = true,
+  }) async {
+    final prefs = _prefs ?? await SharedPreferences.getInstance();
+    return prefs.getBool(_k(key)) ?? defaultValue;
+  }
+
+  static Future<int> getNotificationInt(
+    String key, {
+    required int defaultValue,
+  }) async {
+    final prefs = _prefs ?? await SharedPreferences.getInstance();
+    return prefs.getInt(_k(key)) ?? defaultValue;
+  }
+
+  static Future<void> setNotificationBool(String key, bool value) async {
+    final prefs = _prefs ?? await SharedPreferences.getInstance();
+    await prefs.setBool(_k(key), value);
+    await recordSettingsMutation();
+  }
+
+  static Future<void> setNotificationInt(String key, int value) async {
+    final prefs = _prefs ?? await SharedPreferences.getInstance();
+    await prefs.setInt(_k(key), value);
+    await recordSettingsMutation();
+  }
+
+  static Map<String, dynamic> getNotificationPreferencesMap() => {
+        'notif_daily_checkin':
+            _prefs?.getBool(_k('notif_daily_checkin')) ?? true,
+        'notif_period_soon': _prefs?.getBool(_k('notif_period_soon')) ?? true,
+        'notif_phase_change': _prefs?.getBool(_k('notif_phase_change')) ?? true,
+        'notif_pms': _prefs?.getBool(_k('notif_pms')) ?? true,
+        'notif_daily_hour': _prefs?.getInt(_k('notif_daily_hour')) ?? 20,
+        'notif_daily_minute': _prefs?.getInt(_k('notif_daily_minute')) ?? 0,
+      };
+
+  static int? _parsePrefInt(Object? raw) {
+    if (raw is int) return raw;
+    if (raw is num) return raw.toInt();
+    if (raw is String) return int.tryParse(raw.trim());
+    return null;
+  }
+
+  static Map<String, int> getRefinementPreferencesMap() {
+    final count = _parsePrefInt(_prefs?.get(_k('cycle_refinement_count'))) ?? 0;
+    final lastLen = _parsePrefInt(_prefs?.get(_k('last_refined_cycle_length')));
+    return {
+      'cycle_refinement_count': count,
+      if (lastLen != null) 'last_refined_cycle_length': lastLen,
+    };
+  }
+
+  static Map<String, Object> metadataEntriesForNotifications(
+    Map<String, dynamic>? raw,
+  ) {
+    if (raw == null) return const {};
+    final out = <String, Object>{};
+    for (final key in notificationBoolKeys) {
+      if (raw[key] is bool) out[key] = raw[key] as bool;
+    }
+    if (raw['notif_daily_hour'] is num) {
+      out['notif_daily_hour'] = (raw['notif_daily_hour'] as num).toInt().clamp(0, 23);
+    }
+    if (raw['notif_daily_minute'] is num) {
+      out['notif_daily_minute'] =
+          (raw['notif_daily_minute'] as num).toInt().clamp(0, 59);
+    }
+    return out;
+  }
+
+  static Map<String, Object> metadataEntriesForRefinement(
+    Map<String, dynamic>? raw,
+  ) {
+    if (raw == null) return const {};
+    final out = <String, Object>{};
+    if (raw['cycle_refinement_count'] is num) {
+      out['cycle_refinement_count'] =
+          (raw['cycle_refinement_count'] as num).toInt();
+    }
+    if (raw['last_refined_cycle_length'] is num) {
+      out['last_refined_cycle_length'] =
+          (raw['last_refined_cycle_length'] as num).toInt();
+    }
+    return out;
   }
 
   // ── Luna Intimate Memory (VISION Pillar One) ─────────────────────────────
@@ -1199,7 +1511,7 @@ class StorageService {
   }
 
   static Map<String, dynamic> getSyncMeta() {
-    final raw = _prefs?.getString(_syncMetaPrefsKey);
+    final raw = _prefs?.getString(_k(_syncMetaPrefsKey));
     Map<String, dynamic> decoded = {};
     if (raw != null && raw.isNotEmpty) {
       try {
@@ -1221,17 +1533,23 @@ class StorageService {
   }
 
   static Future<void> saveSyncMeta(Map<String, dynamic> meta) async {
-    await _prefs?.setString(_syncMetaPrefsKey, jsonEncode(meta));
+    await _prefs?.setString(_k(_syncMetaPrefsKey), jsonEncode(meta));
   }
 
-  static bool hasPendingCloudSync() => _prefs?.getBool(_syncDirtyPrefsKey) ?? false;
+  static bool hasPendingCloudSync() =>
+      _prefs?.getBool(_k(_syncDirtyPrefsKey)) ?? false;
 
   static Future<void> markCloudSyncDirty() async {
-    await _prefs?.setBool(_syncDirtyPrefsKey, true);
+    await _prefs?.setBool(_k(_syncDirtyPrefsKey), true);
   }
 
   static Future<void> clearCloudSyncDirty() async {
-    await _prefs?.setBool(_syncDirtyPrefsKey, false);
+    await _prefs?.setBool(_k(_syncDirtyPrefsKey), false);
+  }
+
+  static Future<void> recordSettingsMutation() async {
+    if (_prefs == null) return;
+    await _recordProfileMutation();
   }
 
   static Future<void> _recordProfileMutation() async {
@@ -1336,33 +1654,314 @@ class StorageService {
   }
 
   static String? getCloudSyncId() {
-    return _prefs?.getString('cloud_sync_id');
+    return _prefs?.getString(_k('cloud_sync_id'));
   }
 
   static Future<void> setCloudSyncId(String id) async {
     final trimmed = id.trim();
     if (trimmed.isEmpty) {
-      await _prefs?.remove('cloud_sync_id');
+      await _prefs?.remove(_k('cloud_sync_id'));
     } else {
-      await _prefs?.setString('cloud_sync_id', trimmed);
+      await _prefs?.setString(_k('cloud_sync_id'), trimmed);
     }
   }
 
   static Future<void> clearCloudSyncId() async {
-    await _prefs?.remove('cloud_sync_id');
+    await _prefs?.remove(_k('cloud_sync_id'));
   }
 
   static DateTime? getLastCloudSyncTime() {
-    final str = _prefs?.getString('last_cloud_sync_time');
+    final str = _prefs?.getString(_k('last_cloud_sync_time'));
     if (str == null) return null;
     return DateTime.tryParse(str);
   }
 
   static Future<void> setLastCloudSyncTime(DateTime time) async {
-    await _prefs?.setString('last_cloud_sync_time', time.toIso8601String());
+    await _prefs?.setString(_k('last_cloud_sync_time'), time.toIso8601String());
   }
 
   static Future<void> clearLastCloudSyncTime() async {
-    await _prefs?.remove('last_cloud_sync_time');
+    await _prefs?.remove(_k('last_cloud_sync_time'));
+  }
+
+  // ── Scoped Vault & Multi-Account Container Helpers ───────────────────────
+  static String? getScopedString(String key, [String? scope]) =>
+      _prefs?.get(_k(key, scope))?.toString();
+
+  static Future<void> setScopedString(
+    String key,
+    String value, [
+    String? scope,
+  ]) async {
+    await _prefs?.setString(_k(key, scope), value);
+  }
+
+  static int? getScopedInt(String key, [String? scope]) =>
+      _parsePrefInt(_prefs?.get(_k(key, scope)));
+
+  static Future<void> setScopedInt(
+    String key,
+    int value, [
+    String? scope,
+  ]) async {
+    await _prefs?.setInt(_k(key, scope), value);
+  }
+
+  static Future<void> removeScopedKey(String key, [String? scope]) async {
+    await _prefs?.remove(_k(key, scope));
+  }
+
+  static bool get isGoogleVaultEnabled =>
+      _prefs?.getBool(_k('google_vault_enabled')) ?? false;
+
+  static String? get googleVaultUid =>
+      _prefs?.getString(_k('google_vault_uid'));
+
+  static String? get googleVaultEmail =>
+      _prefs?.getString(_k('google_vault_email'));
+
+  static bool hasExplicitCloudOptIn() {
+    if (isGoogleVaultEnabled && (googleVaultUid?.isNotEmpty ?? false)) {
+      return true;
+    }
+    return getCloudSyncId()?.trim().isNotEmpty ?? false;
+  }
+
+  static Future<void> setGoogleVaultBinding({
+    required String uid,
+    String? email,
+    String? displayName,
+  }) async {
+    final cleanUid = uid.trim();
+    final scope = uidScope(cleanUid);
+    await _prefs?.setBool(_k('google_vault_enabled', scope), true);
+    await _prefs?.setString(_k('google_vault_uid', scope), cleanUid);
+    if (email != null && email.trim().isNotEmpty) {
+      await _prefs?.setString(_k('google_vault_email', scope), email.trim());
+    }
+    await upsertSavedAccountContainer(
+      AccountContainerInfo(
+        scope: scope,
+        uid: cleanUid,
+        email: email?.trim(),
+        displayName: displayName?.trim(),
+        lastActiveAt: DateTime.now().toUtc(),
+        lastBackedUpAt: getLastCloudSyncTime(),
+      ),
+    );
+  }
+
+  static Future<void> clearGoogleVaultBinding({String? scope}) async {
+    final target = scope ?? _activeScope;
+    await _prefs?.setBool(_k('google_vault_enabled', target), false);
+    await _prefs?.setString(_k('google_vault_sync_status', target), 'savedLocally');
+    await _prefs?.remove(_k('google_vault_last_error', target));
+  }
+
+  static String getVaultSyncStateName() =>
+      _prefs?.getString(_k('google_vault_sync_status')) ??
+      (isGoogleVaultEnabled
+          ? (hasPendingCloudSync() ? 'waitingToSync' : 'backedUp')
+          : 'savedLocally');
+
+  static String? getVaultLastError() =>
+      _prefs?.getString(_k('google_vault_last_error'));
+
+  static Future<void> setVaultSyncStatus({
+    required String statusName,
+    String? errorMessage,
+    DateTime? verifiedAt,
+  }) async {
+    await _prefs?.setString(_k('google_vault_sync_status'), statusName);
+    if (errorMessage != null && errorMessage.isNotEmpty) {
+      await _prefs?.setString(_k('google_vault_last_error'), errorMessage);
+    } else {
+      await _prefs?.remove(_k('google_vault_last_error'));
+    }
+    if (verifiedAt != null) {
+      await _prefs?.setString(
+        _k('google_vault_last_verified_at'),
+        verifiedAt.toUtc().toIso8601String(),
+      );
+      await upsertSavedAccountContainer(
+        AccountContainerInfo(
+          scope: _activeScope,
+          uid: googleVaultUid,
+          email: googleVaultEmail,
+          displayName: getProfile()?.name,
+          lastActiveAt: DateTime.now().toUtc(),
+          lastBackedUpAt: verifiedAt.toUtc(),
+        ),
+      );
+    }
+  }
+
+  static List<AccountContainerInfo> listSavedAccountContainers() {
+    final raw = _prefs?.getString(_accountRegistryPrefsKey);
+    final entries = <AccountContainerInfo>[];
+    if (raw != null && raw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(raw) as List<dynamic>;
+        for (final item in decoded) {
+          if (item is Map) {
+            entries.add(
+              AccountContainerInfo.fromMap(Map<String, dynamic>.from(item)),
+            );
+          }
+        }
+      } catch (_) {}
+    }
+    if (!entries.any((e) => e.scope == guestScope) &&
+        (_prefs?.containsKey('user_profile') ?? false)) {
+      entries.insert(
+        0,
+        AccountContainerInfo(
+          scope: guestScope,
+          displayName: getProfile()?.name,
+        ),
+      );
+    }
+    return entries;
+  }
+
+  static Future<void> _saveAccountRegistry(
+      List<AccountContainerInfo> list) async {
+    await _prefs?.setString(
+      _accountRegistryPrefsKey,
+      jsonEncode(list.map((e) => e.toMap()).toList()),
+    );
+  }
+
+  static Future<void> upsertSavedAccountContainer(
+      AccountContainerInfo info) async {
+    final list = listSavedAccountContainers();
+    final idx = list.indexWhere((e) => e.scope == info.scope);
+    if (idx >= 0) {
+      final existing = list[idx];
+      list[idx] = AccountContainerInfo(
+        scope: info.scope,
+        uid: info.uid ?? existing.uid,
+        email: info.email ?? existing.email,
+        displayName: info.displayName ?? existing.displayName,
+        lastActiveAt: info.lastActiveAt ?? existing.lastActiveAt,
+        lastBackedUpAt: info.lastBackedUpAt ?? existing.lastBackedUpAt,
+      );
+    } else {
+      list.add(info);
+    }
+    await _saveAccountRegistry(list);
+  }
+
+  static Future<void> _removeRegistryEntry(String scope) async {
+    final list = listSavedAccountContainers()
+        .where((e) => e.scope != scope)
+        .toList();
+    await _saveAccountRegistry(list);
+  }
+
+  /// Switches the active isolated SQLite + SharedPreferences container without
+  /// overwriting or deleting any other account's saved local history.
+  static Future<void> switchAccountScope(
+    String targetScope, {
+    String? uid,
+    String? email,
+    String? displayName,
+  }) async {
+    if (_activeScope == targetScope) return;
+    _lastSyncMicros = 0;
+    await invalidateDailyAiCaches();
+    await _activateScope(targetScope);
+    await upsertSavedAccountContainer(
+      AccountContainerInfo(
+        scope: _activeScope,
+        uid: uid ?? googleVaultUid,
+        email: email ?? googleVaultEmail,
+        displayName: displayName ?? getProfile()?.name,
+        lastActiveAt: DateTime.now().toUtc(),
+      ),
+    );
+    chatSessionVersion.value++;
+  }
+
+  /// Non-destructively copies the active container's full dataset into [targetScope]
+  /// (e.g., when a guest connects Google for the first time without losing source history).
+  static Future<void> copyActiveContainerToScope(
+    String targetScope, {
+    String? uid,
+    String? email,
+    String? displayName,
+  }) async {
+    final sourceScope = _activeScope;
+    if (sourceScope == targetScope) return;
+    final rows = await readSnapshotRows();
+    final periods = rows['period_history']!.map(PeriodEntry.fromMap).toList();
+    final logs = rows['log_entries']!.map(LogEntry.fromMap).toList();
+    final memories = rows['luna_memories']!.map(LunaMemoryEntry.fromMap).toList();
+    final profile = getProfile();
+    final chat = getLastChatSession();
+    final syncMeta = getSyncMeta();
+    final notif = getNotificationPreferencesMap();
+    final refinement = getRefinementPreferencesMap();
+    final metadata = <String, Object>{
+      if (profile != null) 'user_profile': jsonEncode(profile.toMap()),
+      'cycle_length_unknown': isCycleLengthUnknown(),
+      'period_length_unknown': isPeriodLengthUnknown(),
+      'onboarding_complete': onboardingComplete,
+      'legacy_starts_migrated': true,
+      'diet_preference': dietPreference,
+      'last_chat_session': jsonEncode(chat),
+      'sync_meta_v1': jsonEncode(syncMeta),
+      'cloud_sync_dirty': hasPendingCloudSync(),
+      ...metadataEntriesForNotifications(notif),
+      ...metadataEntriesForRefinement(refinement),
+    };
+    await switchAccountScope(
+      targetScope,
+      uid: uid,
+      email: email,
+      displayName: displayName ?? profile?.name,
+    );
+    await replaceSnapshotRows(periods, logs, memories, metadata);
+    if (uid != null && uid.trim().isNotEmpty) {
+      await setGoogleVaultBinding(
+        uid: uid,
+        email: email,
+        displayName: displayName ?? profile?.name,
+      );
+    }
+  }
+
+  /// Removes only the specified local account container while leaving other local
+  /// accounts and Cloud Vault intact. If deleting the active non-guest container,
+  /// cleanly switches back to [guestScope].
+  static Future<void> removeLocalAccountContainer(String targetScope) async {
+    if (targetScope == guestScope) {
+      if (_activeScope != guestScope) {
+        await _clearScopedPreferencesOnly(guestScope);
+        final guestDb = await _openDatabaseForScope(guestScope);
+        try {
+          await guestDb.transaction((txn) async {
+            await txn.execute('DROP TABLE IF EXISTS pending_restore');
+            for (final t in ['log_entries', 'period_history', 'luna_memories']) {
+              await txn.delete(t);
+            }
+          });
+        } finally {
+          await guestDb.close();
+        }
+        await _removeRegistryEntry(guestScope);
+      } else {
+        await clearAllData();
+      }
+      return;
+    }
+
+    if (_activeScope == targetScope) {
+      await clearAllData();
+      return;
+    }
+    await _clearScopedPreferencesOnly(targetScope);
+    await _deleteDatabaseFile(targetScope);
+    await _removeRegistryEntry(targetScope);
   }
 }

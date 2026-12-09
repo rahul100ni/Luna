@@ -1,0 +1,40 @@
+{
+  "project_info": {
+    "project_number": "454284238507",
+    "firebase_url": "https://luna-8ce40-default-rtdb.asia-southeast1.firebasedatabase.app",
+    "project_id": "luna-8ce40",
+    "storage_bucket": "luna-8ce40.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:454284238507:android:8ce9c7f7a8ffcb6503e1ee",
+        "android_client_info": {
+          "package_name": "app.vakya.luna"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "454284238507-3lfp916qiebb5abirf32atrrh616ot60.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyB50PiTeYg4-d1_uzHURp-lOc6KLkXzb3s"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "454284238507-3lfp916qiebb5abirf32atrrh616ot60.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

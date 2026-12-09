@@ -4,6 +4,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'core/services/cloud_ground_truth_service.dart';
+import 'core/services/google_auth_bridge.dart';
+import 'core/services/google_vault_service.dart';
 import 'core/services/storage_service.dart';
 import 'core/services/notification_service.dart';
 import 'core/services/cycle_engine.dart';
@@ -34,11 +36,13 @@ void main() async {
     debugPrint('Orientation configuration error: $e');
   }
 
-  // Init storage service
+  // Init local storage synchronously so frame 1 knows onboarding, profile & theme
   try {
     await StorageService.init();
-    // Silently pull remote API key in background
-    DeepSeekService.syncApiKeyFromRemote();
+    GoogleVaultService.registerRuntime(
+      sessionProvider: GoogleAuthBridge.sessionForActiveVault,
+      asyncSessionProvider: GoogleAuthBridge.sessionForActiveVaultAsync,
+    );
   } catch (e) {
     debugPrint('StorageService init error: $e');
     runApp(const MaterialApp(home: Scaffold(body: Center(child: TextButton(
@@ -46,23 +50,6 @@ void main() async {
       child: Text('Could not open your local data. Tap to retry.'),
     )))));
     return;
-  }
-
-  // Init notifications and schedule
-  try {
-    await NotificationService.init();
-    final profile = StorageService.getProfile();
-    if (profile != null) {
-      final history = await StorageService.getPeriodHistory();
-      final state = CycleEngine.calculate(
-        profile,
-        periodHistory: history,
-        isCycleLengthUnknown: StorageService.isCycleLengthUnknown(),
-      );
-      await NotificationService.schedulePhaseNotifications(state);
-    }
-  } catch (e) {
-    debugPrint('Notification startup error: $e');
   }
 
   // Transparent status bar
@@ -78,6 +65,42 @@ void main() async {
   }
 
   runApp(const ProviderScope(child: LunaApp()));
+  unawaited(warmUpBackgroundServices());
+}
+
+/// Completes non-essential startup work after [runApp] renders frame 1 so cold
+/// launches never stall waiting on Play Services, timezone parsing, or alarms.
+Future<void> warmUpBackgroundServices() async {
+  await Future<void>.delayed(Duration.zero);
+  unawaited(DeepSeekService.syncApiKeyFromRemote());
+
+  try {
+    final ready = await GoogleAuthBridge.ensureInitialized();
+    if (ready && StorageService.isGoogleVaultEnabled) {
+      GoogleVaultService.refreshSyncStatusNotifier();
+      if (StorageService.hasPendingCloudSync()) {
+        unawaited(CloudGroundTruthService.syncIfPending());
+      }
+    }
+  } catch (e) {
+    debugPrint('GoogleAuthBridge init error: $e');
+  }
+
+  try {
+    await NotificationService.init();
+    final profile = StorageService.getProfile();
+    if (profile != null) {
+      final history = await StorageService.getPeriodHistory();
+      final state = CycleEngine.calculate(
+        profile,
+        periodHistory: history,
+        isCycleLengthUnknown: StorageService.isCycleLengthUnknown(),
+      );
+      await NotificationService.schedulePhaseNotifications(state);
+    }
+  } catch (e) {
+    debugPrint('Notification startup error: $e');
+  }
 }
 
 final _router = GoRouter(
@@ -156,12 +179,16 @@ class _LunaAppState extends ConsumerState<LunaApp> with WidgetsBindingObserver {
     _lastActiveDate = _currentCalendarDate();
     WidgetsBinding.instance.addObserver(this);
     CloudGroundTruthService.onLocalDataMerged = _handleRemoteMerge;
+    GoogleVaultService.onVaultDataChanged = _handleRemoteMerge;
   }
 
   @override
   void dispose() {
     if (CloudGroundTruthService.onLocalDataMerged == _handleRemoteMerge) {
       CloudGroundTruthService.onLocalDataMerged = null;
+    }
+    if (GoogleVaultService.onVaultDataChanged == _handleRemoteMerge) {
+      GoogleVaultService.onVaultDataChanged = null;
     }
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();

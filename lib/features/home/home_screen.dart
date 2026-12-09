@@ -120,7 +120,12 @@ class HomeScreen extends ConsumerWidget {
               ),
 
               SliverPadding(
-                padding: const EdgeInsets.fromLTRB(20, 20, 20, 140),
+                padding: EdgeInsets.fromLTRB(
+                  20,
+                  20,
+                  20,
+                  140 + MediaQuery.paddingOf(context).bottom,
+                ),
                 sliver: SliverList(
                   delegate: SliverChildListDelegate([
                     // ── Hero Phase Card ──────────────────────────────────────

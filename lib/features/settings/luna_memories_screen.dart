@@ -114,8 +114,11 @@ class _LunaMemoriesScreenState extends ConsumerState<LunaMemoriesScreen>
     }
   }
 
+  List<LunaMemoryEntry> get _visibleMemories =>
+      _memories.where((m) => m.category != 'communication_meta').toList();
+
   List<LunaMemoryEntry> get _filtered {
-    var list = _memories;
+    var list = _visibleMemories;
     if (_filterCategory != null) {
       list = list.where((m) => m.category == _filterCategory).toList();
     }
@@ -130,7 +133,7 @@ class _LunaMemoriesScreenState extends ConsumerState<LunaMemoriesScreen>
   // Category counts for the filter pills
   Map<String, int> get _categoryCounts {
     final counts = <String, int>{};
-    for (final m in _memories) {
+    for (final m in _visibleMemories) {
       counts[m.category] = (counts[m.category] ?? 0) + 1;
     }
     return counts;
@@ -146,7 +149,7 @@ class _LunaMemoriesScreenState extends ConsumerState<LunaMemoriesScreen>
     if (confirmed == true) {
       await StorageService.deleteMemory(memory.id);
       // Sync to cloud immediately after delete -- her data sovereignty matters
-      unawaited(CloudGroundTruthService.syncAll());
+      unawaited(CloudGroundTruthService.syncIfConnected());
       _loadMemories();
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -182,7 +185,7 @@ class _LunaMemoriesScreenState extends ConsumerState<LunaMemoriesScreen>
         lastSurfaced: memory.lastSurfaced,
       );
       await StorageService.saveMemory(updated);
-      unawaited(CloudGroundTruthService.syncAll());
+      unawaited(CloudGroundTruthService.syncIfConnected());
       _loadMemories();
     }
   }
@@ -199,7 +202,7 @@ class _LunaMemoriesScreenState extends ConsumerState<LunaMemoriesScreen>
           child: Column(
             children: [
               _Header(colors: colors, onBack: () => Navigator.of(context).pop()),
-              _QuoteBar(colors: colors, totalMemories: _memories.length),
+              _QuoteBar(colors: colors, totalMemories: _visibleMemories.length),
               const SizedBox(height: 14),
               _SearchBar(controller: _searchController, colors: colors),
               const SizedBox(height: 10),

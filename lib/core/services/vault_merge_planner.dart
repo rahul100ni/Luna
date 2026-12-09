@@ -1,0 +1,915 @@
+import 'dart:convert';
+import 'dart:io';
+import 'package:flutter/foundation.dart' show listEquals, visibleForTesting;
+import 'package:path_provider/path_provider.dart';
+import '../models/log_entry.dart';
+import '../models/luna_memory_entry.dart';
+import '../models/period_entry.dart';
+import '../models/user_profile.dart';
+import 'cycle_engine.dart';
+import 'storage_service.dart';
+
+class VaultSnapshotData {
+  final UserProfile profile;
+  final List<PeriodEntry> periods;
+  final List<LogEntry> logs;
+  final List<LunaMemoryEntry> memories;
+  final bool unknownCycle;
+  final bool unknownPeriod;
+  final String dietPreference;
+  final bool onboardingComplete;
+  final List<Map<String, dynamic>> chatSession;
+  final Map<String, dynamic> syncMeta;
+  final Map<String, dynamic> notifications;
+  final Map<String, int> refinement;
+  final DateTime? updatedAt;
+  final String? digestOverride;
+
+  const VaultSnapshotData({
+    required this.profile,
+    required this.periods,
+    required this.logs,
+    required this.memories,
+    required this.unknownCycle,
+    required this.unknownPeriod,
+    required this.dietPreference,
+    required this.onboardingComplete,
+    required this.chatSession,
+    required this.syncMeta,
+    required this.notifications,
+    required this.refinement,
+    this.updatedAt,
+    this.digestOverride,
+  });
+
+  bool get hasSubstantiveData =>
+      periods.isNotEmpty || logs.isNotEmpty || memories.isNotEmpty;
+
+  static Future<VaultSnapshotData?> captureLocal() async {
+    final profile = StorageService.getProfile();
+    if (profile == null) return null;
+    final tables = await StorageService.readSnapshotRows();
+    final periods = tables['period_history']!.map(PeriodEntry.fromMap).toList();
+    final logs = tables['log_entries']!.map(LogEntry.fromMap).toList();
+    final memories =
+        tables['luna_memories']!.map(LunaMemoryEntry.fromMap).toList();
+    return VaultSnapshotData(
+      profile: profile,
+      periods: periods,
+      logs: logs,
+      memories: memories,
+      unknownCycle: StorageService.isCycleLengthUnknown(),
+      unknownPeriod: StorageService.isPeriodLengthUnknown(),
+      dietPreference: StorageService.dietPreference,
+      onboardingComplete: StorageService.onboardingComplete,
+      chatSession: StorageService.getLastChatSession(),
+      syncMeta: StorageService.getSyncMeta(),
+      notifications: StorageService.getNotificationPreferencesMap(),
+      refinement: StorageService.getRefinementPreferencesMap(),
+      updatedAt: StorageService.getLastCloudSyncTime()?.toUtc(),
+    );
+  }
+
+  Map<String, dynamic> toVaultPayload({
+    required String accountKey,
+    required String displayId,
+    required DateTime timestampUtc,
+    int schemaVersion = 6,
+    List<Map<String, dynamic>> auditTrail = const [],
+  }) {
+    final periodRows = periods.map((p) => p.toMap()).toList();
+    final logRows = logs.map((l) => l.toMap()).toList();
+    final memoryRows = memories.map((m) => m.toMap()).toList();
+    final effectiveTrail = auditTrail.isNotEmpty
+        ? auditTrail
+        : [
+            {
+              'timestamp': timestampUtc.toIso8601String(),
+              'event': 'vault_snapshot',
+              'periods_count': periodRows.length,
+              'logs_count': logRows.length,
+              'memories_count': memoryRows.length,
+              'chat_count': chatSession.length,
+            }
+          ];
+    return {
+      'account_key': accountKey,
+      'display_id': displayId,
+      'updated_at': timestampUtc.toIso8601String(),
+      'schema_version': schemaVersion,
+      'sync_meta': syncMeta,
+      'absolute_ground_truth': {
+        'period_history': periodRows,
+        'log_entries': logRows,
+        'baseline': {
+          'average_cycle_length': profile.averageCycleLength,
+          'average_period_length': profile.averagePeriodLength,
+          'is_cycle_length_unknown': unknownCycle,
+          'is_period_length_unknown': unknownPeriod,
+          'diet_preference': dietPreference,
+          'refinement': refinement,
+        },
+        'audit_trail': effectiveTrail,
+        'last_synced_at': timestampUtc.toIso8601String(),
+      },
+      'full_companion_snapshot': {
+        'profile': profile.toMap(),
+        'memories': memoryRows,
+        'settings': {
+          'onboarding_complete': onboardingComplete,
+          'diet_preference': dietPreference,
+          'notifications': notifications,
+        },
+        'chat_session': chatSession,
+        'snapshot_at': timestampUtc.toIso8601String(),
+      },
+    };
+  }
+
+  static VaultSnapshotData parseVaultPayload(Map<String, dynamic> data) {
+    final schemaVersion = data['schema_version'];
+    if (schemaVersion != 5 && schemaVersion != 6) {
+      throw const FormatException('Unsupported backup schema version.');
+    }
+    final absolute = Map<String, dynamic>.from(data['absolute_ground_truth'] as Map);
+    final snapshot = Map<String, dynamic>.from(data['full_companion_snapshot'] as Map);
+    final baseline = Map<String, dynamic>.from(absolute['baseline'] as Map? ?? const {});
+    final settings = Map<String, dynamic>.from(snapshot['settings'] as Map? ?? const {});
+    final rawProfile = UserProfile.fromMap(
+      Map<String, dynamic>.from(snapshot['profile'] as Map),
+    );
+    if (rawProfile.id.trim().isEmpty ||
+        rawProfile.name.trim().isEmpty ||
+        rawProfile.averageCycleLength < 1 ||
+        rawProfile.averageCycleLength > 180 ||
+        rawProfile.averagePeriodLength < 1 ||
+        rawProfile.averagePeriodLength > 30) {
+      throw const FormatException('Invalid profile metadata in backup.');
+    }
+
+    final periods = ((absolute['period_history'] as List?) ?? const [])
+        .map((e) => PeriodEntry.fromMap(Map<String, dynamic>.from(e as Map)))
+        .toList();
+    for (final p in periods) {
+      if (p.id.trim().isEmpty) {
+        throw const FormatException('Invalid period ID in backup.');
+      }
+      if (p.endDate != null &&
+          p.endDate!.toCalendarDate().isBefore(p.startDate.toCalendarDate())) {
+        throw const FormatException('Invalid period date span in backup.');
+      }
+    }
+    periods.sort(
+      (a, b) => b.startDate.toCalendarDate().compareTo(a.startDate.toCalendarDate()),
+    );
+    final alignedProfile = periods.isNotEmpty
+        ? rawProfile.copyWith(lastPeriodStart: periods.first.startDate.toCalendarDate())
+        : rawProfile;
+
+    final logs = ((absolute['log_entries'] as List?) ?? const [])
+        .map((e) => LogEntry.fromMap(Map<String, dynamic>.from(e as Map)))
+        .toList();
+    for (final l in logs) {
+      if (l.id.trim().isEmpty) {
+        throw const FormatException('Invalid log ID in backup.');
+      }
+    }
+
+    final memories = ((snapshot['memories'] as List?) ?? const [])
+        .map((e) => LunaMemoryEntry.fromMap(Map<String, dynamic>.from(e as Map)))
+        .toList();
+    for (final m in memories) {
+      if (m.id.trim().isEmpty) {
+        throw const FormatException('Invalid memory ID in backup.');
+      }
+    }
+
+    final chat = ((snapshot['chat_session'] as List?) ?? const [])
+        .map((e) => Map<String, dynamic>.from(e as Map))
+        .toList();
+
+    final rawNotif = settings['notifications'];
+    final notif = rawNotif is Map
+        ? Map<String, dynamic>.from(rawNotif)
+        : const <String, dynamic>{};
+
+    final rawRefinement = baseline['refinement'];
+    final refinement = <String, int>{};
+    if (rawRefinement is Map) {
+      rawRefinement.forEach((k, v) {
+        if (v is num) refinement[k.toString()] = v.toInt();
+      });
+    }
+
+    final updatedAtRaw = data['updated_at']?.toString() ??
+        snapshot['snapshot_at']?.toString() ??
+        absolute['last_synced_at']?.toString();
+    final updatedAt =
+        updatedAtRaw != null ? DateTime.tryParse(updatedAtRaw)?.toUtc() : null;
+
+    return VaultSnapshotData(
+      profile: alignedProfile,
+      periods: periods,
+      logs: logs,
+      memories: memories,
+      unknownCycle: baseline['is_cycle_length_unknown'] as bool? ?? false,
+      unknownPeriod: baseline['is_period_length_unknown'] as bool? ?? false,
+      dietPreference: settings['diet_preference'] as String? ??
+          baseline['diet_preference'] as String? ??
+          'veg',
+      onboardingComplete: settings['onboarding_complete'] as bool? ?? true,
+      chatSession: chat,
+      syncMeta: data['sync_meta'] is Map
+          ? Map<String, dynamic>.from(data['sync_meta'] as Map)
+          : const <String, dynamic>{},
+      notifications: notif,
+      refinement: refinement,
+      updatedAt: updatedAt,
+    );
+  }
+}
+
+enum VaultConflictKind {
+  periodStartOverlap,
+  periodEndConflict,
+  dailyObservationConflict,
+  deleteVsEdit,
+  memoryConflict,
+  profileConflict,
+}
+
+enum VaultConflictChoice {
+  keepLocal,
+  useIncoming,
+  mergeCombine,
+}
+
+class VaultConflict {
+  final String id;
+  final VaultConflictKind kind;
+  final String title;
+  final String description;
+  final String localLabel;
+  final String incomingLabel;
+  final String? dayKey;
+  final bool supportsCombine;
+
+  const VaultConflict({
+    required this.id,
+    required this.kind,
+    required this.title,
+    required this.description,
+    required this.localLabel,
+    required this.incomingLabel,
+    this.dayKey,
+    this.supportsCombine = false,
+  });
+}
+
+class VaultMergePlan {
+  final VaultSnapshotData local;
+  final VaultSnapshotData incoming;
+  final List<VaultConflict> conflicts;
+  final int autoMergedCycles;
+  final int autoMergedLogs;
+  final int autoMergedMemories;
+  final List<PeriodEntry> _basePeriods;
+  final List<LogEntry> _baseLogs;
+  final List<LunaMemoryEntry> _baseMemories;
+  final Map<String, _PeriodPair> _periodConflicts;
+  final Map<String, _LogPair> _logConflicts;
+  final Map<String, _MemoryPair> _memoryConflicts;
+  final _ProfileConflictPair? _profileConflict;
+
+  const VaultMergePlan._({
+    required this.local,
+    required this.incoming,
+    required this.conflicts,
+    required this.autoMergedCycles,
+    required this.autoMergedLogs,
+    required this.autoMergedMemories,
+    required List<PeriodEntry> basePeriods,
+    required List<LogEntry> baseLogs,
+    required List<LunaMemoryEntry> baseMemories,
+    required Map<String, _PeriodPair> periodConflicts,
+    required Map<String, _LogPair> logConflicts,
+    required Map<String, _MemoryPair> memoryConflicts,
+    _ProfileConflictPair? profileConflict,
+  })  : _basePeriods = basePeriods,
+        _baseLogs = baseLogs,
+        _baseMemories = baseMemories,
+        _periodConflicts = periodConflicts,
+        _logConflicts = logConflicts,
+        _memoryConflicts = memoryConflicts,
+        _profileConflict = profileConflict;
+
+  bool get hasConflicts => conflicts.isNotEmpty;
+
+  VaultSnapshotData buildResolvedSnapshot(
+    Map<String, VaultConflictChoice> choices, {
+    bool requireExplicitResolution = false,
+  }) {
+    if (requireExplicitResolution) {
+      for (final c in conflicts) {
+        if (!choices.containsKey(c.id)) {
+          throw StateError('Conflict "${c.title}" requires a user decision.');
+        }
+      }
+    }
+
+    final resolvedPeriods = [..._basePeriods];
+    for (final entry in _periodConflicts.entries) {
+      final choice = choices[entry.key] ?? VaultConflictChoice.keepLocal;
+      final pair = entry.value;
+      switch (choice) {
+        case VaultConflictChoice.keepLocal:
+          if (pair.local != null) resolvedPeriods.add(pair.local!);
+        case VaultConflictChoice.useIncoming:
+          if (pair.incoming != null) resolvedPeriods.add(pair.incoming!);
+        case VaultConflictChoice.mergeCombine:
+          if (pair.local != null) resolvedPeriods.add(pair.local!);
+          if (pair.incoming != null) {
+            final incDk = _dayKey(pair.incoming!.startDate);
+            if (!resolvedPeriods.any((p) => _dayKey(p.startDate) == incDk)) {
+              resolvedPeriods.add(pair.incoming!);
+            }
+          }
+      }
+    }
+
+    resolvedPeriods.sort(
+      (a, b) => b.startDate.toCalendarDate().compareTo(a.startDate.toCalendarDate()),
+    );
+
+    final periodDayKeys = resolvedPeriods.map((p) => _dayKey(p.startDate)).toSet();
+
+    final logByDay = <String, LogEntry>{
+      for (final l in _baseLogs) _dayKey(l.date): l,
+    };
+    for (final entry in _logConflicts.entries) {
+      final choice = choices[entry.key] ?? VaultConflictChoice.keepLocal;
+      final pair = entry.value;
+      late final LogEntry picked;
+      if (choice == VaultConflictChoice.useIncoming && pair.incoming != null) {
+        picked = pair.incoming!;
+      } else if (choice == VaultConflictChoice.mergeCombine &&
+          pair.local != null &&
+          pair.incoming != null) {
+        picked = _combineLogsExplicit(pair.local!, pair.incoming!, periodDayKeys);
+      } else {
+        picked = pair.local ?? pair.incoming!;
+      }
+      logByDay[_dayKey(picked.date)] =
+          picked.copyWith(periodStarted: periodDayKeys.contains(_dayKey(picked.date)));
+    }
+
+    final memById = <String, LunaMemoryEntry>{
+      for (final m in _baseMemories) m.id: m,
+    };
+    for (final entry in _memoryConflicts.entries) {
+      final choice = choices[entry.key] ?? VaultConflictChoice.keepLocal;
+      final pair = entry.value;
+      final chosen = choice == VaultConflictChoice.useIncoming
+          ? (pair.incoming ?? pair.local)
+          : (pair.local ?? pair.incoming);
+      if (chosen != null) {
+        memById[chosen.id] = chosen;
+      }
+    }
+
+    final profChoice = _profileConflict != null
+        ? (choices[_profileConflict.id] ?? VaultConflictChoice.keepLocal)
+        : VaultConflictChoice.keepLocal;
+    final useIncomingProf = profChoice == VaultConflictChoice.useIncoming;
+
+    final chosenProfBase = useIncomingProf ? incoming.profile : local.profile;
+    final newestAnchor = resolvedPeriods.isNotEmpty
+        ? resolvedPeriods.first.startDate.toCalendarDate()
+        : null;
+    final mergedProfile = UserProfile(
+      id: chosenProfBase.id,
+      name: chosenProfBase.name,
+      averageCycleLength: chosenProfBase.averageCycleLength,
+      averagePeriodLength: chosenProfBase.averagePeriodLength,
+      lastPeriodStart: newestAnchor,
+      createdAt: chosenProfBase.createdAt,
+    );
+
+    final mergedChat = _mergeChats(local.chatSession, incoming.chatSession);
+    final mergedLogs = logByDay.values.toList()
+      ..sort((a, b) => b.date.compareTo(a.date));
+    final mergedMems = memById.values.toList()
+      ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+
+    final mergedRevs = <String, dynamic>{
+      'period_revs': {
+        for (final p in resolvedPeriods) ...{
+          p.id: DateTime.now().toUtc().toIso8601String(),
+          'day:${_dayKey(p.startDate)}': DateTime.now().toUtc().toIso8601String(),
+        },
+      },
+      'log_revs': {
+        for (final l in mergedLogs)
+          _dayKey(l.date): DateTime.now().toUtc().toIso8601String(),
+      },
+      'memory_revs': {
+        for (final m in mergedMems)
+          m.id: m.createdAt.toUtc().toIso8601String(),
+      },
+      'period_tombstones': Map<String, String>.from(
+        local.syncMeta['period_tombstones'] as Map? ?? const {},
+      ),
+      'log_tombstones': Map<String, String>.from(
+        local.syncMeta['log_tombstones'] as Map? ?? const {},
+      ),
+      'memory_tombstones': Map<String, String>.from(
+        local.syncMeta['memory_tombstones'] as Map? ?? const {},
+      ),
+      'profile_updated_at': DateTime.now().toUtc().toIso8601String(),
+    };
+
+    return VaultSnapshotData(
+      profile: mergedProfile,
+      periods: resolvedPeriods,
+      logs: mergedLogs,
+      memories: mergedMems,
+      unknownCycle: useIncomingProf ? incoming.unknownCycle : local.unknownCycle,
+      unknownPeriod:
+          useIncomingProf ? incoming.unknownPeriod : local.unknownPeriod,
+      dietPreference:
+          useIncomingProf ? incoming.dietPreference : local.dietPreference,
+      onboardingComplete: local.onboardingComplete || incoming.onboardingComplete,
+      chatSession: mergedChat,
+      syncMeta: mergedRevs,
+      notifications: {
+        ...local.notifications,
+        if (useIncomingProf) ...incoming.notifications,
+      },
+      refinement: {
+        ...local.refinement,
+        if (useIncomingProf) ...incoming.refinement,
+      },
+      updatedAt: DateTime.now().toUtc(),
+    );
+  }
+}
+
+class VaultMergePlanner {
+  static VaultMergePlan plan({
+    required VaultSnapshotData local,
+    required VaultSnapshotData incoming,
+  }) {
+    final conflicts = <VaultConflict>[];
+    final periodConflicts = <String, _PeriodPair>{};
+    final logConflicts = <String, _LogPair>{};
+    final memoryConflicts = <String, _MemoryPair>{};
+
+    // 1. Compare period history: distinct (>= 14d) periods auto-merge cleanly;
+    // nearby starts (< 14d apart) or contradicting confirmed endDates raise explicit conflicts.
+    final basePeriods = <PeriodEntry>[];
+    final localSorted = [...local.periods]
+      ..sort((a, b) => a.startDate.toCalendarDate().compareTo(b.startDate.toCalendarDate()));
+    final incomingSorted = [...incoming.periods]
+      ..sort((a, b) => a.startDate.toCalendarDate().compareTo(b.startDate.toCalendarDate()));
+
+    final localTombs = Map<String, String>.from(
+      local.syncMeta['period_tombstones'] as Map? ?? const {},
+    );
+    final incomingTombs = Map<String, String>.from(
+      incoming.syncMeta['period_tombstones'] as Map? ?? const {},
+    );
+
+    final matchedIncoming = <String>{};
+    int autoMergedCycles = 0;
+
+    for (final lp in localSorted) {
+      final lStart = lp.startDate.toCalendarDate();
+      final lDk = _dayKey(lStart);
+      if (incomingTombs.containsKey(lp.id) || incomingTombs.containsKey('day:$lDk')) {
+        final cid = 'period_del_${lp.id}';
+        periodConflicts[cid] = _PeriodPair(local: lp, incoming: null);
+        conflicts.add(VaultConflict(
+          id: cid,
+          kind: VaultConflictKind.deleteVsEdit,
+          title: 'Period deleted in incoming copy',
+          description: 'Period starting $lDk exists on this phone, but was deleted in the other copy.',
+          localLabel: 'Keep $lDk',
+          incomingLabel: 'Delete $lDk',
+          dayKey: lDk,
+        ));
+        continue;
+      }
+
+      PeriodEntry? sameDay;
+      PeriodEntry? nearby;
+      for (final rp in incomingSorted) {
+        if (matchedIncoming.contains(rp.id)) continue;
+        final diff = rp.startDate.toCalendarDate().calendarDaysDifference(lStart).abs();
+        if (diff == 0) {
+          sameDay = rp;
+          break;
+        }
+        if (diff < 14 && nearby == null) {
+          nearby = rp;
+        }
+      }
+
+      if (sameDay != null) {
+        matchedIncoming.add(sameDay.id);
+        final lEnd = sameDay.endDate == null ? lp.endDate?.toCalendarDate() : lp.endDate?.toCalendarDate();
+        final rEnd = sameDay.endDate?.toCalendarDate();
+        if (lEnd != null &&
+            rEnd != null &&
+            lEnd.calendarDaysDifference(rEnd) != 0 &&
+            (lp.isUserSpecifiedDuration || sameDay.isUserSpecifiedDuration)) {
+          final cid = 'period_end_$lDk';
+          periodConflicts[cid] = _PeriodPair(local: lp, incoming: sameDay);
+          conflicts.add(VaultConflict(
+            id: cid,
+            kind: VaultConflictKind.periodEndConflict,
+            title: 'Conflicting period end date',
+            description: 'Both copies recorded different end dates for your cycle starting $lDk.',
+            localLabel: 'Ended ${_dayKey(lEnd)} (${lp.bleedDurationDays ?? (lEnd.calendarDaysDifference(lStart) + 1)}d)',
+            incomingLabel: 'Ended ${_dayKey(rEnd)} (${sameDay.bleedDurationDays ?? (rEnd.calendarDaysDifference(lStart) + 1)}d)',
+            dayKey: lDk,
+          ));
+        } else {
+          final resolvedEnd = lp.endDate ?? sameDay.endDate;
+          basePeriods.add(PeriodEntry(
+            id: lp.id,
+            startDate: lStart,
+            source: lp.source,
+            endDate: resolvedEnd?.toCalendarDate(),
+            bleedDurationDays: resolvedEnd != null
+                ? resolvedEnd.toCalendarDate().calendarDaysDifference(lStart) + 1
+                : (lp.bleedDurationDays ?? sameDay.bleedDurationDays),
+            isUserSpecifiedDuration:
+                lp.isUserSpecifiedDuration || sameDay.isUserSpecifiedDuration,
+          ));
+        }
+      } else if (nearby != null) {
+        matchedIncoming.add(nearby.id);
+        final rDk = _dayKey(nearby.startDate);
+        final cid = 'period_overlap_${lDk}_$rDk';
+        periodConflicts[cid] = _PeriodPair(local: lp, incoming: nearby);
+        conflicts.add(VaultConflict(
+          id: cid,
+          kind: VaultConflictKind.periodStartOverlap,
+          title: 'Overlapping period start dates',
+          description: 'One copy recorded a period starting $lDk and the other $rDk.',
+          localLabel: 'Started $lDk',
+          incomingLabel: 'Started $rDk',
+          dayKey: lDk,
+          supportsCombine: false,
+        ));
+      } else {
+        basePeriods.add(lp);
+      }
+    }
+
+    for (final rp in incomingSorted) {
+      if (matchedIncoming.contains(rp.id)) continue;
+      final rDk = _dayKey(rp.startDate);
+      if (localTombs.containsKey(rp.id) || localTombs.containsKey('day:$rDk')) {
+        final cid = 'period_del_in_${rp.id}';
+        periodConflicts[cid] = _PeriodPair(local: null, incoming: rp);
+        conflicts.add(VaultConflict(
+          id: cid,
+          kind: VaultConflictKind.deleteVsEdit,
+          title: 'Deleted period exists in incoming copy',
+          description: 'Period starting $rDk was previously deleted on this phone.',
+          localLabel: 'Keep deleted',
+          incomingLabel: 'Restore $rDk',
+          dayKey: rDk,
+        ));
+        continue;
+      }
+      basePeriods.add(rp);
+      autoMergedCycles++;
+    }
+
+    // 2. Compare daily logs: distinct dates or non-contradictory observations auto-merge;
+    // contradictory values on the exact same biomarker field & day require resolution.
+    final baseLogs = <LogEntry>[];
+    final localLogMap = {for (final l in local.logs) _dayKey(l.date): l};
+    final incomingLogMap = {for (final l in incoming.logs) _dayKey(l.date): l};
+    final allDays = {...localLogMap.keys, ...incomingLogMap.keys}.toList()..sort();
+    int autoMergedLogs = 0;
+
+    final resolvedPeriodDayKeys = <String>{
+      for (final p in basePeriods) _dayKey(p.startDate),
+      for (final p in periodConflicts.values) ...[
+        if (p.local != null) _dayKey(p.local!.startDate),
+        if (p.incoming != null) _dayKey(p.incoming!.startDate),
+      ],
+    };
+
+    for (final dk in allDays) {
+      final ll = localLogMap[dk];
+      final rl = incomingLogMap[dk];
+      if (ll != null && rl == null) {
+        baseLogs.add(ll);
+      } else if (ll == null && rl != null) {
+        baseLogs.add(rl);
+        autoMergedLogs++;
+      } else if (ll != null && rl != null) {
+        final mismatches = _findLogFieldConflicts(ll, rl);
+        if (mismatches.isEmpty) {
+          baseLogs.add(_combineLogsExplicit(ll, rl, resolvedPeriodDayKeys));
+        } else {
+          final cid = 'log_conflict_$dk';
+          logConflicts[cid] = _LogPair(local: ll, incoming: rl);
+          conflicts.add(VaultConflict(
+            id: cid,
+            kind: VaultConflictKind.dailyObservationConflict,
+            title: 'Conflicting check-in on $dk',
+            description: 'Different ${mismatches.join(', ')} values logged on $dk.',
+            localLabel: _summarizeLog(ll),
+            incomingLabel: _summarizeLog(rl),
+            dayKey: dk,
+            supportsCombine: true,
+          ));
+        }
+      }
+    }
+
+    // 3. Memories: dedupe by id or normalized category+content; edit conflict by ID -> ask
+    final baseMemories = <LunaMemoryEntry>[];
+    final localMemById = {for (final m in local.memories) m.id: m};
+    final seenContent = <String>{};
+    int autoMergedMemories = 0;
+
+    for (final lm in local.memories) {
+      baseMemories.add(lm);
+      seenContent.add('${lm.category}|${lm.content.trim().toLowerCase()}');
+    }
+
+    for (final rm in incoming.memories) {
+      final byId = localMemById[rm.id];
+      if (byId != null) {
+        if (byId.content.trim() != rm.content.trim() || byId.category != rm.category) {
+          baseMemories.removeWhere((m) => m.id == rm.id);
+          final cid = 'mem_conflict_${rm.id}';
+          memoryConflicts[cid] = _MemoryPair(local: byId, incoming: rm);
+          conflicts.add(VaultConflict(
+            id: cid,
+            kind: VaultConflictKind.memoryConflict,
+            title: 'Memory edited in two places',
+            description: 'A companion memory was modified differently.',
+            localLabel: byId.content,
+            incomingLabel: rm.content,
+          ));
+        }
+        continue;
+      }
+      final sig = '${rm.category}|${rm.content.trim().toLowerCase()}';
+      if (seenContent.add(sig)) {
+        baseMemories.add(rm);
+        autoMergedMemories++;
+      }
+    }
+
+    // 4. Profile & baseline conflicts when values genuinely differ
+    _ProfileConflictPair? profileConflict;
+    final lProf = local.profile;
+    final rProf = incoming.profile;
+    if (lProf.name.trim() != rProf.name.trim() ||
+        lProf.averageCycleLength != rProf.averageCycleLength ||
+        lProf.averagePeriodLength != rProf.averagePeriodLength ||
+        local.unknownCycle != incoming.unknownCycle ||
+        local.dietPreference != incoming.dietPreference) {
+      const cid = 'profile_conflict';
+      profileConflict = const _ProfileConflictPair(id: cid);
+      conflicts.add(VaultConflict(
+        id: cid,
+        kind: VaultConflictKind.profileConflict,
+        title: 'Different profile preferences',
+        description: 'Both histories contain different name, diet, or baseline cycle lengths.',
+        localLabel: '${lProf.name} · ${lProf.averageCycleLength}d cycle · ${local.dietPreference}',
+        incomingLabel: '${rProf.name} · ${rProf.averageCycleLength}d cycle · ${incoming.dietPreference}',
+      ));
+    }
+
+    return VaultMergePlan._(
+      local: local,
+      incoming: incoming,
+      conflicts: conflicts,
+      autoMergedCycles: autoMergedCycles,
+      autoMergedLogs: autoMergedLogs,
+      autoMergedMemories: autoMergedMemories,
+      basePeriods: basePeriods,
+      baseLogs: baseLogs,
+      baseMemories: baseMemories,
+      periodConflicts: periodConflicts,
+      logConflicts: logConflicts,
+      memoryConflicts: memoryConflicts,
+      profileConflict: profileConflict,
+    );
+  }
+
+  @visibleForTesting
+  static Directory? defaultRecoveryDirOverride;
+
+  /// Writes a rollback JSON file before applying any destructive restore/merge.
+  static Future<File?> createPreMergeRecoveryCheckpoint({
+    Directory? directoryOverride,
+  }) async {
+    final snapshot = await VaultSnapshotData.captureLocal();
+    if (snapshot == null) return null;
+    try {
+      final baseDir = directoryOverride ??
+          defaultRecoveryDirOverride ??
+          await getApplicationDocumentsDirectory()
+              .timeout(const Duration(seconds: 2));
+      final recoveryDir = Directory('${baseDir.path}/recovery_points');
+      if (!await recoveryDir.exists()) {
+        await recoveryDir.create(recursive: true);
+      }
+      final ts = DateTime.now().toUtc().millisecondsSinceEpoch;
+      final file = File('${recoveryDir.path}/pre_merge_$ts.json');
+      final payload = snapshot.toVaultPayload(
+        accountKey: StorageService.activeScope,
+        displayId: StorageService.googleVaultEmail ??
+            StorageService.getCloudSyncId() ??
+            'local',
+        timestampUtc: DateTime.now().toUtc(),
+      );
+      await file.writeAsString(jsonEncode(payload), flush: true);
+      return file;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> commitSnapshotToActiveContainer(
+    VaultSnapshotData resolved, {
+    String? syncId,
+    bool markDirty = false,
+    bool createRecoveryPoint = true,
+    Directory? recoveryDirOverride,
+  }) async {
+    if (createRecoveryPoint) {
+      await createPreMergeRecoveryCheckpoint(
+        directoryOverride: recoveryDirOverride,
+      );
+    }
+    final now = DateTime.now().toUtc();
+    final metadata = <String, Object>{
+      'user_profile': jsonEncode(resolved.profile.toMap()),
+      'cycle_length_unknown': resolved.unknownCycle,
+      'period_length_unknown': resolved.unknownPeriod,
+      'onboarding_complete': resolved.onboardingComplete,
+      'legacy_starts_migrated': true,
+      'diet_preference': resolved.dietPreference,
+      'last_chat_session': jsonEncode(resolved.chatSession),
+      if (syncId != null && syncId.trim().isNotEmpty)
+        'cloud_sync_id': syncId.trim(),
+      'last_cloud_sync_time': now.toIso8601String(),
+      'sync_meta_v1': jsonEncode(resolved.syncMeta),
+      'cloud_sync_dirty': markDirty,
+      ...StorageService.metadataEntriesForNotifications(resolved.notifications),
+      ...StorageService.metadataEntriesForRefinement(resolved.refinement),
+    };
+    await StorageService.replaceSnapshotRows(
+      resolved.periods,
+      resolved.logs,
+      resolved.memories,
+      metadata,
+    );
+  }
+}
+
+class _PeriodPair {
+  final PeriodEntry? local;
+  final PeriodEntry? incoming;
+  const _PeriodPair({this.local, this.incoming});
+}
+
+class _LogPair {
+  final LogEntry? local;
+  final LogEntry? incoming;
+  const _LogPair({this.local, this.incoming});
+}
+
+class _MemoryPair {
+  final LunaMemoryEntry? local;
+  final LunaMemoryEntry? incoming;
+  const _MemoryPair({this.local, this.incoming});
+}
+
+class _ProfileConflictPair {
+  final String id;
+  const _ProfileConflictPair({required this.id});
+}
+
+String _dayKey(DateTime d) {
+  final cal = d.toCalendarDate();
+  return '${cal.year.toString().padLeft(4, '0')}-${cal.month.toString().padLeft(2, '0')}-${cal.day.toString().padLeft(2, '0')}';
+}
+
+List<String> _findLogFieldConflicts(LogEntry a, LogEntry b) {
+  final fields = <String>[];
+  if (a.mood != null && b.mood != null && a.mood != b.mood) {
+    fields.add('mood');
+  }
+  if (a.energyLevel != null &&
+      b.energyLevel != null &&
+      a.energyLevel != b.energyLevel) {
+    fields.add('energy');
+  }
+  if (a.sleepQuality != null &&
+      b.sleepQuality != null &&
+      a.sleepQuality != b.sleepQuality) {
+    fields.add('sleep');
+  }
+  if (a.flow != null && b.flow != null && a.flow != b.flow) {
+    fields.add('flow');
+  }
+  if (a.cramps != null && b.cramps != null && a.cramps != b.cramps) {
+    fields.add('cramps');
+  }
+  final na = a.notes?.trim() ?? '';
+  final nb = b.notes?.trim() ?? '';
+  if (na.isNotEmpty && nb.isNotEmpty && na != nb) {
+    fields.add('notes');
+  }
+  return fields;
+}
+
+LogEntry _combineLogsExplicit(
+  LogEntry local,
+  LogEntry incoming,
+  Set<String> periodDayKeys,
+) {
+  final notesList = <String>[
+    if (local.notes != null && local.notes!.trim().isNotEmpty)
+      local.notes!.trim(),
+  ];
+  final incNote = incoming.notes?.trim();
+  if (incNote != null &&
+      incNote.isNotEmpty &&
+      !notesList.contains(incNote)) {
+    notesList.add(incNote);
+  }
+  final dk = _dayKey(local.date);
+  return LogEntry(
+    id: local.id,
+    date: local.date.toCalendarDate(),
+    mood: local.mood ?? incoming.mood,
+    energyLevel: local.energyLevel ?? incoming.energyLevel,
+    sleepQuality: local.sleepQuality ?? incoming.sleepQuality,
+    flow: local.flow ?? incoming.flow,
+    cramps: local.cramps ?? incoming.cramps,
+    symptoms: LogEntry.canonicalizeSymptoms([...local.symptoms, ...incoming.symptoms]),
+    notes: notesList.isEmpty ? null : notesList.join(' · '),
+    periodStarted: periodDayKeys.contains(dk) ||
+        local.periodStarted ||
+        incoming.periodStarted,
+  );
+}
+
+String _summarizeLog(LogEntry e) {
+  final parts = <String>[
+    if (e.mood != null) 'Mood: ${e.mood!.label}',
+    if (e.flow != null) 'Flow: ${e.flow!.name}',
+    if (e.cramps != null) 'Cramps: ${e.cramps!.name}',
+    if (e.energyLevel != null) 'Energy: ${e.energyLevel}/5',
+    if (e.sleepQuality != null) 'Sleep: ${e.sleepQuality!.name}',
+    if (e.symptoms.isNotEmpty) e.symptoms.take(2).join(', '),
+  ];
+  if (parts.isEmpty) {
+    return (e.notes != null && e.notes!.trim().isNotEmpty)
+        ? e.notes!.trim()
+        : 'Logged entry';
+  }
+  return parts.join(' · ');
+}
+
+List<Map<String, dynamic>> _mergeChats(
+  List<Map<String, dynamic>> localChat,
+  List<Map<String, dynamic>> incomingChat,
+) {
+  if (localChat.isEmpty) return incomingChat;
+  if (incomingChat.isEmpty) return localChat;
+  final seen = <String>{};
+  final combined = <Map<String, dynamic>>[];
+  for (final msg in [...localChat, ...incomingChat]) {
+    final key = '${msg['time'] ?? ''}|${msg['isUser'] ?? ''}|${msg['text'] ?? ''}';
+    if (seen.add(key)) {
+      combined.add(msg);
+    }
+  }
+  if (combined.every(
+      (m) => m['time'] is String && DateTime.tryParse(m['time'] as String) != null)) {
+    combined.sort((a, b) => DateTime.parse(a['time'] as String)
+        .toUtc()
+        .compareTo(DateTime.parse(b['time'] as String).toUtc()));
+  } else {
+    return listEquals(
+            localChat.map((e) => e['text']).toList(),
+            incomingChat.map((e) => e['text']).toList())
+        ? localChat
+        : (incomingChat.length > localChat.length ? incomingChat : localChat);
+  }
+  return combined.length > 60 ? combined.sublist(combined.length - 60) : combined;
+}

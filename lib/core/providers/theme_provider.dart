@@ -13,6 +13,10 @@ final phaseColorsProvider = Provider<PhaseColors>((ref) {
   if (!hasCycle) {
     return PhaseConstants.neutralColors;
   }
+  final cycleState = ref.watch(cycleStateProvider);
+  if (cycleState == null || cycleState.isPhaseCalibrating) {
+    return PhaseConstants.neutralColors;
+  }
   final phase = ref.watch(currentPhaseProvider);
   return PhaseConstants.getPhaseInfo(phase).colors;
 });
@@ -25,6 +29,8 @@ final themeProvider = Provider<ThemeData>((ref) {
 final isComfortModeProvider = Provider<bool>((ref) {
   final hasCycle = ref.watch(hasCycleAnchorProvider);
   if (!hasCycle) return false;
+  final cycleState = ref.watch(cycleStateProvider);
+  if (cycleState == null || cycleState.isPhaseCalibrating) return false;
   final phase = ref.watch(currentPhaseProvider);
   return PhaseConstants.isComfortMode(phase);
 });

@@ -9,9 +9,11 @@ import 'package:open_filex/open_filex.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../../core/constants/phase_constants.dart';
+import '../../core/services/admin_pin_service.dart';
 import '../../core/services/deepseek_service.dart';
 import '../../core/services/storage_service.dart';
 import '../../core/services/telemetry_service.dart';
+import 'admin_pin_ui.dart';
 
 // ── Firebase Realtime Database REST endpoints ────────────────────────────────
 const _dbBase =
@@ -37,6 +39,7 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
   bool _isAdmin = false;
   int _tapCount = 0;
   DateTime? _lastTapTime;
+  bool _verifyingAdminPin = false;
 
   // Telemetry state
   TokenMetrics _metrics = TokenMetrics.empty();
@@ -80,7 +83,8 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
   }
 
   // ── Secret 5-Tap Admin Unlock ─────────────────────────────────────────────
-  void _onTitleTap() {
+  Future<void> _onTitleTap() async {
+    if (_verifyingAdminPin) return;
     final now = DateTime.now();
     if (_lastTapTime == null || now.difference(_lastTapTime!).inSeconds > 2) {
       _tapCount = 1;
@@ -92,12 +96,36 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
     if (_tapCount >= 5) {
       _tapCount = 0;
       HapticFeedback.heavyImpact();
-      setState(() => _isAdmin = !_isAdmin);
-      _showSnack(_isAdmin ? 'Admin Mode Unlocked 🛠️' : 'Admin Mode Closed');
+
       if (_isAdmin) {
-        _fetchTelemetry();
-        _fetchRemoteKey();
+        setState(() => _isAdmin = false);
+        _showSnack('Admin Mode Closed');
+        return;
       }
+
+      _verifyingAdminPin = true;
+      try {
+        final pinEnabled = await AdminPinService.isEnabled();
+        if (!mounted) return;
+        if (pinEnabled) {
+          final unlocked = await showAdminPinGateDialog(
+            context,
+            colors: widget.colors,
+          );
+          if (!unlocked || !mounted) return;
+        }
+      } catch (_) {
+        if (mounted) _showSnack('Could not verify Admin PIN');
+        return;
+      } finally {
+        _verifyingAdminPin = false;
+      }
+
+      if (!mounted) return;
+      setState(() => _isAdmin = true);
+      _showSnack('Admin Mode Unlocked 🛠️');
+      _fetchTelemetry();
+      _fetchRemoteKey();
     } else if (_tapCount >= 3) {
       HapticFeedback.selectionClick();
     }
@@ -533,7 +561,14 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(msg, style: GoogleFonts.dmSans(fontSize: 13)),
+        content: Text(
+          msg,
+          style: GoogleFonts.dmSans(
+            fontSize: 13,
+            fontWeight: FontWeight.w500,
+            color: const Color(0xFFF5F1FC),
+          ),
+        ),
         backgroundColor: const Color(0xFF2A1F3D),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
         behavior: SnackBarBehavior.floating,
@@ -561,6 +596,7 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
                 ),
                 Expanded(
                   child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
                     onTap: _onTitleTap,
                     child: Column(children: [
                       Row(
@@ -708,6 +744,13 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
                             ? 'Unlimited AI mode active on this device ✓'
                             : 'Standard daily AI limit restored');
                       },
+                    ),
+                    const SizedBox(height: 16),
+
+                    // 3b. Optional Local Admin PIN Lock
+                    AdminPinManagementCard(
+                      colors: c,
+                      onFeedback: _showSnack,
                     ),
                     const SizedBox(height: 16),
 
@@ -1440,12 +1483,14 @@ class _VersionCardState extends State<_VersionCard> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Row(children: [
-                  Text('Edit ${widget.ver.version}',
-                      style: GoogleFonts.dmSans(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w700,
-                          color: c.onSurface)),
-                  const Spacer(),
+                  Expanded(
+                    child: Text('Edit ${widget.ver.version}',
+                        overflow: TextOverflow.ellipsis,
+                        style: GoogleFonts.dmSans(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                            color: c.onSurface)),
+                  ),
                   IconButton(
                     icon: const Icon(Icons.close, size: 16),
                     onPressed: () => setState(() => _editing = false),
@@ -1498,51 +1543,58 @@ class _VersionCardState extends State<_VersionCard> {
           : Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(children: [
-                  if (widget.isLatest)
-                    Container(
-                      margin: const EdgeInsets.only(right: 8),
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 8, vertical: 3),
-                      decoration: BoxDecoration(
-                          color: c.primary.withValues(alpha: 0.2),
-                          borderRadius: BorderRadius.circular(10)),
-                      child: Text('LATEST',
-                          style: GoogleFonts.dmSans(
-                              fontSize: 9,
-                              fontWeight: FontWeight.w800,
-                              color: c.accent,
-                              letterSpacing: 1)),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      child: Wrap(
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        spacing: 8,
+                        runSpacing: 4,
+                        children: [
+                          if (widget.isLatest)
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 8, vertical: 3),
+                              decoration: BoxDecoration(
+                                  color: c.primary.withValues(alpha: 0.2),
+                                  borderRadius: BorderRadius.circular(10)),
+                              child: Text('LATEST',
+                                  style: GoogleFonts.dmSans(
+                                      fontSize: 9,
+                                      fontWeight: FontWeight.w800,
+                                      color: c.accent,
+                                      letterSpacing: 1)),
+                            ),
+                          Text(widget.ver.version,
+                              style: GoogleFonts.dmSans(
+                                  fontSize: 17,
+                                  fontWeight: FontWeight.w700,
+                                  color: c.onSurface)),
+                          if (dateStr.isNotEmpty)
+                            Text(dateStr,
+                                style: GoogleFonts.dmSans(
+                                    fontSize: 11,
+                                    color: c.onSurface.withValues(alpha: 0.3))),
+                        ],
+                      ),
                     ),
-                  Expanded(
-                    child: Text(widget.ver.version,
-                        overflow: TextOverflow.ellipsis,
-                        style: GoogleFonts.dmSans(
-                            fontSize: 17,
-                            fontWeight: FontWeight.w700,
-                            color: c.onSurface)),
-                  ),
-                  const SizedBox(width: 8),
-                  if (dateStr.isNotEmpty)
-                    Text(dateStr,
-                        style: GoogleFonts.dmSans(
-                            fontSize: 11,
-                            color: c.onSurface.withValues(alpha: 0.3))),
-                  if (widget.isAdmin) ...[
-                    const SizedBox(width: 8),
-                    GestureDetector(
-                      onTap: () => setState(() => _editing = true),
-                      child: Icon(Icons.edit_outlined,
-                          size: 16, color: c.accent.withValues(alpha: 0.7)),
-                    ),
-                    const SizedBox(width: 8),
-                    GestureDetector(
-                      onTap: widget.onDelete,
-                      child: Icon(Icons.delete_outline_rounded,
-                          size: 16, color: Colors.red.withValues(alpha: 0.6)),
-                    ),
+                    if (widget.isAdmin) ...[
+                      const SizedBox(width: 8),
+                      GestureDetector(
+                        onTap: () => setState(() => _editing = true),
+                        child: Icon(Icons.edit_outlined,
+                            size: 16, color: c.accent.withValues(alpha: 0.7)),
+                      ),
+                      const SizedBox(width: 8),
+                      GestureDetector(
+                        onTap: widget.onDelete,
+                        child: Icon(Icons.delete_outline_rounded,
+                            size: 16, color: Colors.red.withValues(alpha: 0.6)),
+                      ),
+                    ],
                   ],
-                ]),
+                ),
 
                 if (widget.ver.description.isNotEmpty) ...[
                   const SizedBox(height: 6),
@@ -1558,6 +1610,7 @@ class _VersionCardState extends State<_VersionCard> {
                 Row(
                   children: [
                     Expanded(
+                      flex: 3,
                       child: GestureDetector(
                         onTap: widget.anyDownloading ? null : widget.onInstall,
                         child: AnimatedContainer(
@@ -1628,29 +1681,37 @@ class _VersionCardState extends State<_VersionCard> {
                       ),
                     ),
                     const SizedBox(width: 8),
-                    GestureDetector(
-                      onTap: widget.onOpenBrowser,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 14, vertical: 13),
-                        decoration: BoxDecoration(
-                          color: c.surface.withValues(alpha: 0.9),
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(
-                              color: c.onSurface.withValues(alpha: 0.12)),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(Icons.open_in_new_rounded,
-                                size: 15, color: c.accent),
-                            const SizedBox(width: 6),
-                            Text('Browser',
-                                style: GoogleFonts.dmSans(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w700,
-                                    color: c.onSurface)),
-                          ],
+                    Expanded(
+                      flex: 2,
+                      child: GestureDetector(
+                        onTap: widget.onOpenBrowser,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 10, vertical: 13),
+                          decoration: BoxDecoration(
+                            color: c.surface.withValues(alpha: 0.9),
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(
+                                color: c.onSurface.withValues(alpha: 0.12)),
+                          ),
+                          child: Center(
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(Icons.open_in_new_rounded,
+                                      size: 15, color: c.accent),
+                                  const SizedBox(width: 6),
+                                  Text('Browser',
+                                      style: GoogleFonts.dmSans(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w700,
+                                          color: c.onSurface)),
+                                ],
+                              ),
+                            ),
+                          ),
                         ),
                       ),
                     ),

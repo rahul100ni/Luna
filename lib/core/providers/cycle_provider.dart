@@ -48,7 +48,7 @@ class ProfileNotifier extends StateNotifier<UserProfile?> {
       isCycleLengthUnknown: StorageService.isCycleLengthUnknown(),
     );
     NotificationService.schedulePhaseNotifications(cycleState);
-    CloudGroundTruthService.syncAll();
+    CloudGroundTruthService.syncIfConnected();
   }
 
   /// Syncs profile.lastPeriodStart. Internal use only.
@@ -69,7 +69,7 @@ class ProfileNotifier extends StateNotifier<UserProfile?> {
       isCycleLengthUnknown: StorageService.isCycleLengthUnknown(),
     );
     NotificationService.schedulePhaseNotifications(cycleState);
-    CloudGroundTruthService.syncAll();
+    CloudGroundTruthService.syncIfConnected();
   }
 
   Future<void> updateCycleLengths({int? cycleLength, int? periodLength}) async {
@@ -89,7 +89,7 @@ class ProfileNotifier extends StateNotifier<UserProfile?> {
       isCycleLengthUnknown: StorageService.isCycleLengthUnknown(),
     );
     NotificationService.schedulePhaseNotifications(cycleState);
-    CloudGroundTruthService.syncAll();
+    CloudGroundTruthService.syncIfConnected();
   }
 
   Future<void> clear() async {
@@ -313,7 +313,7 @@ class PeriodHistoryNotifier extends StateNotifier<List<PeriodEntry>> {
       );
       NotificationService.schedulePhaseNotifications(cycleState);
     }
-    CloudGroundTruthService.syncAll();
+    CloudGroundTruthService.syncIfConnected();
   }
 
   /// Clears the user-specified period stop date for the cycle containing [date],
@@ -353,7 +353,7 @@ class PeriodHistoryNotifier extends StateNotifier<List<PeriodEntry>> {
       );
       NotificationService.schedulePhaseNotifications(cycleState);
     }
-    CloudGroundTruthService.syncAll();
+    CloudGroundTruthService.syncIfConnected();
   }
 
   Future<void> removePeriodEntry(String id) async {
@@ -502,7 +502,7 @@ class LogEntriesNotifier extends StateNotifier<List<LogEntry>> {
       );
       NotificationService.schedulePhaseNotifications(cycleState);
     }
-    CloudGroundTruthService.syncAll();
+    CloudGroundTruthService.syncIfConnected();
   }
 
   Future<void> deleteEntry(String id) async {
@@ -539,7 +539,7 @@ class LogEntriesNotifier extends StateNotifier<List<LogEntry>> {
       );
       NotificationService.schedulePhaseNotifications(cycleState);
     }
-    CloudGroundTruthService.syncAll();
+    CloudGroundTruthService.syncIfConnected();
   }
 
   Future<void> deleteTodayEntry() async {
@@ -581,7 +581,7 @@ class LogEntriesNotifier extends StateNotifier<List<LogEntry>> {
     await syncActiveCycleBleedDuration(todayNorm);
     await _recomputePeriodLength();
     await StorageService.invalidateDailyAiCaches();
-    CloudGroundTruthService.syncAll();
+    CloudGroundTruthService.syncIfConnected();
   }
 
   /// Restores a previous snapshot of LogEntry for a specific date (Universal Undo)
@@ -641,7 +641,7 @@ class LogEntriesNotifier extends StateNotifier<List<LogEntry>> {
       );
       NotificationService.schedulePhaseNotifications(cycleState);
     }
-    CloudGroundTruthService.syncAll();
+    CloudGroundTruthService.syncIfConnected();
   }
 
   static bool _isActiveBleedFlow(FlowLevel? flow) =>

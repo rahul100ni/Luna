@@ -538,7 +538,9 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
     final isBleedWindow = daysSinceAnchor != null &&
         daysSinceAnchor >= 0 &&
         daysSinceAnchor <= 10;
-    final showFlowOnMainScreen = _periodStarted || isBleedWindow || _flow != null;
+    final showFlowOnMainScreen = _periodStarted ||
+        isBleedWindow ||
+        (_flow != null && _flow != FlowLevel.spotting);
 
     // Inline detail badge for summary (no duplicate flow if shown on main)
     final List<String> detailSet = [
@@ -660,7 +662,12 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
 
                 Expanded(
                   child: SingleChildScrollView(
-                    padding: const EdgeInsets.fromLTRB(22, 16, 22, 110),
+                    padding: EdgeInsets.fromLTRB(
+                      22,
+                      16,
+                      22,
+                      140 + MediaQuery.paddingOf(context).bottom,
+                    ),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
@@ -745,6 +752,8 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                           energy: _energy,
                           suggestedEnergy: suggestedEnergy,
                           isPersonalized: isPersonalized,
+                          hasCycleBaseline:
+                              hasCycleAnchor && !isPhaseCalibrating,
                           colors: colors,
                           onChanged: (v) => setState(() => _energy = v),
                         ),
@@ -975,7 +984,10 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                                 children: [
                                   Expanded(
                                     child: Text(
-                                      'PERIOD FLOW · DAY ${daysSinceAnchor != null ? daysSinceAnchor + 1 : 1}',
+                                      (daysSinceAnchor != null ||
+                                              _periodStarted)
+                                          ? 'PERIOD FLOW · DAY ${daysSinceAnchor != null ? daysSinceAnchor + 1 : 1}'
+                                          : 'FLOW INTENSITY',
                                       overflow: TextOverflow.ellipsis,
                                       style: GoogleFonts.dmSans(
                                         fontSize: 10,
@@ -1372,6 +1384,7 @@ class _EnergySection extends StatelessWidget {
   final int? energy;
   final int suggestedEnergy;
   final bool isPersonalized;
+  final bool hasCycleBaseline;
   final PhaseColors colors;
   final ValueChanged<int?> onChanged;
 
@@ -1379,6 +1392,7 @@ class _EnergySection extends StatelessWidget {
     required this.energy,
     required this.suggestedEnergy,
     this.isPersonalized = false,
+    this.hasCycleBaseline = true,
     required this.colors,
     required this.onChanged,
   });
@@ -1455,25 +1469,31 @@ class _EnergySection extends StatelessWidget {
                                 child: Row(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
-                                    Container(
-                                      width: 5,
-                                      height: 5,
-                                      decoration: BoxDecoration(
-                                        shape: BoxShape.circle,
-                                        color: colors.accent.withValues(alpha: 0.70),
+                                    if (isPersonalized || hasCycleBaseline) ...[
+                                      Container(
+                                        width: 5,
+                                        height: 5,
+                                        decoration: BoxDecoration(
+                                          shape: BoxShape.circle,
+                                          color: colors.accent.withValues(alpha: 0.70),
+                                        ),
                                       ),
-                                    ),
-                                    const SizedBox(width: 6),
+                                      const SizedBox(width: 6),
+                                    ],
                                     Flexible(
                                       child: Text(
                                         isPersonalized
                                             ? 'Your usual · ${_words[suggestedEnergy - 1]}'
-                                            : 'Predicted · ${_words[suggestedEnergy - 1]}',
+                                            : (hasCycleBaseline
+                                                ? 'Predicted · ${_words[suggestedEnergy - 1]}'
+                                                : 'Tap slider to log'),
                                         overflow: TextOverflow.ellipsis,
                                         style: GoogleFonts.dmSans(
                                           fontSize: 13,
                                           fontWeight: FontWeight.w500,
-                                          color: colors.accent.withValues(alpha: 0.72),
+                                          color: (isPersonalized || hasCycleBaseline)
+                                              ? colors.accent.withValues(alpha: 0.72)
+                                              : colors.onSurface.withValues(alpha: 0.45),
                                         ),
                                       ),
                                     ),

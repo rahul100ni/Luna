@@ -32,6 +32,7 @@ const kNotifDailyMinute = 'notif_daily_minute';
 
 class NotificationService {
   static bool _initialized = false;
+  static Future<void>? _initInFlight;
   static final FlutterLocalNotificationsPlugin _plugin =
       FlutterLocalNotificationsPlugin();
 
@@ -42,49 +43,60 @@ class NotificationService {
 
   static const Color brandColor = Color(0xFFD94F6E);
 
-  /// Initializes timezone data, notification channels, and Android settings
-  static Future<void> init() async {
+  /// Initializes timezone data, notification channels, and Android settings.
+  /// Idempotent and single-flight safe when triggered asynchronously at launch.
+  static Future<void> init() {
+    if (_initialized) return Future.value();
+    return _initInFlight ??= _initInternal();
+  }
+
+  static Future<void> _initInternal() async {
     try {
-      // 1. Initialize Timezone database and align with local device offset
-      tz.initializeTimeZones();
-      _configureLocalTimezone();
-    } catch (e) {
-      debugPrint('NotificationService timezone init error: $e');
-    }
-
-    try {
-      // 2. Android Initialization Settings with universal app launcher icon
-      const androidInit = AndroidInitializationSettings('@mipmap/ic_launcher');
-      const initSettings = InitializationSettings(android: androidInit);
-
-      _initialized = await _plugin.initialize(
-        initSettings,
-        onDidReceiveNotificationResponse: (details) {
-          // App opened from notification: can deeplink here in future
-        },
-      ) ?? false;
-    } catch (e) {
-      debugPrint('NotificationService init error: $e');
-    }
-
-    try {
-      // 3. Create high-importance notification channel for Android 8.0+ (API 26+)
-      final androidPlugin = _plugin.resolvePlatformSpecificImplementation<
-          AndroidFlutterLocalNotificationsPlugin>();
-
-      if (androidPlugin != null) {
-        const channel = AndroidNotificationChannel(
-          channelId,
-          channelName,
-          description: channelDescription,
-          importance: Importance.high,
-          enableVibration: true,
-          playSound: true,
-        );
-        await androidPlugin.createNotificationChannel(channel);
+      try {
+        // 1. Initialize Timezone database and align with local device offset
+        tz.initializeTimeZones();
+        _configureLocalTimezone();
+      } catch (e) {
+        debugPrint('NotificationService timezone init error: $e');
       }
-    } catch (e) {
-      debugPrint('NotificationChannel creation error: $e');
+
+      try {
+        // 2. Android Initialization Settings with universal app launcher icon
+        const androidInit = AndroidInitializationSettings('@mipmap/ic_launcher');
+        const initSettings = InitializationSettings(android: androidInit);
+
+        _initialized = await _plugin.initialize(
+              initSettings,
+              onDidReceiveNotificationResponse: (details) {
+                // App opened from notification: can deeplink here in future
+              },
+            ) ??
+            false;
+      } catch (e) {
+        debugPrint('NotificationService init error: $e');
+      }
+
+      try {
+        // 3. Create high-importance notification channel for Android 8.0+ (API 26+)
+        final androidPlugin = _plugin.resolvePlatformSpecificImplementation<
+            AndroidFlutterLocalNotificationsPlugin>();
+
+        if (androidPlugin != null) {
+          const channel = AndroidNotificationChannel(
+            channelId,
+            channelName,
+            description: channelDescription,
+            importance: Importance.high,
+            enableVibration: true,
+            playSound: true,
+          );
+          await androidPlugin.createNotificationChannel(channel);
+        }
+      } catch (e) {
+        debugPrint('NotificationChannel creation error: $e');
+      }
+    } finally {
+      _initInFlight = null;
     }
   }
 
@@ -246,16 +258,31 @@ class NotificationService {
 
   /// Schedules all phase-aware and daily reminder notifications respecting user preferences
   static Future<void> schedulePhaseNotifications(CycleState state) async {
+    if (_initInFlight != null) {
+      await _initInFlight;
+    }
     if (!_initialized) return;
     await _plugin.cancelAll();
 
-    final prefs = await SharedPreferences.getInstance();
-    final dailyCheckinEnabled = prefs.getBool(kNotifDailyCheckin) ?? true;
-    final periodSoonEnabled = prefs.getBool(kNotifPeriodSoon) ?? true;
-    final phaseChangeEnabled = prefs.getBool(kNotifPhaseChange) ?? true;
-    final pmsEnabled = prefs.getBool(kNotifPms) ?? true;
-    final dailyHour = prefs.getInt(kNotifDailyHour) ?? 20;
-    final dailyMinute = prefs.getInt(kNotifDailyMinute) ?? 0;
+    final prefs = StorageService.isInitialized ? null : await SharedPreferences.getInstance();
+    final dailyCheckinEnabled = StorageService.isInitialized
+        ? await StorageService.getNotificationBool(kNotifDailyCheckin)
+        : (prefs!.getBool(kNotifDailyCheckin) ?? true);
+    final periodSoonEnabled = StorageService.isInitialized
+        ? await StorageService.getNotificationBool(kNotifPeriodSoon)
+        : (prefs!.getBool(kNotifPeriodSoon) ?? true);
+    final phaseChangeEnabled = StorageService.isInitialized
+        ? await StorageService.getNotificationBool(kNotifPhaseChange)
+        : (prefs!.getBool(kNotifPhaseChange) ?? true);
+    final pmsEnabled = StorageService.isInitialized
+        ? await StorageService.getNotificationBool(kNotifPms)
+        : (prefs!.getBool(kNotifPms) ?? true);
+    final dailyHour = StorageService.isInitialized
+        ? await StorageService.getNotificationInt(kNotifDailyHour, defaultValue: 20)
+        : (prefs!.getInt(kNotifDailyHour) ?? 20);
+    final dailyMinute = StorageService.isInitialized
+        ? await StorageService.getNotificationInt(kNotifDailyMinute, defaultValue: 0)
+        : (prefs!.getInt(kNotifDailyMinute) ?? 0);
 
     final safeScheduleMode = await _getSafeScheduleMode();
 
@@ -268,7 +295,9 @@ class NotificationService {
       );
     }
 
-    final isUnknown = prefs.getBool('cycle_length_unknown') ?? false;
+    final isUnknown = StorageService.isInitialized
+        ? StorageService.isCycleLengthUnknown()
+        : (prefs?.getBool('cycle_length_unknown') ?? false);
     final profile = StorageService.getProfile();
     final history = await StorageService.getPeriodHistory();
     final activeCtx = profile != null
@@ -378,6 +407,9 @@ class NotificationService {
 
   /// Cancels all scheduled notifications (called on data reset)
   static Future<void> cancelAll() async {
+    if (_initInFlight != null) {
+      await _initInFlight;
+    }
     await _plugin.cancelAll();
   }
 

@@ -301,7 +301,7 @@ class _CalendarScreenState extends ConsumerState<CalendarScreen> with WidgetsBin
                   ),
 
                   // Bottom padding to clear floating nav bar
-                  const SizedBox(height: 100),
+                  SizedBox(height: 120 + MediaQuery.paddingOf(context).bottom),
                 ],
               ),
             ),
@@ -830,17 +830,21 @@ class _SelectedDayCard extends ConsumerWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          // ── Row 1: Date + Phase pill (Overflow-immune) ───────────────────
-          Row(
-            children: [
-              Expanded(
-                child: Column(
+          // ── Row 1: Date + Phase pill (Overflow-immune, zero truncation) ─
+          SizedBox(
+            width: double.infinity,
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
                   children: [
                     Text(
                       isToday ? 'Today' : DateFormat('EEEE, d MMMM').format(selectedDay),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
                       style: GoogleFonts.cormorantGaramond(
                         fontSize: 19,
                         fontWeight: FontWeight.w700,
@@ -860,10 +864,7 @@ class _SelectedDayCard extends ConsumerWidget {
                     ),
                   ],
                 ),
-              ),
-              const SizedBox(width: 8),
-              Flexible(
-                child: Container(
+                Container(
                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
                   decoration: BoxDecoration(
                     color: (hasAnchor && phase != null ? phaseAccent : colors.accent).withValues(alpha: 0.15),
@@ -893,8 +894,6 @@ class _SelectedDayCard extends ConsumerWidget {
                                       ? 'Extended · Day ${daysDiff + 1}'
                                       : '${isConfirmedStart || entry?.flow != null ? '' : 'Est. '}${phaseInfo.name} · Day ${state?.dayOfCycle ?? 0}')
                               : (hasAnchor ? 'Unrecorded Cycle' : 'Day View'),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
                           style: GoogleFonts.dmSans(
                             fontSize: 11,
                             fontWeight: FontWeight.w700,
@@ -905,8 +904,8 @@ class _SelectedDayCard extends ConsumerWidget {
                     ],
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
 
           const SizedBox(height: 12),

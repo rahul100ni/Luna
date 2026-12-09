@@ -58,6 +58,8 @@ class _LocalSnapshotState {
   final bool unknownPeriod;
   final String diet;
   final bool onboardingComplete;
+  final Map<String, dynamic> notifications;
+  final Map<String, int> refinement;
   final String digest;
 
   const _LocalSnapshotState({
@@ -71,6 +73,8 @@ class _LocalSnapshotState {
     required this.unknownPeriod,
     required this.diet,
     required this.onboardingComplete,
+    required this.notifications,
+    required this.refinement,
     required this.digest,
   });
 }
@@ -86,6 +90,8 @@ class _MergedVaultState {
   final bool onboardingComplete;
   final List<Map<String, dynamic>> chatSession;
   final Map<String, dynamic> syncMeta;
+  final Map<String, dynamic> notifications;
+  final Map<String, int> refinement;
   final bool mergedRemoteChanges;
   final List<String> conflictNotes;
 
@@ -100,6 +106,8 @@ class _MergedVaultState {
     required this.onboardingComplete,
     required this.chatSession,
     required this.syncMeta,
+    required this.notifications,
+    required this.refinement,
     required this.mergedRemoteChanges,
     required this.conflictNotes,
   });
@@ -118,6 +126,8 @@ class CloudGroundTruthService {
   static const String _syncBasePrefsPrefix = 'cloud_sync_base_v1_';
 
   static VoidCallback? onLocalDataMerged;
+  static Future<SyncResult?> Function()? onGoogleVaultSync;
+  static Future<SyncResult?> Function()? onGoogleVaultPendingSync;
 
   @visibleForTesting
   static DateTime Function()? nowOverride;
@@ -169,13 +179,41 @@ class CloudGroundTruthService {
     _syncGenerationByKey.clear();
     _pending = Future.value();
     onLocalDataMerged = null;
+    onGoogleVaultSync = null;
+    onGoogleVaultPendingSync = null;
     nowOverride = null;
+  }
+
+  /// Syncs automatically after local mutations ONLY when user explicitly opted in
+  /// (Google Vault linked OR legacy Sync ID configured). Pure local guests make zero network calls.
+  static Future<SyncResult?> syncIfConnected() async {
+    if (!StorageService.hasExplicitCloudOptIn()) return null;
+    if (StorageService.getProfile() == null) return null;
+    if (StorageService.isGoogleVaultEnabled && onGoogleVaultSync != null) {
+      return onGoogleVaultSync!();
+    }
+    final legacyId = StorageService.getCloudSyncId()?.trim();
+    if (legacyId == null || legacyId.isEmpty) return null;
+    return syncAll(explicitSyncId: legacyId);
   }
 
   /// Flushes queued offline mutations on reconnect or resume when dirty.
   static Future<SyncResult?> syncIfPending({String? explicitSyncId}) async {
     if (!StorageService.hasPendingCloudSync()) return null;
     if (StorageService.getProfile() == null) return null;
+    if (explicitSyncId == null) {
+      if (!StorageService.hasExplicitCloudOptIn()) return null;
+      if (StorageService.isGoogleVaultEnabled &&
+          onGoogleVaultPendingSync != null) {
+        return onGoogleVaultPendingSync!();
+      }
+      if (StorageService.isGoogleVaultEnabled && onGoogleVaultSync != null) {
+        return onGoogleVaultSync!();
+      }
+      final legacyId = StorageService.getCloudSyncId()?.trim();
+      if (legacyId == null || legacyId.isEmpty) return null;
+      return syncAll(explicitSyncId: legacyId);
+    }
     return syncAll(explicitSyncId: explicitSyncId);
   }
 
@@ -264,6 +302,7 @@ class CloudGroundTruthService {
           localUnknownCycle: localSnapshot.unknownCycle,
           localUnknownPeriod: localSnapshot.unknownPeriod,
           localDiet: localSnapshot.diet,
+          localNotifications: localSnapshot.notifications,
           base: base,
           serverNow: serverNow,
         );
@@ -281,6 +320,8 @@ class CloudGroundTruthService {
           localDiet: localSnapshot.diet,
           localOnboarded: localSnapshot.onboardingComplete,
           localChat: localSnapshot.chatSession,
+          localNotifications: localSnapshot.notifications,
+          localRefinement: localSnapshot.refinement,
           localMeta: adjustedLocalMeta,
           remoteData: remoteData,
         );
@@ -328,6 +369,7 @@ class CloudGroundTruthService {
             'is_cycle_length_unknown': merged.unknownCycle,
             'is_period_length_unknown': merged.unknownPeriod,
             'diet_preference': merged.dietPreference,
+            if (merged.refinement.isNotEmpty) 'refinement': merged.refinement,
           },
           'audit_trail': auditTrail,
           'last_synced_at': now.toIso8601String(),
@@ -339,6 +381,8 @@ class CloudGroundTruthService {
           'settings': {
             'onboarding_complete': merged.onboardingComplete,
             'diet_preference': merged.dietPreference,
+            if (merged.notifications.isNotEmpty)
+              'notifications': merged.notifications,
           },
           'chat_session': merged.chatSession,
           'snapshot_at': now.toIso8601String(),
@@ -399,6 +443,10 @@ class CloudGroundTruthService {
                 'last_cloud_sync_time': now.toIso8601String(),
                 'sync_meta_v1': jsonEncode(merged.syncMeta),
                 'cloud_sync_dirty': false,
+                ...StorageService.metadataEntriesForNotifications(
+                    merged.notifications),
+                ...StorageService.metadataEntriesForRefinement(
+                    merged.refinement),
               };
               await StorageService.replaceSnapshotRows(
                 merged.periods,
@@ -417,6 +465,7 @@ class CloudGroundTruthService {
                 unknownCycle: merged.unknownCycle,
                 unknownPeriod: merged.unknownPeriod,
                 diet: merged.dietPreference,
+                notifications: merged.notifications,
                 updatedAt: now,
               );
               onLocalDataMerged?.call();
@@ -436,6 +485,7 @@ class CloudGroundTruthService {
                 unknownCycle: merged.unknownCycle,
                 unknownPeriod: merged.unknownPeriod,
                 diet: merged.dietPreference,
+                notifications: merged.notifications,
                 updatedAt: now,
               );
             }
@@ -526,7 +576,8 @@ class CloudGroundTruthService {
         throw const FormatException('Empty Sync ID.');
       }
       final sanitizedKey = sanitizeAccountKey(syncId);
-      if (data['schema_version'] != 5 || data['account_key'] != sanitizedKey) {
+      if ((data['schema_version'] != 5 && data['schema_version'] != 6) ||
+          data['account_key'] != sanitizedKey) {
         throw const FormatException('Unrecognized snapshot or account.');
       }
       final absolute = data['absolute_ground_truth'] as Map;
@@ -612,6 +663,14 @@ class CloudGroundTruthService {
       final unknownCycle = baseline['is_cycle_length_unknown'] as bool? ?? false;
       final unknownPeriod = baseline['is_period_length_unknown'] as bool? ?? false;
       final onboarded = settings['onboarding_complete'] as bool? ?? true;
+      final notificationsRaw = settings['notifications'];
+      final notifications = notificationsRaw is Map
+          ? Map<String, dynamic>.from(notificationsRaw)
+          : const <String, dynamic>{};
+      final refinementRaw = baseline['refinement'];
+      final refinement = refinementRaw is Map
+          ? Map<String, dynamic>.from(refinementRaw)
+          : const <String, dynamic>{};
 
       final snapshotFallbackIso = _snapshotFallbackIso(
         data: data,
@@ -648,6 +707,8 @@ class CloudGroundTruthService {
         'last_cloud_sync_time': now.toIso8601String(),
         'sync_meta_v1': jsonEncode(normalizedMeta),
         'cloud_sync_dirty': false,
+        ...StorageService.metadataEntriesForNotifications(notifications),
+        ...StorageService.metadataEntriesForRefinement(refinement),
       };
       await StorageService.replaceSnapshotRows(periods, logs, memories, metadata);
       final prefs = await SharedPreferences.getInstance();
@@ -662,6 +723,7 @@ class CloudGroundTruthService {
         unknownCycle: unknownCycle,
         unknownPeriod: unknownPeriod,
         diet: diet,
+        notifications: StorageService.getNotificationPreferencesMap(),
         updatedAt: _ts(snapshotFallbackIso),
       );
       onLocalDataMerged?.call();
@@ -694,8 +756,7 @@ class CloudGroundTruthService {
       await StorageService.clearCloudSyncId();
       await StorageService.clearLastCloudSyncTime();
       await StorageService.clearCloudSyncDirty();
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.remove('$_syncBasePrefsPrefix$sanitizedKey');
+      await StorageService.removeScopedKey('$_syncBasePrefsPrefix$sanitizedKey');
       return true;
     } catch (_) {
       return false;
@@ -716,6 +777,8 @@ class CloudGroundTruthService {
     required String localDiet,
     required bool localOnboarded,
     required List<Map<String, dynamic>> localChat,
+    required Map<String, dynamic> localNotifications,
+    required Map<String, int> localRefinement,
     required Map<String, dynamic> localMeta,
     required Map<String, dynamic>? remoteData,
   }) {
@@ -741,13 +804,16 @@ class CloudGroundTruthService {
         onboardingComplete: localOnboarded,
         chatSession: localChat,
         syncMeta: normedLocalMeta,
+        notifications: localNotifications,
+        refinement: localRefinement,
         mergedRemoteChanges: false,
         conflictNotes: const [],
       );
     }
 
     try {
-      if (remoteData['schema_version'] != 5 ||
+      if ((remoteData['schema_version'] != 5 &&
+              remoteData['schema_version'] != 6) ||
           remoteData['account_key'] != sanitizedKey) {
         return null;
       }
@@ -1175,6 +1241,24 @@ class CloudGroundTruthService {
           : localDiet;
       final onboarded = localOnboarded || (settings['onboarding_complete'] as bool? ?? false);
 
+      final remoteNotifRaw = settings['notifications'];
+      final remoteNotif = remoteNotifRaw is Map
+          ? Map<String, dynamic>.from(remoteNotifRaw)
+          : const <String, dynamic>{};
+      final mergedNotifications = useRemoteProfile && remoteNotif.isNotEmpty
+          ? {...localNotifications, ...remoteNotif}
+          : {...remoteNotif, ...localNotifications};
+      final remoteRefRaw = baseline['refinement'];
+      final remoteRef = <String, int>{};
+      if (remoteRefRaw is Map) {
+        remoteRefRaw.forEach((k, v) {
+          if (v is num) remoteRef[k.toString()] = v.toInt();
+        });
+      }
+      final mergedRefinement = useRemoteProfile && remoteRef.isNotEmpty
+          ? {...localRefinement, ...remoteRef}
+          : {...remoteRef, ...localRefinement};
+
       final mergedChat = _mergeChatSessions(localChat, remoteChat);
       if (useRemoteProfile ||
           mergedProfile.lastPeriodStart != localProfile.lastPeriodStart?.toCalendarDate() ||
@@ -1182,6 +1266,7 @@ class CloudGroundTruthService {
           unknownPeriod != localUnknownPeriod ||
           diet != localDiet ||
           onboarded != localOnboarded ||
+          jsonEncode(mergedNotifications) != jsonEncode(localNotifications) ||
           jsonEncode(mergedChat) != jsonEncode(localChat)) {
         mergedRemoteChanges = true;
       }
@@ -1209,6 +1294,8 @@ class CloudGroundTruthService {
         onboardingComplete: onboarded,
         chatSession: mergedChat,
         syncMeta: mergedMeta,
+        notifications: mergedNotifications,
+        refinement: mergedRefinement,
         mergedRemoteChanges: mergedRemoteChanges,
         conflictNotes: conflictNotes,
       );
@@ -1318,6 +1405,8 @@ class CloudGroundTruthService {
     final unknownPeriod = StorageService.isPeriodLengthUnknown();
     final diet = StorageService.dietPreference;
     final onboardingComplete = StorageService.onboardingComplete;
+    final notifications = StorageService.getNotificationPreferencesMap();
+    final refinement = StorageService.getRefinementPreferencesMap();
     final digest = jsonEncode({
       'meta': syncMeta,
       'profile': profile.toMap(),
@@ -1329,6 +1418,8 @@ class CloudGroundTruthService {
       'unknownPeriod': unknownPeriod,
       'diet': diet,
       'onboarded': onboardingComplete,
+      'notifications': notifications,
+      'refinement': refinement,
     });
     return _LocalSnapshotState(
       profile: profile,
@@ -1341,6 +1432,8 @@ class CloudGroundTruthService {
       unknownPeriod: unknownPeriod,
       diet: diet,
       onboardingComplete: onboardingComplete,
+      notifications: notifications,
+      refinement: refinement,
       digest: digest,
     );
   }
@@ -1409,6 +1502,7 @@ class CloudGroundTruthService {
     required bool localUnknownCycle,
     required bool localUnknownPeriod,
     required String localDiet,
+    required Map<String, dynamic> localNotifications,
     required Map<String, dynamic>? base,
     required DateTime? serverNow,
   }) {
@@ -1513,6 +1607,7 @@ class CloudGroundTruthService {
       unknownCycle: localUnknownCycle,
       unknownPeriod: localUnknownPeriod,
       diet: localDiet,
+      notifications: localNotifications,
     );
     final profileMutated = profileIso != base['profile_updated_at'] ||
         _profileHash(localProfile) != base['profile_hash'] ||
@@ -1556,7 +1651,10 @@ class CloudGroundTruthService {
     SharedPreferences prefs,
     String sanitizedKey,
   ) {
-    final raw = prefs.getString('$_syncBasePrefsPrefix$sanitizedKey');
+    final key = '$_syncBasePrefsPrefix$sanitizedKey';
+    final raw = StorageService.isInitialized
+        ? StorageService.getScopedString(key)
+        : prefs.getString(key);
     if (raw == null || raw.isEmpty) return null;
     try {
       final decoded = jsonDecode(raw);
@@ -1577,6 +1675,7 @@ class CloudGroundTruthService {
     required bool unknownCycle,
     required bool unknownPeriod,
     required String diet,
+    required Map<String, dynamic> notifications,
     required DateTime updatedAt,
   }) async {
     final maxMeta = _maxTimestampInMeta(syncMeta);
@@ -1592,9 +1691,16 @@ class CloudGroundTruthService {
         unknownCycle: unknownCycle,
         unknownPeriod: unknownPeriod,
         diet: diet,
+        notifications: notifications,
       ),
     };
-    await prefs.setString('$_syncBasePrefsPrefix$sanitizedKey', jsonEncode(payload));
+    final key = '$_syncBasePrefsPrefix$sanitizedKey';
+    final encoded = jsonEncode(payload);
+    if (StorageService.isInitialized) {
+      await StorageService.setScopedString(key, encoded);
+    } else {
+      await prefs.setString(key, encoded);
+    }
   }
 
   static DateTime _maxTimestampInMeta(Map<String, dynamic> meta) {
@@ -1652,8 +1758,9 @@ class CloudGroundTruthService {
     required bool unknownCycle,
     required bool unknownPeriod,
     required String diet,
+    Map<String, dynamic> notifications = const {},
   }) =>
-      '$unknownCycle|$unknownPeriod|$diet';
+      '$unknownCycle|$unknownPeriod|$diet|${jsonEncode(notifications)}';
 
   static String? _nullableDayKey(DateTime? d) => d == null ? null : _dayKey(d);
 

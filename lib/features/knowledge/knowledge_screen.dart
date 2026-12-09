@@ -6,6 +6,7 @@ import 'package:go_router/go_router.dart';
 import '../../core/constants/phase_constants.dart';
 import '../../core/providers/cycle_provider.dart';
 import '../../core/providers/theme_provider.dart';
+import '../../core/services/cycle_engine.dart';
 import '../../shared/widgets/bottom_nav.dart';
 import '../../shared/widgets/phase_orb.dart';
 
@@ -161,17 +162,13 @@ class _PhaseDeepDiveState extends ConsumerState<_PhaseDeepDive> {
     final profile = ref.watch(profileProvider);
     final cycleState = ref.watch(cycleStateProvider);
     final hasPeriod = ref.watch(hasCycleAnchorProvider);
+    final isCalibrating = cycleState?.isPhaseCalibrating ?? false;
+    final hasKnownPhase = hasPeriod && cycleState != null && !isCalibrating;
     final cycleLen = profile?.averageCycleLength ?? 28;
     final periodLen = profile?.averagePeriodLength ?? 5;
 
-    final activePhase = (hasPeriod && cycleState != null)
-        ? cycleState.phase
-        : CyclePhase.ovulatory;
-
-    final selectedPhase = _overridePhase ?? activePhase;
-    final phaseInfo = PhaseConstants.getPhaseInfo(selectedPhase);
-    final dayRangeLabel = _getDayRange(phaseInfo.phase, cycleLen, periodLen);
-    final isLiveActivePhase = hasPeriod && cycleState != null && selectedPhase == cycleState.phase;
+    final CyclePhase? selectedPhase =
+        _overridePhase ?? (hasKnownPhase ? cycleState.phase : null);
 
     final allPhases = [
       CyclePhase.menstrual,
@@ -182,7 +179,12 @@ class _PhaseDeepDiveState extends ConsumerState<_PhaseDeepDive> {
     ];
 
     return ListView(
-      padding: const EdgeInsets.fromLTRB(20, 16, 20, 140),
+      padding: EdgeInsets.fromLTRB(
+        20,
+        16,
+        20,
+        140 + MediaQuery.paddingOf(context).bottom,
+      ),
       children: [
         // ── Phase Selector Chips ───────────────────────────────────────
         SizedBox(
@@ -195,10 +197,16 @@ class _PhaseDeepDiveState extends ConsumerState<_PhaseDeepDive> {
               final p = allPhases[index];
               final pInfo = PhaseConstants.getPhaseInfo(p);
               final isSelected = p == selectedPhase;
-              final isCurrent = hasPeriod && cycleState != null && p == cycleState.phase;
+              final isCurrent = hasKnownPhase && p == cycleState.phase;
 
               return GestureDetector(
-                onTap: () => setState(() => _overridePhase = p),
+                onTap: () => setState(() {
+                  if (!hasKnownPhase && _overridePhase == p) {
+                    _overridePhase = null;
+                  } else {
+                    _overridePhase = p;
+                  }
+                }),
                 child: AnimatedContainer(
                   duration: const Duration(milliseconds: 200),
                   padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
@@ -248,6 +256,151 @@ class _PhaseDeepDiveState extends ConsumerState<_PhaseDeepDive> {
 
         const SizedBox(height: 16),
 
+        if (selectedPhase == null) ...[
+          _buildNoPhaseYetView(
+            context,
+            hasPeriod: hasPeriod,
+            dayOfCycle: cycleState?.dayOfCycle ?? 0,
+            isCalibrating: isCalibrating,
+          ),
+        ] else ...[
+          ..._buildPhaseDetails(
+            phaseInfo: PhaseConstants.getPhaseInfo(selectedPhase),
+            cycleState: cycleState,
+            hasKnownPhase: hasKnownPhase,
+            cycleLen: cycleLen,
+            periodLen: periodLen,
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildNoPhaseYetView(
+    BuildContext context, {
+    required bool hasPeriod,
+    required int dayOfCycle,
+    required bool isCalibrating,
+  }) {
+    final nc = widget.colors;
+    final badgeLabel =
+        isCalibrating ? 'CALIBRATING RHYTHM' : 'NO CYCLE DATA YET';
+    final headline = isCalibrating ? 'Learning Your Cycle' : 'Cycle Library';
+    final body = isCalibrating
+        ? 'Cycle Day $dayOfCycle — Luna is waiting for your real cycle length history before calling your current phase. Tap any phase chip above to read the hormone science.'
+        : 'Luna does not guess your phase before you log a period start date. Tap any phase chip above to explore how each phase works, or log your cycle anytime.';
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(24),
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [nc.surface, nc.background],
+            ),
+            borderRadius: BorderRadius.circular(28),
+            border: Border.all(
+              color: nc.primary.withValues(alpha: 0.25),
+              width: 1.2,
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: BoxDecoration(
+                  color: nc.primary.withValues(alpha: 0.18),
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: nc.primary.withValues(alpha: 0.35)),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Text('🌙', style: TextStyle(fontSize: 12)),
+                    const SizedBox(width: 6),
+                    Flexible(
+                      child: Text(
+                        badgeLabel,
+                        style: GoogleFonts.dmSans(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.8,
+                          color: nc.accent,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 14),
+              Text(
+                headline,
+                style: GoogleFonts.cormorantGaramond(
+                  fontSize: 32,
+                  fontWeight: FontWeight.w700,
+                  color: nc.onSurface,
+                  height: 1.1,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                body,
+                style: GoogleFonts.dmSans(
+                  fontSize: 13.5,
+                  color: nc.onSurface.withValues(alpha: 0.72),
+                  height: 1.5,
+                ),
+              ),
+              if (!hasPeriod) ...[
+                const SizedBox(height: 18),
+                InkWell(
+                  onTap: () => context.push('/log'),
+                  borderRadius: BorderRadius.circular(14),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 14, vertical: 9),
+                    decoration: BoxDecoration(
+                      color: nc.primary.withValues(alpha: 0.18),
+                      borderRadius: BorderRadius.circular(14),
+                      border:
+                          Border.all(color: nc.primary.withValues(alpha: 0.35)),
+                    ),
+                    child: Text(
+                      'Log period start →',
+                      style: GoogleFonts.dmSans(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                        color: nc.accent,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ).animate().fadeIn(),
+      ],
+    );
+  }
+
+  List<Widget> _buildPhaseDetails({
+    required PhaseInfo phaseInfo,
+    required CycleState? cycleState,
+    required bool hasKnownPhase,
+    required int cycleLen,
+    required int periodLen,
+  }) {
+    final dayRangeLabel = _getDayRange(phaseInfo.phase, cycleLen, periodLen);
+    final isLiveActivePhase =
+        hasKnownPhase && cycleState != null && phaseInfo.phase == cycleState.phase;
+
+    return [
         // ── Balanced Luxury Phase Hero Card ─────────────────────────────
         Container(
           padding: const EdgeInsets.all(24),
@@ -296,15 +449,17 @@ class _PhaseDeepDiveState extends ConsumerState<_PhaseDeepDive> {
                             children: [
                               Text(phaseInfo.emoji, style: const TextStyle(fontSize: 12)),
                               const SizedBox(width: 6),
-                              Text(
-                                isLiveActivePhase
-                                    ? 'CURRENT PHASE · ${dayRangeLabel.toUpperCase()}'
-                                    : 'PHASE ${_getPhaseNumber(phaseInfo.phase)} · ${dayRangeLabel.toUpperCase()}',
-                                style: GoogleFonts.dmSans(
-                                  fontSize: 10,
-                                  fontWeight: FontWeight.w700,
-                                  letterSpacing: 0.8,
-                                  color: phaseInfo.colors.accent,
+                              Flexible(
+                                child: Text(
+                                  isLiveActivePhase
+                                      ? 'CURRENT PHASE · ${dayRangeLabel.toUpperCase()}'
+                                      : 'PHASE ${_getPhaseNumber(phaseInfo.phase)} · ${dayRangeLabel.toUpperCase()}',
+                                  style: GoogleFonts.dmSans(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w700,
+                                    letterSpacing: 0.8,
+                                    color: phaseInfo.colors.accent,
+                                  ),
                                 ),
                               ),
                             ],
@@ -351,12 +506,14 @@ class _PhaseDeepDiveState extends ConsumerState<_PhaseDeepDive> {
                 children: [
                   Icon(Icons.auto_awesome, size: 14, color: phaseInfo.colors.accent),
                   const SizedBox(width: 8),
-                  Text(
-                    phaseInfo.vibe,
-                    style: GoogleFonts.dmSans(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: phaseInfo.colors.accent,
+                  Expanded(
+                    child: Text(
+                      phaseInfo.vibe,
+                      style: GoogleFonts.dmSans(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: phaseInfo.colors.accent,
+                      ),
                     ),
                   ),
                 ],
@@ -426,8 +583,7 @@ class _PhaseDeepDiveState extends ConsumerState<_PhaseDeepDive> {
           color: const Color(0xFFF2B43A),
           colors: widget.colors,
         ).animate(delay: 250.ms).fadeIn(),
-      ],
-    );
+      ];
   }
 
   String _getPhaseNumber(CyclePhase phase) {

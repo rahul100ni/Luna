@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:go_router/go_router.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import '../../core/constants/phase_constants.dart';
 import '../../core/providers/cycle_provider.dart';
 import '../../core/providers/theme_provider.dart';
@@ -10,6 +9,9 @@ import '../../core/services/cycle_engine.dart';
 import '../../core/services/notification_service.dart';
 import '../../core/services/storage_service.dart';
 import '../../core/services/cloud_ground_truth_service.dart';
+import '../../core/services/google_auth_bridge.dart';
+import '../../core/services/google_vault_service.dart';
+import '../vault/vault_sheets.dart';
 import 'version_manager_screen.dart';
 import 'luna_memories_screen.dart';
 
@@ -482,6 +484,153 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     }
   }
 
+  Future<void> _connectGoogleVault(PhaseColors colors) async {
+    if (_isSyncing) return;
+    setState(() => _isSyncing = true);
+    final container = ProviderScope.containerOf(context, listen: false);
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final signIn = await GoogleAuthBridge.signInInteractive();
+      if (!mounted) return;
+      if (signIn.wasCancelled) return;
+      if (!signIn.isSuccess || signIn.session == null) {
+        messenger.showSnackBar(
+          SnackBar(
+            backgroundColor: colors.surface,
+            content: Text(
+              signIn.errorMessage ?? 'Could not sign in with Google right now.',
+              style: GoogleFonts.dmSans(color: colors.onSurface),
+            ),
+          ),
+        );
+        return;
+      }
+
+      final session = signIn.session!;
+      final prep = await GoogleVaultService.connectAndPrepare(session);
+      if (!mounted) return;
+
+      String feedback = prep.message;
+      if (prep.disposition == GoogleConnectDisposition.restoreAvailable &&
+          prep.remotePreview != null) {
+        final preview = prep.remotePreview!;
+        final ok = await showDialog<bool>(
+          context: context,
+          barrierColor: Colors.black.withValues(alpha: 0.7),
+          builder: (ctx) => AlertDialog(
+            backgroundColor: colors.surface,
+            shape:
+                RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+            title: Text(
+              'Restore Google Vault?',
+              style: GoogleFonts.cormorantGaramond(
+                fontSize: 21,
+                fontWeight: FontWeight.w700,
+                color: colors.onSurface,
+              ),
+            ),
+            content: Text(
+              'Found existing history for ${session.email ?? 'this Google account'} '
+              '(${preview.cycleCount} cycles, ${preview.logCount} daily logs, ${preview.memoryCount} memories). Restore it now?',
+              style: GoogleFonts.dmSans(
+                fontSize: 13,
+                color: colors.onSurface.withValues(alpha: 0.7),
+                height: 1.45,
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: Text(
+                  'Later',
+                  style: GoogleFonts.dmSans(
+                    color: colors.onSurface.withValues(alpha: 0.55),
+                  ),
+                ),
+              ),
+              FilledButton(
+                style: FilledButton.styleFrom(backgroundColor: colors.primary),
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('Restore Now'),
+              ),
+            ],
+          ),
+        );
+        if (ok == true && mounted) {
+          final restoreRes = await GoogleVaultService.restoreFromRemotePreview(
+            session: session,
+            preview: preview,
+          );
+          feedback = restoreRes.message;
+        }
+      } else if (prep.disposition ==
+              GoogleConnectDisposition.reconciliationRequired &&
+          prep.mergePlan != null) {
+        final reconcileRes = await showVaultReconciliationSheet(
+          context,
+          colors: colors,
+          session: session,
+          plan: prep.mergePlan!,
+        );
+        if (reconcileRes != null) {
+          feedback = reconcileRes.message;
+        }
+      }
+
+      await refreshLunaProvidersFromStorage(container);
+      if (!mounted) return;
+      setState(() {});
+      messenger.showSnackBar(
+        SnackBar(
+          backgroundColor: colors.surface,
+          content: Text(
+            feedback,
+            style: GoogleFonts.dmSans(color: colors.onSurface),
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _isSyncing = false);
+    }
+  }
+
+  Future<void> _syncGoogleVaultNow(PhaseColors colors) async {
+    if (_isSyncing) return;
+    setState(() => _isSyncing = true);
+    final container = ProviderScope.containerOf(context, listen: false);
+    final messenger = ScaffoldMessenger.of(context);
+    var delegatedToConnect = false;
+    try {
+      final session = await GoogleAuthBridge.sessionForActiveVaultAsync();
+      if (!mounted) return;
+      if (session == null) {
+        delegatedToConnect = true;
+        setState(() => _isSyncing = false);
+        await _connectGoogleVault(colors);
+        return;
+      }
+      final res = await GoogleVaultService.syncNow(session);
+      if (res.mergedRemoteChanges) {
+        await refreshLunaProvidersFromStorage(container);
+      }
+      if (!mounted) return;
+      setState(() {});
+      messenger.showSnackBar(
+        SnackBar(
+          backgroundColor: colors.surface,
+          content: Text(
+            res.message,
+            style: GoogleFonts.dmSans(color: colors.onSurface),
+          ),
+        ),
+      );
+    } finally {
+      if (mounted && !delegatedToConnect) {
+        setState(() => _isSyncing = false);
+      }
+    }
+  }
+
   Future<void> _triggerManualSync(PhaseColors colors) async {
     if (_isSyncing) return;
     _isSyncing = true;
@@ -615,7 +764,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     try {
       scaffoldMessenger.showSnackBar(
         SnackBar(
-          content: Text('Restoring data from Cloud Vault...', style: GoogleFonts.dmSans()),
+          content: Text(
+            'Restoring data from Cloud Vault...',
+            style: GoogleFonts.dmSans(color: colors.onSurface),
+          ),
           backgroundColor: colors.surface,
         ),
       );
@@ -659,6 +811,22 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final messenger = ScaffoldMessenger.maybeOf(context);
     try {
       await CloudGroundTruthService.finishPendingUploads();
+      if (wipeCloud && StorageService.isGoogleVaultEnabled) {
+        final session = await GoogleAuthBridge.sessionForActiveVaultAsync();
+        if (session == null ||
+            !await GoogleVaultService.deleteCloudVaultOnly(session)) {
+          if (mounted) {
+            messenger?.showSnackBar(
+              const SnackBar(
+                content: Text(
+                  'Cloud deletion failed. Your local data is still available.',
+                ),
+              ),
+            );
+          }
+          return;
+        }
+      }
       final syncId = StorageService.getCloudSyncId();
       if (wipeCloud && syncId != null && syncId.isNotEmpty) {
         if (!await CloudGroundTruthService.wipeCloudData(syncId)) {
@@ -673,7 +841,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         await NotificationService.cancelAll();
       } catch (_) {}
       await StorageService.clearAllData();
-      await StorageService.clearLastChatSession();
+      await GoogleAuthBridge.signOutAuth();
+      GoogleVaultService.refreshSyncStatusNotifier();
       container.invalidate(profileProvider);
       container.invalidate(periodHistoryProvider);
       container.invalidate(logEntriesProvider);
@@ -867,6 +1036,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final colors = ref.watch(phaseColorsProvider);
     final profile = ref.watch(profileProvider);
     final periodHistory = ref.watch(periodHistoryProvider);
+    final hasCycleAnchor = ref.watch(hasCycleAnchorProvider);
+    final isCycleUnknown = ref.watch(isCycleLengthUnknownProvider);
+    final isPeriodUnknown = ref.watch(isPeriodLengthUnknownProvider);
     final trimmedName = profile?.name.trim() ?? '';
     final avatarInitial = trimmedName.isNotEmpty
         ? trimmedName.characters.first.toUpperCase()
@@ -946,8 +1118,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                           ),
                         ),
                         Text(
-                          'Cycle: ${profile?.averageCycleLength ?? 28} days · '
-                          'Period: ${profile?.averagePeriodLength ?? 5} days',
+                          '${isCycleUnknown ? (hasCycleAnchor ? 'Cycle: Calibrating' : 'Cycle: Not set') : 'Cycle: ${profile?.averageCycleLength ?? 28} days'} · '
+                          '${isPeriodUnknown ? (hasCycleAnchor ? 'Period: Calibrating' : 'Period: Not set') : 'Period: ${profile?.averagePeriodLength ?? 5} days'}',
                           style: GoogleFonts.dmSans(
                             fontSize: 13,
                             color: colors.onSurface.withValues(alpha: 0.5),
@@ -1035,7 +1207,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           _SettingsTile(
             icon: Icons.shield_outlined,
             label: 'Data & Privacy',
-            sublabel: 'Cloud vault, backup, and reset options',
+            sublabel: _isSyncing
+                ? 'Syncing Google Vault...'
+                : (StorageService.isGoogleVaultEnabled
+                    ? 'Google Vault · ${StorageService.googleVaultEmail ?? 'Connected'}'
+                    : 'Cloud vault, backup, and reset options'),
             colors: colors,
             onTap: () {
               showModalBottomSheet(
@@ -1046,6 +1222,35 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   colors: colors,
                   syncIdSubtitle: _formatSyncIdSubtitle(),
                   lastSyncSubtitle: _formatLastSyncSubtitle(),
+                  onTapConnectGoogle: () {
+                    Navigator.pop(ctx);
+                    _connectGoogleVault(colors);
+                  },
+                  onTapSyncGoogleNow: () {
+                    Navigator.pop(ctx);
+                    _syncGoogleVaultNow(colors);
+                  },
+                  onTapAccountPortability: () {
+                    Navigator.pop(ctx);
+                    showAccountPortabilitySheet(
+                      context,
+                      colors: colors,
+                      onResetToOnboarding: () {
+                        if (mounted) context.go('/onboarding');
+                      },
+                      onStateChanged: () {
+                        if (mounted) setState(() {});
+                      },
+                    );
+                  },
+                  onTapExportPortable: () {
+                    Navigator.pop(ctx);
+                    showExportPortableBackupSheet(context, colors: colors);
+                  },
+                  onTapImportPortable: () {
+                    Navigator.pop(ctx);
+                    showImportPortableBackupSheet(context, colors: colors);
+                  },
                   onTapSyncId: () {
                     Navigator.pop(ctx);
                     _showCloudVaultDialog(colors);
@@ -1153,23 +1358,30 @@ class _NotificationSheetState extends ConsumerState<_NotificationSheet> {
   }
 
   Future<void> _loadPrefs() async {
-    final prefs = await SharedPreferences.getInstance();
+    final dailyCheckin =
+        await StorageService.getNotificationBool(kNotifDailyCheckin);
+    final periodSoon =
+        await StorageService.getNotificationBool(kNotifPeriodSoon);
+    final phaseChange =
+        await StorageService.getNotificationBool(kNotifPhaseChange);
+    final pms = await StorageService.getNotificationBool(kNotifPms);
+    final hour =
+        await StorageService.getNotificationInt(kNotifDailyHour, defaultValue: 20);
+    final minute =
+        await StorageService.getNotificationInt(kNotifDailyMinute, defaultValue: 0);
     if (!mounted) return;
     setState(() {
-      _dailyCheckin = prefs.getBool(kNotifDailyCheckin) ?? true;
-      _periodSoon = prefs.getBool(kNotifPeriodSoon) ?? true;
-      _phaseChange = prefs.getBool(kNotifPhaseChange) ?? true;
-      _pms = prefs.getBool(kNotifPms) ?? true;
-      final hour = prefs.getInt(kNotifDailyHour) ?? 20;
-      final minute = prefs.getInt(kNotifDailyMinute) ?? 0;
+      _dailyCheckin = dailyCheckin;
+      _periodSoon = periodSoon;
+      _phaseChange = phaseChange;
+      _pms = pms;
       _dailyTime = TimeOfDay(hour: hour, minute: minute);
     });
   }
 
   Future<void> _setPref(String key, bool value) async {
     final container = ProviderScope.containerOf(context, listen: false);
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool(key, value);
+    await StorageService.setNotificationBool(key, value);
     if (value) {
       final granted = await NotificationService.requestPermission();
       if (mounted) {
@@ -1177,6 +1389,7 @@ class _NotificationSheetState extends ConsumerState<_NotificationSheet> {
       }
     }
     await _rescheduleNotifications(container);
+    CloudGroundTruthService.syncIfConnected();
   }
 
   Future<void> _rescheduleNotifications(ProviderContainer container) {
@@ -1209,10 +1422,10 @@ class _NotificationSheetState extends ConsumerState<_NotificationSheet> {
       if (mounted) {
         setState(() => _dailyTime = picked);
       }
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setInt(kNotifDailyHour, picked.hour);
-      await prefs.setInt(kNotifDailyMinute, picked.minute);
+      await StorageService.setNotificationInt(kNotifDailyHour, picked.hour);
+      await StorageService.setNotificationInt(kNotifDailyMinute, picked.minute);
       await _rescheduleNotifications(container);
+      CloudGroundTruthService.syncIfConnected();
     }
   }
 
@@ -1964,6 +2177,7 @@ class _SettingsTile extends StatelessWidget {
   final PhaseColors colors;
   final VoidCallback onTap;
   final bool isDestructive;
+  final bool compact;
 
   const _SettingsTile({
     required this.icon,
@@ -1972,6 +2186,7 @@ class _SettingsTile extends StatelessWidget {
     required this.onTap,
     this.sublabel,
     this.isDestructive = false,
+    this.compact = false,
   });
 
   @override
@@ -1987,8 +2202,11 @@ class _SettingsTile extends StatelessWidget {
     return GestureDetector(
       onTap: onTap,
       child: Container(
-        margin: const EdgeInsets.only(bottom: 8),
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+        margin: EdgeInsets.only(bottom: compact ? 6 : 8),
+        padding: EdgeInsets.symmetric(
+          horizontal: compact ? 14 : 16,
+          vertical: compact ? 10 : 14,
+        ),
         decoration: BoxDecoration(
           color: isDestructive
               ? dangerColor.withValues(alpha: 0.03)
@@ -1996,15 +2214,15 @@ class _SettingsTile extends StatelessWidget {
           borderRadius: BorderRadius.circular(12),
           border: Border.all(
             color: isDestructive
-                ? dangerColor.withValues(alpha: 0.1)
+                ? dangerColor.withValues(alpha: compact ? 0.14 : 0.1)
                 : colors.onSurface.withValues(alpha: 0.08),
             width: 0.5,
           ),
         ),
         child: Row(
           children: [
-            Icon(icon, color: iconColor, size: 18),
-            const SizedBox(width: 16),
+            Icon(icon, color: iconColor, size: compact ? 17 : 18),
+            SizedBox(width: compact ? 12 : 16),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -2012,35 +2230,39 @@ class _SettingsTile extends StatelessWidget {
                 children: [
                   Text(
                     label,
+                    maxLines: compact ? 1 : null,
+                    overflow: compact ? TextOverflow.ellipsis : null,
                     style: GoogleFonts.dmSans(
-                      fontSize: 14,
+                      fontSize: compact ? 13.5 : 14,
                       color: labelColor,
                       fontWeight: FontWeight.w500,
                       letterSpacing: -0.2,
                     ),
                   ),
                   if (sublabel != null) ...[
-                    const SizedBox(height: 2),
+                    SizedBox(height: compact ? 1 : 2),
                     Text(
                       sublabel!,
+                      maxLines: compact ? 1 : null,
+                      overflow: compact ? TextOverflow.ellipsis : null,
                       style: GoogleFonts.dmSans(
-                        fontSize: 12,
+                        fontSize: compact ? 11.5 : 12,
                         color: isDestructive
                             ? dangerColor.withValues(alpha: 0.6)
                             : colors.onSurface.withValues(alpha: 0.4),
-                        height: 1.3,
+                        height: compact ? 1.25 : 1.3,
                       ),
                     ),
                   ],
                 ],
               ),
             ),
-            const SizedBox(width: 8),
+            SizedBox(width: compact ? 6 : 8),
             Icon(Icons.arrow_forward_ios_rounded,
                 color: isDestructive
                     ? dangerColor.withValues(alpha: 0.2)
                     : colors.onSurface.withValues(alpha: 0.15),
-                size: 14),
+                size: compact ? 13 : 14),
           ],
         ),
       ),
@@ -2202,6 +2424,11 @@ class _DataPrivacySheet extends StatelessWidget {
   final PhaseColors colors;
   final String? syncIdSubtitle;
   final String? lastSyncSubtitle;
+  final VoidCallback onTapConnectGoogle;
+  final VoidCallback onTapSyncGoogleNow;
+  final VoidCallback onTapAccountPortability;
+  final VoidCallback onTapExportPortable;
+  final VoidCallback onTapImportPortable;
   final VoidCallback onTapSyncId;
   final VoidCallback onTapSyncNow;
   final VoidCallback onTapRestore;
@@ -2211,11 +2438,33 @@ class _DataPrivacySheet extends StatelessWidget {
     required this.colors,
     this.syncIdSubtitle,
     this.lastSyncSubtitle,
+    required this.onTapConnectGoogle,
+    required this.onTapSyncGoogleNow,
+    required this.onTapAccountPortability,
+    required this.onTapExportPortable,
+    required this.onTapImportPortable,
     required this.onTapSyncId,
     required this.onTapSyncNow,
     required this.onTapRestore,
     required this.onTapReset,
   });
+
+  String _statusLabel(VaultSyncUiState st) {
+    switch (st.status) {
+      case VaultSyncStatus.savedLocally:
+        return 'Saved on phone';
+      case VaultSyncStatus.waitingToSync:
+        return 'Waiting to sync';
+      case VaultSyncStatus.syncing:
+        return 'Backing up...';
+      case VaultSyncStatus.backedUp:
+        return 'Backed up';
+      case VaultSyncStatus.needsAttention:
+        return 'Needs attention';
+      case VaultSyncStatus.restoreAvailable:
+        return 'Restore available';
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -2226,12 +2475,220 @@ class _DataPrivacySheet extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           _SheetTitle(label: 'Data & Privacy', colors: colors),
-          const SizedBox(height: 16),
+          const SizedBox(height: 10),
+          ValueListenableBuilder<VaultSyncUiState>(
+            valueListenable: GoogleVaultService.syncState,
+            builder: (context, vaultState, _) {
+              final isGoogleLinked = StorageService.isGoogleVaultEnabled;
+              final isSyncingNow = vaultState.status == VaultSyncStatus.syncing;
+              final badgeColor = switch (vaultState.status) {
+                VaultSyncStatus.backedUp => const Color(0xFF4CAF88),
+                VaultSyncStatus.needsAttention => const Color(0xFFD94F6E),
+                VaultSyncStatus.waitingToSync ||
+                VaultSyncStatus.syncing => colors.accent,
+                _ => colors.onSurface.withValues(alpha: 0.65),
+              };
+              final showDetailHint = (vaultState.detailMessage?.isNotEmpty ?? false) &&
+                  (vaultState.status == VaultSyncStatus.needsAttention ||
+                      vaultState.status == VaultSyncStatus.waitingToSync);
+              return Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(11),
+                decoration: BoxDecoration(
+                  color: colors.background.withValues(alpha: 0.55),
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(
+                    color: isGoogleLinked
+                        ? colors.primary.withValues(alpha: 0.4)
+                        : colors.onSurface.withValues(alpha: 0.1),
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(
+                          isGoogleLinked
+                              ? Icons.cloud_done_outlined
+                              : Icons.cloud_queue_outlined,
+                          size: 16,
+                          color: colors.accent,
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            isGoogleLinked
+                                ? (vaultState.email ??
+                                    StorageService.googleVaultEmail ??
+                                    'Google Cloud Vault')
+                                : 'Google Cloud Vault',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: GoogleFonts.dmSans(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w700,
+                              color: colors.onSurface,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: badgeColor.withValues(alpha: 0.15),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (isSyncingNow) ...[
+                                SizedBox(
+                                  width: 10,
+                                  height: 10,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 1.6,
+                                    color: badgeColor,
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                              ],
+                              Text(
+                                _statusLabel(vaultState),
+                                style: GoogleFonts.dmSans(
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w700,
+                                  color: badgeColor,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (showDetailHint) ...[
+                      const SizedBox(height: 5),
+                      Text(
+                        vaultState.detailMessage!,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: GoogleFonts.dmSans(
+                          fontSize: 11.5,
+                          color: colors.onSurface.withValues(alpha: 0.6),
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 8),
+                    if (!isGoogleLinked)
+                      SizedBox(
+                        width: double.infinity,
+                        child: FilledButton(
+                          onPressed: isSyncingNow ? null : onTapConnectGoogle,
+                          style: FilledButton.styleFrom(
+                            backgroundColor: colors.primary,
+                            foregroundColor: Colors.white,
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(vertical: 9),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                          ),
+                          child: Text(
+                            'Connect Google Account',
+                            style: GoogleFonts.dmSans(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      )
+                    else
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: [
+                          FilledButton.tonal(
+                            onPressed: isSyncingNow ? null : onTapSyncGoogleNow,
+                            style: FilledButton.styleFrom(
+                              backgroundColor:
+                                  colors.primary.withValues(alpha: 0.2),
+                              foregroundColor: colors.accent,
+                              visualDensity: VisualDensity.compact,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                            ),
+                            child: Text(
+                              'Back Up Now',
+                              style: GoogleFonts.dmSans(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                          OutlinedButton(
+                            onPressed: onTapAccountPortability,
+                            style: OutlinedButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              side: BorderSide(
+                                color: colors.onSurface.withValues(alpha: 0.16),
+                              ),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                            ),
+                            child: Text(
+                              'Account & Portability',
+                              style: GoogleFonts.dmSans(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: colors.onSurface.withValues(alpha: 0.85),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    const SizedBox(height: 7),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        _MiniVaultChip(
+                          colors: colors,
+                          icon: Icons.lock_outline_rounded,
+                          label: 'Export .luna',
+                          onTap: onTapExportPortable,
+                        ),
+                        _MiniVaultChip(
+                          colors: colors,
+                          icon: Icons.file_open_outlined,
+                          label: 'Import .luna',
+                          onTap: onTapImportPortable,
+                        ),
+                        if (!isGoogleLinked)
+                          _MiniVaultChip(
+                            colors: colors,
+                            icon: Icons.manage_accounts_outlined,
+                            label: 'Portability',
+                            onTap: onTapAccountPortability,
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+          const SizedBox(height: 10),
           _SettingsTile(
             icon: Icons.cloud_outlined,
             label: 'Cloud Vault Sync ID',
             sublabel: syncIdSubtitle,
             colors: colors,
+            compact: true,
             onTap: onTapSyncId,
           ),
           _SettingsTile(
@@ -2239,25 +2696,75 @@ class _DataPrivacySheet extends StatelessWidget {
             label: 'Sync Ground-Truth Now',
             sublabel: lastSyncSubtitle,
             colors: colors,
+            compact: true,
             onTap: onTapSyncNow,
           ),
           _SettingsTile(
             icon: Icons.cloud_download_outlined,
             label: 'Restore from Cloud Vault',
-            sublabel: 'Switching phones? Restore your data and continue',
+            sublabel: 'Restore with a legacy Sync ID',
             colors: colors,
+            compact: true,
             onTap: onTapRestore,
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 4),
           _SettingsTile(
             icon: Icons.delete_sweep_outlined,
             label: 'Reset all data',
-            sublabel: 'Wipe profile, logs, and start fresh',
+            sublabel: 'Wipe phone copy and start fresh',
             colors: colors,
+            compact: true,
             isDestructive: true,
             onTap: onTapReset,
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _MiniVaultChip extends StatelessWidget {
+  final PhaseColors colors;
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+
+  const _MiniVaultChip({
+    required this.colors,
+    required this.icon,
+    required this.label,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(10),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+        decoration: BoxDecoration(
+          color: colors.surface.withValues(alpha: 0.75),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(
+            color: colors.onSurface.withValues(alpha: 0.1),
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 13, color: colors.accent),
+            const SizedBox(width: 5),
+            Text(
+              label,
+              style: GoogleFonts.dmSans(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: colors.onSurface.withValues(alpha: 0.8),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

@@ -89,7 +89,12 @@ class InsightsScreen extends ConsumerWidget {
           SafeArea(
             bottom: false,
             child: ListView(
-              padding: const EdgeInsets.fromLTRB(20, 16, 20, 120),
+              padding: EdgeInsets.fromLTRB(
+                20,
+                16,
+                20,
+                130 + MediaQuery.paddingOf(context).bottom,
+              ),
               children: [
                 // Top App Bar / Header
                 _InsightsHeader(
@@ -249,8 +254,8 @@ class _InsightsHeader extends ConsumerWidget {
                               ? '${phaseInfo.name} Phase · Day ${cycleState!.dayOfCycle} · Calibrating'
                               : '${phaseInfo.name} Phase · Day ${cycleState!.dayOfCycle} of ${profile?.averageCycleLength ?? 28}')
                           : (isCycleUnknown
-                              ? 'Cycle Blueprint · Calibrating rhythm'
-                              : 'Cycle Blueprint · ${profile?.averageCycleLength ?? 28}-day model'),
+                              ? 'No cycle logged · Learning rhythm'
+                              : 'No cycle logged · ${profile?.averageCycleLength ?? 28}-day baseline'),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: GoogleFonts.dmSans(
@@ -455,9 +460,13 @@ class _CycleBlueprintCard extends ConsumerWidget {
       nextPeriodSub = 'Tap to record';
     }
 
+    final isCalibrating = cycleState?.isPhaseCalibrating ?? false;
+    final showPhaseBlueprint = hasCycle && !isUnknown && !isCalibrating;
+
     // Segment lengths derived directly from PhaseConstants.phaseFromDay via phaseRanges
     final ranges = PhaseConstants.phaseRanges(cycleLen, periodLength: periodLen);
     String fmtRange(CyclePhase p) {
+      if (!hasCycle) return 'Tap to read';
       if (isUnknown && p != CyclePhase.menstrual) return 'Calibrating';
       final r = ranges[p];
       if (r == null) return '-';
@@ -511,7 +520,7 @@ class _CycleBlueprintCard extends ConsumerWidget {
                 child: Text(
                   hasCycle
                       ? (isUnknown ? 'Day $dayNum · Learning' : 'Day $dayNum of $cycleLen')
-                      : 'Active Model',
+                      : 'Waiting to Learn',
                   style: GoogleFonts.dmSans(
                     fontSize: 11,
                     fontWeight: FontWeight.w700,
@@ -528,14 +537,20 @@ class _CycleBlueprintCard extends ConsumerWidget {
             children: [
               _MetricTile(
                 title: 'Cycle Length',
-                value: isUnknown ? 'Calibrating' : '$cycleLen days',
-                subtitle: isUnknown ? 'Calibrating rhythm' : 'Typical rhythm',
+                value: isUnknown
+                    ? (hasCycle ? 'Calibrating' : 'Not set')
+                    : '$cycleLen days',
+                subtitle: isUnknown
+                    ? (hasCycle ? 'Learning rhythm' : 'Log to learn')
+                    : 'Typical rhythm',
                 colors: colors,
               ),
               const SizedBox(width: 8),
               _MetricTile(
                 title: 'Period Flow',
-                value: isPeriodUnknown ? 'Calibrating' : '$periodLen days',
+                value: isPeriodUnknown
+                    ? (hasCycle ? 'Calibrating' : 'Not set')
+                    : '$periodLen days',
                 subtitle: isPeriodUnknown ? 'Observing flow' : 'Window length',
                 colors: colors,
               ),
@@ -551,87 +566,119 @@ class _CycleBlueprintCard extends ConsumerWidget {
           ),
           const SizedBox(height: 20),
 
-          // Horizontal Phase Segmented Bar
-          ClipRRect(
-            borderRadius: BorderRadius.circular(8),
-            child: SizedBox(
-              height: 10,
-              child: Row(
+          if (showPhaseBlueprint) ...[
+            // Horizontal Phase Segmented Bar
+            ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: SizedBox(
+                height: 10,
+                child: Row(
+                  children: [
+                    Expanded(
+                      flex: mDays,
+                      child: Container(
+                        color: const Color(0xFFE07070),
+                        margin: const EdgeInsets.only(right: 2),
+                      ),
+                    ),
+                    Expanded(
+                      flex: fDays,
+                      child: Container(
+                        color: const Color(0xFF4CAF87),
+                        margin: const EdgeInsets.only(right: 2),
+                      ),
+                    ),
+                    Expanded(
+                      flex: oDays,
+                      child: Container(
+                        color: const Color(0xFFF2B43A),
+                        margin: const EdgeInsets.only(right: 2),
+                      ),
+                    ),
+                    Expanded(
+                      flex: lDays,
+                      child: Container(
+                        color: const Color(0xFF9B84D4),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ] else ...[
+            ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: Container(
+                height: 8,
+                width: double.infinity,
+                color: colors.primary.withValues(alpha: 0.22),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              hasCycle
+                  ? 'Luna is learning your rhythm before mapping phase durations. Tap any phase to explore the science:'
+                  : 'No phase guesses yet — log your period start date to map your cycle, or tap any phase below to read the science:',
+              style: GoogleFonts.dmSans(
+                fontSize: 11,
+                color: colors.onSurface.withValues(alpha: 0.56),
+                height: 1.4,
+              ),
+            ),
+          ],
+          const SizedBox(height: 12),
+
+          // Interactive 4-Phase Chips (2x2 layout so full labels never truncate)
+          Column(
+            children: [
+              Row(
                 children: [
                   Expanded(
-                    flex: mDays,
-                    child: Container(
+                    child: _PhasePill(
+                      emoji: '🩸',
+                      label: 'Menstrual',
+                      range: fmtRange(CyclePhase.menstrual),
                       color: const Color(0xFFE07070),
-                      margin: const EdgeInsets.only(right: 2),
+                      onTap: () => _showPhaseDetails(context, CyclePhase.menstrual),
                     ),
                   ),
+                  const SizedBox(width: 8),
                   Expanded(
-                    flex: fDays,
-                    child: Container(
+                    child: _PhasePill(
+                      emoji: '🌱',
+                      label: 'Follicular',
+                      range: fmtRange(CyclePhase.follicular),
                       color: const Color(0xFF4CAF87),
-                      margin: const EdgeInsets.only(right: 2),
-                    ),
-                  ),
-                  Expanded(
-                    flex: oDays,
-                    child: Container(
-                      color: const Color(0xFFF2B43A),
-                      margin: const EdgeInsets.only(right: 2),
-                    ),
-                  ),
-                  Expanded(
-                    flex: lDays,
-                    child: Container(
-                      color: const Color(0xFF9B84D4),
+                      onTap: () => _showPhaseDetails(context, CyclePhase.follicular),
                     ),
                   ),
                 ],
               ),
-            ),
-          ),
-          const SizedBox(height: 12),
-
-          // Interactive 4-Phase Chips
-          Row(
-            children: [
-              Expanded(
-                child: _PhasePill(
-                  emoji: '🩸',
-                  label: 'Menstrual',
-                  range: fmtRange(CyclePhase.menstrual),
-                  color: const Color(0xFFE07070),
-                  onTap: () => _showPhaseDetails(context, CyclePhase.menstrual),
-                ),
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: _PhasePill(
-                  emoji: '🌱',
-                  label: 'Follicular',
-                  range: fmtRange(CyclePhase.follicular),
-                  color: const Color(0xFF4CAF87),
-                  onTap: () => _showPhaseDetails(context, CyclePhase.follicular),
-                ),
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: _PhasePill(
-                  emoji: '✨',
-                  label: 'Ovulation',
-                  range: fmtRange(CyclePhase.ovulatory),
-                  color: const Color(0xFFF2B43A),
-                  onTap: () => _showPhaseDetails(context, CyclePhase.ovulatory),
-                ),
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: _PhasePill(
-                  emoji: '🌙',
-                  label: 'Luteal',
-                  range: isUnknown ? 'Calibrating' : '$lutealStart-$cycleLen d',
-                  color: const Color(0xFF9B84D4),
-                  onTap: () => _showPhaseDetails(context, CyclePhase.lateLuteal),
-                ),
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  Expanded(
+                    child: _PhasePill(
+                      emoji: '✨',
+                      label: 'Ovulation',
+                      range: fmtRange(CyclePhase.ovulatory),
+                      color: const Color(0xFFF2B43A),
+                      onTap: () => _showPhaseDetails(context, CyclePhase.ovulatory),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: _PhasePill(
+                      emoji: '🌙',
+                      label: 'Luteal',
+                      range: !hasCycle
+                          ? 'Tap to read'
+                          : (isUnknown ? 'Calibrating' : '$lutealStart-$cycleLen d'),
+                      color: const Color(0xFF9B84D4),
+                      onTap: () => _showPhaseDetails(context, CyclePhase.lateLuteal),
+                    ),
+                  ),
+                ],
               ),
             ],
           ),
@@ -747,20 +794,23 @@ class _MetricTile extends StatelessWidget {
                 ],
               ),
               const SizedBox(height: 4),
-              Text(
-                value,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: GoogleFonts.cormorantGaramond(
-                  fontSize: 17,
-                  fontWeight: FontWeight.w700,
-                  color: isInteractive ? colors.accent : colors.onSurface,
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  value,
+                  maxLines: 1,
+                  style: GoogleFonts.cormorantGaramond(
+                    fontSize: 17,
+                    fontWeight: FontWeight.w700,
+                    color: isInteractive ? colors.accent : colors.onSurface,
+                  ),
                 ),
               ),
               const SizedBox(height: 2),
               Text(
                 subtitle,
-                maxLines: 1,
+                maxLines: 2,
                 overflow: TextOverflow.ellipsis,
                 style: GoogleFonts.dmSans(
                   fontSize: 9,
@@ -804,14 +854,12 @@ class _PhasePill extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               children: [
                 Text(emoji, style: const TextStyle(fontSize: 12)),
-                const SizedBox(width: 4),
+                const SizedBox(width: 5),
                 Flexible(
                   child: Text(
                     label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
                     style: GoogleFonts.dmSans(
-                      fontSize: 10,
+                      fontSize: 11,
                       fontWeight: FontWeight.w600,
                       color: color,
                     ),
@@ -823,8 +871,8 @@ class _PhasePill extends StatelessWidget {
             Text(
               range,
               style: GoogleFonts.dmSans(
-                fontSize: 9,
-                color: Colors.white.withValues(alpha: 0.35),
+                fontSize: 9.5,
+                color: Colors.white.withValues(alpha: 0.42),
               ),
             ),
           ],
@@ -1511,8 +1559,10 @@ class _MoodClimateCard extends StatelessWidget {
 
           if (totalCount == 0) ...[
             Text(
-              (cycleState?.isPhaseCalibrating ?? false)
-                  ? 'Your emotional patterns become clearer as you log. Once Luna learns your personal cycle length, mood trends will align to your real hormone phases.'
+              (cycleState == null ||
+                      !cycleState!.isAnchored ||
+                      cycleState!.isPhaseCalibrating)
+                  ? 'Your emotional patterns become clearer as you log. Once Luna learns your personal cycle history, mood trends will align to your real hormone phases.'
                   : 'Your emotional patterns become clearer as you log. In your ${PhaseConstants.getPhaseInfo(currentPhase).name} phase, hormones naturally modulate neurotransmitters like serotonin and dopamine.',
               style: GoogleFonts.dmSans(
                 fontSize: 12,
@@ -1533,7 +1583,11 @@ class _MoodClimateCard extends StatelessWidget {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      'Track 3+ check-ins to map luteal sensitivity vs. follicular optimism.',
+                      (cycleState == null ||
+                              !cycleState!.isAnchored ||
+                              cycleState!.isPhaseCalibrating)
+                          ? 'Track 3+ check-ins to discover your personal mood rhythms.'
+                          : 'Track 3+ check-ins to map luteal sensitivity vs. follicular optimism.',
                       style: GoogleFonts.dmSans(
                         fontSize: 11,
                         color: colors.onSurface.withValues(alpha: 0.5),
@@ -1978,7 +2032,9 @@ class _SymptomsSection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final isPhaseCalibrating = cycleState?.isPhaseCalibrating ?? false;
+    final hidePhaseWatchlist = cycleState == null ||
+        !cycleState!.isAnchored ||
+        cycleState!.isPhaseCalibrating;
     final symptomCounts = <String, int>{};
     for (final l in logs) {
       final daySymptoms = LogEntry.canonicalizeSymptoms(l.symptoms);
@@ -1992,7 +2048,7 @@ class _SymptomsSection extends StatelessWidget {
 
     // Phase-specific recommended watchlist
     List<String> phaseWatchlist;
-    if (isPhaseCalibrating) {
+    if (hidePhaseWatchlist) {
       phaseWatchlist = ['Cramps', 'Bloating', 'Fatigue', 'Headache', 'Mood Swings'];
     } else {
       switch (currentPhase) {
@@ -2112,7 +2168,7 @@ class _SymptomsSection extends StatelessWidget {
           ],
 
           Text(
-            isPhaseCalibrating
+            hidePhaseWatchlist
                 ? 'Common cycle signals to track:'
                 : 'Typical signals for ${PhaseConstants.getPhaseInfo(currentPhase).name} phase:',
             style: GoogleFonts.dmSans(

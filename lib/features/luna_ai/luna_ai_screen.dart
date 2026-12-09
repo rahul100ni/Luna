@@ -28,6 +28,11 @@ String _monthName(int m) {
   return '';
 }
 
+String _lunaAiDayKey(DateTime d) {
+  final n = DateTime(d.year, d.month, d.day);
+  return '${n.year.toString().padLeft(4, '0')}-${n.month.toString().padLeft(2, '0')}-${n.day.toString().padLeft(2, '0')}';
+}
+
 String _formatPeriodDate(DateTime d) {
   final now = DateTime.now();
   final today = DateTime(now.year, now.month, now.day);
@@ -96,6 +101,8 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
   DateTime? _pendingStopDate;
   List<AiActionItem> _pendingAiItems = [];
   DateTime? _lastPreviousAnchor;
+  LunaResponse? _seededCheckInResponse;
+  _TurnRollback _lastCheckInRollback = const _TurnRollback();
   final LunaAiOrchestrator _orchestrator = LunaAiOrchestrator();
   // Midnight-boundary safety: locked at session start, never re-evaluated mid-conversation.
   // Prevents log dates drifting to the next day if user chats across midnight.
@@ -427,6 +434,9 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
       // Chat history is preserved across check-ins so the user can review past conversations.
       // New check-in exchanges are appended to the stream in _enterChatMode.
       _lastAutoLogSummary = null;
+      _lastAutoLogResult = null;
+      _seededCheckInResponse = null;
+      _lastCheckInRollback = const _TurnRollback();
       _isCheckInLogExpanded = false;
       _expandedChatLogIndices.clear();
     });
@@ -436,6 +446,8 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
       _loading = true;
       _response = null;
     });
+
+    final beforeCheckInTurn = await _captureTurnStorageSnapshot();
 
     // Check if check-in text asserts period start or cycle day (guarded against injections, hypotheticals, 3rd-person, negations, questions)
     final suppressTextMutation =
@@ -572,13 +584,19 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
       suppressPeriodStartWrite:
           pendingPeriodDateForCheckIn != null || requestedPeriodDate != null,
     );
+    final checkInRollback = await _computeTurnRollback(beforeCheckInTurn);
 
     // Store the user message text before we clear for check-in history seeding
     _lastUserText = userText;
     setState(() {
       _response = response;
-      _lastAutoLogSummary = autoLogResult?.summary;
+      _lastAutoLogSummary = autoLogResult?.summary ??
+          (checkInRollback.periodRestore.isNotEmpty ||
+                  checkInRollback.periodDeleteIds.isNotEmpty
+              ? checkInRollback.periodSummary
+              : null);
       _lastAutoLogResult = autoLogResult;
+      _lastCheckInRollback = checkInRollback;
       _loading = false;
     });
   }
@@ -587,6 +605,17 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
   String _lastUserText = '';
 
   void _enterChatMode() {
+    if (_chatMode || _loading || _response == null) return;
+    if (_seededCheckInResponse == _response) {
+      setState(() {
+        _chatMode = true;
+      });
+      _updateDynamicChips();
+      _scrollToBottom();
+      return;
+    }
+    _seededCheckInResponse = _response;
+
     final userMsg = _lastUserText.isNotEmpty
         ? _lastUserText
         : _selectedMood != null
@@ -604,9 +633,14 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
           isUser: false,
           time: DateTime.now(),
           autoLogNote: _lastAutoLogSummary,
+          autoLogDate: _lastAutoLogResult?.date ?? _lastCheckInRollback.primaryDate,
+          autoLogPreviousEntry: _lastAutoLogResult?.previousEntry,
           pendingPeriodDate: _pendingPeriodDate,
           previousPeriodDate: _lastPreviousAnchor,
           memoryId: _lastAutoLogResult?.memoryId,
+          periodRollbackRestore: _lastCheckInRollback.periodRestore,
+          periodRollbackDeleteIds: _lastCheckInRollback.periodDeleteIds,
+          logRollbacks: _lastCheckInRollback.logRollbacks,
         ),
       ];
       _chatMode = true;
@@ -620,7 +654,286 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     _scrollToBottom();
   }
 
+  Future<_TurnStorageSnapshot> _captureTurnStorageSnapshot() async {
+    final periods = await StorageService.getPeriodHistory();
+    final logs = await StorageService.getLogEntries();
+    final logsByDayKey = <String, LogEntry>{};
+    for (final log in logs) {
+      logsByDayKey[_lunaAiDayKey(log.date)] = log;
+    }
+    return _TurnStorageSnapshot(periods: periods, logsByDayKey: logsByDayKey);
+  }
+
+  static bool _periodEntriesDiffer(PeriodEntry a, PeriodEntry b) {
+    if (a.startDate.calendarDaysDifference(b.startDate) != 0) return true;
+    if ((a.endDate == null) != (b.endDate == null)) return true;
+    if (a.endDate != null &&
+        b.endDate != null &&
+        a.endDate!.calendarDaysDifference(b.endDate!) != 0) {
+      return true;
+    }
+    return a.bleedDurationDays != b.bleedDurationDays ||
+        a.isUserSpecifiedDuration != b.isUserSpecifiedDuration ||
+        a.actualCycleLength != b.actualCycleLength ||
+        a.source != b.source;
+  }
+
+  static bool _logEntriesDiffer(LogEntry? a, LogEntry? b) {
+    if (a == null && b == null) return false;
+    if (a == null || b == null) return true;
+    if (a.id != b.id ||
+        a.mood != b.mood ||
+        a.energyLevel != b.energyLevel ||
+        a.sleepQuality != b.sleepQuality ||
+        a.flow != b.flow ||
+        a.cramps != b.cramps ||
+        a.notes != b.notes ||
+        a.periodStarted != b.periodStarted) {
+      return true;
+    }
+    if (a.symptoms.length != b.symptoms.length) return true;
+    for (int i = 0; i < a.symptoms.length; i++) {
+      if (a.symptoms[i] != b.symptoms[i]) return true;
+    }
+    return false;
+  }
+
+  Future<_TurnRollback> _computeTurnRollback(_TurnStorageSnapshot before) async {
+    final afterPeriods = await StorageService.getPeriodHistory();
+    final afterLogs = await StorageService.getLogEntries();
+
+    final beforePeriodById = {for (final p in before.periods) p.id: p};
+    final afterPeriodById = {for (final p in afterPeriods) p.id: p};
+
+    final periodDeleteIds = <String>[];
+    final periodRestore = <PeriodEntry>[];
+    String? periodSummary;
+    DateTime? primaryDate;
+
+    for (final afterP in afterPeriods) {
+      if (!beforePeriodById.containsKey(afterP.id)) {
+        periodDeleteIds.add(afterP.id);
+        primaryDate ??= afterP.startDate;
+        periodSummary ??= 'Period start: ${_monthName(afterP.startDate.month)} ${afterP.startDate.day}';
+      }
+    }
+    for (final beforeP in before.periods) {
+      final afterP = afterPeriodById[beforeP.id];
+      if (afterP == null || _periodEntriesDiffer(beforeP, afterP)) {
+        periodRestore.add(beforeP);
+        if (afterP != null) {
+          primaryDate ??= afterP.startDate;
+          if (beforeP.startDate.calendarDaysDifference(afterP.startDate) != 0) {
+            periodSummary ??= 'Period start: ${_monthName(afterP.startDate.month)} ${afterP.startDate.day}';
+          } else if (afterP.endDate != null) {
+            periodSummary ??= 'Period ended ${_monthName(afterP.endDate!.month)} ${afterP.endDate!.day}';
+          }
+        } else {
+          primaryDate ??= beforeP.startDate;
+        }
+      }
+    }
+
+    final afterByDay = <String, LogEntry>{};
+    for (final log in afterLogs) {
+      afterByDay[_lunaAiDayKey(log.date)] = log;
+    }
+    final allKeys = <String>{...before.logsByDayKey.keys, ...afterByDay.keys};
+    final logRollbacks = <_LogDateRollback>[];
+    for (final dk in allKeys) {
+      final bLog = before.logsByDayKey[dk];
+      final aLog = afterByDay[dk];
+      if (_logEntriesDiffer(bLog, aLog)) {
+        final date = (aLog?.date ?? bLog!.date).toCalendarDate();
+        logRollbacks.add(_LogDateRollback(date: date, previousEntry: bLog));
+        primaryDate ??= date;
+      }
+    }
+
+    return _TurnRollback(
+      periodRestore: periodRestore,
+      periodDeleteIds: periodDeleteIds,
+      logRollbacks: logRollbacks,
+      periodSummary: periodSummary,
+      primaryDate: primaryDate,
+    );
+  }
+
+  /// Ensures Chat Mode never silently overwrites an existing confirmed `period_history`
+  /// start date unless the user explicitly acknowledged both the old and new dates
+  /// in a two-sided contrast (VISION.md:51-53, 126-128).
+  AiActionPlan _enforcePeriodOverwriteConfirmation(
+    AiActionPlan plan, {
+    required DateTime referenceDate,
+    required List<PeriodEntry> history,
+  }) {
+    if (history.isEmpty || plan.items.isEmpty) return plan;
+    final updatedItems = <AiActionItem>[];
+    final clarifications = List<String>.from(plan.clarificationPrompts);
+    var changed = false;
+
+    for (final item in plan.items) {
+      final isPeriodStartMutation =
+          item.type == AiActionType.correctPeriodStart ||
+          item.type == AiActionType.startPeriod;
+      if (!isPeriodStartMutation ||
+          item.requiresConfirmation ||
+          item.validationStatus != AiValidationStatus.valid ||
+          item.targetDate == null) {
+        updatedItems.add(item);
+        continue;
+      }
+
+      final normTarget = item.targetDate!.toCalendarDate();
+      PeriodEntry? existingToOverwrite;
+      if (item.previousDate != null) {
+        final normPrev = item.previousDate!.toCalendarDate();
+        existingToOverwrite = history
+            .where((p) => p.startDate.calendarDaysDifference(normPrev) == 0)
+            .firstOrNull;
+      }
+      existingToOverwrite ??= history.where((p) {
+        final pStart = p.startDate.toCalendarDate();
+        final pEnd = p.endDate?.toCalendarDate();
+        if (pStart.calendarDaysDifference(normTarget) == 0) return false;
+        if (pStart.calendarDaysDifference(normTarget).abs() < 14) return true;
+        if (pEnd != null && !normTarget.isBefore(pStart) && !normTarget.isAfter(pEnd)) {
+          return true;
+        }
+        return false;
+      }).firstOrNull;
+
+      if (existingToOverwrite == null ||
+          existingToOverwrite.startDate.calendarDaysDifference(normTarget) == 0) {
+        updatedItems.add(item);
+        continue;
+      }
+
+      final resolved = PeriodDateExtractor.resolveClauseDate(
+        item.sourceClause,
+        referenceDate: referenceDate,
+      );
+      final prevStart = existingToOverwrite.startDate.toCalendarDate();
+      final hasExplicitTwoSidedContrast =
+          resolved.contrastDate != null &&
+          resolved.contrastDate!.calendarDaysDifference(prevStart) == 0;
+      if (hasExplicitTwoSidedContrast) {
+        updatedItems.add(item);
+        continue;
+      }
+
+      final prompt =
+          'Just checking — you already logged your period starting ${_formatPeriodDate(prevStart)}. '
+          "You're saying ${_formatPeriodDate(normTarget)} now. Should I update it to ${_formatPeriodDate(normTarget)}?";
+      changed = true;
+      if (!clarifications.contains(prompt)) {
+        clarifications.add(prompt);
+      }
+      updatedItems.add(
+        item.copyWith(
+          type: AiActionType.correctPeriodStart,
+          previousDate: prevStart,
+          requiresConfirmation: true,
+          conflictKind: AiConflictKind.periodStartOverlapOrShift,
+          conflictDescription: prompt,
+          executionStatus: AiExecutionStatus.pendingConfirmation,
+        ),
+      );
+    }
+
+    if (!changed) return plan;
+    return AiActionPlan(
+      turnId: plan.turnId,
+      rawText: plan.rawText,
+      items: updatedItems,
+      clarificationPrompts: clarifications,
+      readAnswers: plan.readAnswers,
+    );
+  }
+
+  Future<void> _restoreTurnRollback(_ChatMessage msg) async {
+    final hasPeriodSnapshot =
+        msg.periodRollbackDeleteIds.isNotEmpty ||
+        msg.periodRollbackRestore.isNotEmpty;
+
+    if (hasPeriodSnapshot) {
+      for (final id in msg.periodRollbackDeleteIds) {
+        await StorageService.deletePeriodEntry(id);
+      }
+      if (msg.periodRollbackRestore.isNotEmpty) {
+        final currentPeriods = await StorageService.getPeriodHistory();
+        for (final oldEntry in msg.periodRollbackRestore) {
+          final currentMatch =
+              currentPeriods.where((p) => p.id == oldEntry.id).firstOrNull;
+          final movedDate = currentMatch != null &&
+              currentMatch.startDate.calendarDaysDifference(oldEntry.startDate) != 0;
+          await StorageService.savePeriodEntry(
+            oldEntry,
+            markStart: movedDate,
+            previousStart: movedDate ? currentMatch.startDate : null,
+          );
+        }
+      }
+      await ref.read(periodHistoryProvider.notifier).refresh();
+    } else if (msg.previousPeriodDate != null) {
+      try {
+        final prevNorm = msg.previousPeriodDate!.toCalendarDate();
+        final currentHistory = ref.read(periodHistoryProvider);
+        if (!currentHistory.any((p) => p.startDate.calendarDaysDifference(prevNorm) == 0)) {
+          await ref
+              .read(periodHistoryProvider.notifier)
+              .undoPeriodStartUpdate(msg.previousPeriodDate!);
+        }
+      } catch (_) {}
+    }
+
+    final restoredDayKeys = <String>{};
+    for (final rb in msg.logRollbacks) {
+      restoredDayKeys.add(_lunaAiDayKey(rb.date));
+      await ref
+          .read(logEntriesProvider.notifier)
+          .restoreSnapshot(rb.date, rb.previousEntry);
+    }
+
+    if (msg.autoLogDate != null &&
+        !restoredDayKeys.contains(_lunaAiDayKey(msg.autoLogDate!))) {
+      await ref
+          .read(logEntriesProvider.notifier)
+          .restoreSnapshot(msg.autoLogDate!, msg.autoLogPreviousEntry);
+    }
+
+    if (hasPeriodSnapshot) {
+      if (msg.periodRollbackRestore.isNotEmpty) {
+        final currentPeriods = await StorageService.getPeriodHistory();
+        for (final oldEntry in msg.periodRollbackRestore) {
+          final current =
+              currentPeriods.where((p) => p.id == oldEntry.id).firstOrNull;
+          if (current == null || _periodEntriesDiffer(current, oldEntry)) {
+            await StorageService.savePeriodEntry(oldEntry, markStart: false);
+          }
+        }
+      }
+      await StorageService.invalidateDailyAiCaches();
+      await ref.read(periodHistoryProvider.notifier).refresh();
+      await ref.read(logEntriesProvider.notifier).refresh();
+    }
+
+    if (msg.memoryId != null) {
+      await StorageService.deleteMemory(msg.memoryId!);
+    }
+
+    if (hasPeriodSnapshot || msg.memoryId != null || msg.previousPeriodDate != null) {
+      unawaited(CloudGroundTruthService.syncIfConnected());
+    }
+  }
+
   Future<void> _confirmPeriodDateUpdate(DateTime date, [int? msgIndex]) async {
+    if (msgIndex != null &&
+        msgIndex < _chatHistory.length &&
+        _chatHistory[msgIndex].periodDateConfirmed != null) {
+      return;
+    }
+    final beforeTurn = await _captureTurnStorageSnapshot();
     final previousAnchor = ref.read(profileProvider)?.lastPeriodStart;
     await ref.read(periodHistoryProvider.notifier).updatePeriodStart(date);
 
@@ -632,23 +945,28 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
       final updatedToday = currentToday!.copyWith(periodStarted: false);
       await ref.read(logEntriesProvider.notifier).addEntry(updatedToday);
     }
+    final rollback = await _computeTurnRollback(beforeTurn);
 
     setState(() {
       if (msgIndex != null && msgIndex < _chatHistory.length) {
-        _chatHistory[msgIndex] =
-            _chatHistory[msgIndex].copyWith(
-              periodDateConfirmed: true,
-              previousPeriodDate: previousAnchor,
-            );
+        _chatHistory[msgIndex] = _chatHistory[msgIndex].copyWith(
+          periodDateConfirmed: true,
+          previousPeriodDate: previousAnchor,
+          periodRollbackRestore: rollback.periodRestore,
+          periodRollbackDeleteIds: rollback.periodDeleteIds,
+          logRollbacks: rollback.logRollbacks,
+        );
       } else {
         for (int i = _chatHistory.length - 1; i >= 0; i--) {
           if (_chatHistory[i].pendingPeriodDate != null &&
               _chatHistory[i].periodDateConfirmed == null) {
-            _chatHistory[i] =
-                _chatHistory[i].copyWith(
-                  periodDateConfirmed: true,
-                  previousPeriodDate: previousAnchor,
-                );
+            _chatHistory[i] = _chatHistory[i].copyWith(
+              periodDateConfirmed: true,
+              previousPeriodDate: previousAnchor,
+              periodRollbackRestore: rollback.periodRestore,
+              periodRollbackDeleteIds: rollback.periodDeleteIds,
+              logRollbacks: rollback.logRollbacks,
+            );
             break;
           }
         }
@@ -661,6 +979,9 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
           isUser: false,
           time: DateTime.now(),
           previousPeriodDate: previousAnchor,
+          periodRollbackRestore: rollback.periodRestore,
+          periodRollbackDeleteIds: rollback.periodDeleteIds,
+          logRollbacks: rollback.logRollbacks,
         ),
       );
       _pendingPeriodDate = null;
@@ -672,10 +993,25 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
   }
 
   Future<void> _undoPeriodDateUpdate(DateTime previousDate, int msgIndex) async {
-    await ref.read(periodHistoryProvider.notifier).undoPeriodStartUpdate(previousDate);
+    if (msgIndex >= 0 && msgIndex < _chatHistory.length) {
+      final msg = _chatHistory[msgIndex];
+      if (msg.periodDateUndone) return;
+      if (msg.periodRollbackRestore.isNotEmpty ||
+          msg.periodRollbackDeleteIds.isNotEmpty ||
+          msg.logRollbacks.isNotEmpty) {
+        await _restoreTurnRollback(msg);
+      } else {
+        await ref.read(periodHistoryProvider.notifier).undoPeriodStartUpdate(previousDate);
+      }
+    } else {
+      await ref.read(periodHistoryProvider.notifier).undoPeriodStartUpdate(previousDate);
+    }
     setState(() {
       if (msgIndex < _chatHistory.length) {
-        _chatHistory[msgIndex] = _chatHistory[msgIndex].copyWith(periodDateUndone: true);
+        _chatHistory[msgIndex] = _chatHistory[msgIndex].copyWith(
+          periodDateUndone: true,
+          autoLogUndone: _chatHistory[msgIndex].autoLogNote != null ? true : null,
+        );
       }
       _chatHistory.add(
         _ChatMessage(
@@ -689,30 +1025,31 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     _scrollToBottom();
   }
 
-  Future<void> _undoAutoLog(DateTime date, LogEntry? previousEntry, int msgIndex) async {
-    await ref.read(logEntriesProvider.notifier).restoreSnapshot(date, previousEntry);
-    if (msgIndex < _chatHistory.length) {
-      final memId = _chatHistory[msgIndex].memoryId;
-      if (memId != null) {
-        await StorageService.deleteMemory(memId);
-        unawaited(CloudGroundTruthService.syncAll());
-      }
-    }
+  Future<void> _undoAutoLog(int msgIndex) async {
+    if (msgIndex < 0 || msgIndex >= _chatHistory.length) return;
+    final msg = _chatHistory[msgIndex];
+    if (msg.autoLogUndone) return;
+    await _restoreTurnRollback(msg);
     setState(() {
-      if (msgIndex < _chatHistory.length) {
-        _chatHistory[msgIndex] = _chatHistory[msgIndex].copyWith(autoLogUndone: true);
-      }
+      _chatHistory[msgIndex] = _chatHistory[msgIndex].copyWith(
+        autoLogUndone: true,
+        periodDateUndone: msg.periodDateConfirmed == true ? true : null,
+      );
     });
     _persistChatHistory();
     if (mounted) {
+      final label = msg.autoLogDate != null
+          ? 'Reverted log for ${_formatPeriodDate(msg.autoLogDate!)} ↺'
+          : 'Reverted changes ↺';
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            'Reverted log for ${_formatPeriodDate(date)} ↺',
+            label,
             style: GoogleFonts.dmSans(color: Colors.white, fontWeight: FontWeight.w500),
           ),
           backgroundColor: const Color(0xFF2A1F3D),
           behavior: SnackBarBehavior.floating,
+          margin: _chatMode ? const EdgeInsets.fromLTRB(16, 0, 16, 80) : null,
           duration: const Duration(seconds: 2),
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
         ),
@@ -751,7 +1088,9 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
   }
 
   Future<void> _confirmPeriodStop(DateTime stopDate) async {
+    final beforeTurn = await _captureTurnStorageSnapshot();
     await ref.read(periodHistoryProvider.notifier).recordPeriodStop(stopDate);
+    final rollback = await _computeTurnRollback(beforeTurn);
 
     final profile = ref.read(profileProvider);
     final history = ref.read(periodHistoryProvider);
@@ -770,6 +1109,15 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
               : 'Recorded: bleeding has ended on $stopStr. I\'ve updated your cycle tracking 🌸',
           isUser: false,
           time: DateTime.now(),
+          autoLogNote: rollback.hasChanges
+              ? (durationDays != null
+                  ? 'Period ended ${_monthName(stopDate.month)} ${stopDate.day} ($durationDays-day bleed)'
+                  : 'Period ended ${_monthName(stopDate.month)} ${stopDate.day}')
+              : null,
+          autoLogDate: rollback.hasChanges ? stopDate : null,
+          periodRollbackRestore: rollback.periodRestore,
+          periodRollbackDeleteIds: rollback.periodDeleteIds,
+          logRollbacks: rollback.logRollbacks,
         ),
       );
       _pendingStopDate = null;
@@ -811,14 +1159,17 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
 
   Future<void> _resolvePendingActionCard(int msgIndex, {required bool accept}) async {
     if (msgIndex >= _chatHistory.length) return;
+    if (_chatHistory[msgIndex].pendingActionsResolved != null) return;
     final pending = _chatHistory[msgIndex].pendingActions;
     if (pending.isEmpty) return;
     final executor = WidgetRefLunaActionExecutor(ref);
+    final beforeTurn = await _captureTurnStorageSnapshot();
     final report = await _orchestrator.resolvePendingItems(
       pendingItems: pending,
       userReply: accept ? 'yes confirm all' : 'cancel keep as is',
       executor: executor,
     );
+    final rollback = await _computeTurnRollback(beforeTurn);
     if (!mounted) return;
     final effects = report.appliedEffects;
     final primaryEffect =
@@ -840,12 +1191,15 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
         time: DateTime.now(),
         autoLogNote: effects.isNotEmpty
             ? effects.map((e) => e.summary).toSet().join(' · ')
-            : null,
-        autoLogDate: primaryEffect?.date,
+            : (rollback.hasChanges ? rollback.periodSummary : null),
+        autoLogDate: primaryEffect?.date ?? rollback.primaryDate,
         autoLogPreviousEntry: primaryEffect?.previousEntry,
         previousPeriodDate: periodEffect?.previousAnchor,
         memoryId: memId,
         pendingActions: report.pendingItems,
+        periodRollbackRestore: rollback.periodRestore,
+        periodRollbackDeleteIds: rollback.periodDeleteIds,
+        logRollbacks: rollback.logRollbacks,
       ));
     });
     _persistChatHistory();
@@ -911,6 +1265,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
 
     // ── Unified Pending Multi-Action Resolution Interception ───────────────
     if (_pendingAiItems.isNotEmpty) {
+      final beforePendingTurn = await _captureTurnStorageSnapshot();
       final remainderText = LunaAiOrchestrator.extractFollowUpRemainder(
         userReply: text,
         pendingItems: _pendingAiItems,
@@ -928,16 +1283,22 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
       if (didResolve) {
         AiExecutionReport? extraReport;
         if (remainderText.isNotEmpty) {
-          final extraPlan = await _orchestrator.planTurn(
+          var extraPlan = await _orchestrator.planTurn(
             userText: remainderText,
             referenceDate: sessionDate,
             executor: executor,
+          );
+          extraPlan = _enforcePeriodOverwriteConfirmation(
+            extraPlan,
+            referenceDate: sessionDate,
+            history: executor.readPeriodHistory(),
           );
           extraReport = await _orchestrator.executePlan(
             plan: extraPlan,
             executor: executor,
           );
         }
+        final pendingTurnRollback = await _computeTurnRollback(beforePendingTurn);
         final mergedPending = [
           ...pendingReport.pendingItems,
           ...?extraReport?.pendingItems,
@@ -1037,12 +1398,17 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
             time: DateTime.now(),
             autoLogNote: mergedEffects.isNotEmpty
                 ? mergedEffects.map((e) => e.summary).toSet().join(' · ')
-                : null,
-            autoLogDate: primaryEffect?.date,
+                : (pendingTurnRollback.hasChanges
+                    ? pendingTurnRollback.periodSummary
+                    : null),
+            autoLogDate: primaryEffect?.date ?? pendingTurnRollback.primaryDate,
             autoLogPreviousEntry: primaryEffect?.previousEntry,
             previousPeriodDate: periodEffect?.previousAnchor,
             memoryId: memId,
             pendingActions: mergedPending,
+            periodRollbackRestore: pendingTurnRollback.periodRestore,
+            periodRollbackDeleteIds: pendingTurnRollback.periodDeleteIds,
+            logRollbacks: pendingTurnRollback.logRollbacks,
           ));
           _chatLoading = false;
         });
@@ -1064,6 +1430,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
         final now = DateTime.now();
         final targetDate =
             DateTime(now.year, now.month, now.day).addCalendarDays(-(targetDay - 1));
+        final beforeTurn = await _captureTurnStorageSnapshot();
         final previousAnchor = ref.read(profileProvider)?.lastPeriodStart;
         await executor.updatePeriodStart(targetDate);
 
@@ -1075,6 +1442,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
           final updatedToday = currentToday!.copyWith(periodStarted: false);
           await executor.saveLogEntry(updatedToday);
         }
+        final rollback = await _computeTurnRollback(beforeTurn);
 
         final dateStr = _formatPeriodDate(targetDate);
         setState(() {
@@ -1085,7 +1453,12 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
                 'I see! I have corrected your cycle anchor to $dateStr right now. Your tracker is now showing Day $targetDay · Menstrual 🌸',
             isUser: false,
             time: DateTime.now(),
+            autoLogNote: rollback.hasChanges ? 'Period start: $dateStr' : null,
+            autoLogDate: targetDate,
             previousPeriodDate: previousAnchor,
+            periodRollbackRestore: rollback.periodRestore,
+            periodRollbackDeleteIds: rollback.periodDeleteIds,
+            logRollbacks: rollback.logRollbacks,
           ));
           _pendingPeriodDate = null;
         });
@@ -1122,10 +1495,16 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     _scrollToBottom();
 
     // Stage A: Deterministic multi-intent, multi-date planning & verified execution.
-    final prePlan = await _orchestrator.planTurn(
+    final beforeChatTurn = await _captureTurnStorageSnapshot();
+    var prePlan = await _orchestrator.planTurn(
       userText: text,
       referenceDate: sessionDate,
       executor: executor,
+    );
+    prePlan = _enforcePeriodOverwriteConfirmation(
+      prePlan,
+      referenceDate: sessionDate,
+      history: executor.readPeriodHistory(),
     );
     final preReport = await _orchestrator.executePlan(
       plan: prePlan,
@@ -1186,6 +1565,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
       priorReport: preReport,
       executor: executor,
     );
+    final chatTurnRollback = await _computeTurnRollback(beforeChatTurn);
 
     final allEffects = <AiAppliedLogEffect>[
       ...preReport.appliedEffects,
@@ -1216,6 +1596,8 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
       ];
       if (parts.isNotEmpty) {
         cleanResponse = parts.join('\n\n').trim();
+      } else if (allPending.isNotEmpty && prePlan.clarificationPrompts.isNotEmpty) {
+        cleanResponse = prePlan.clarificationPrompts.join(' ').trim();
       }
     }
     if (allPending.isNotEmpty && !cleanResponse.contains('?') &&
@@ -1243,7 +1625,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     final periodEffect =
         allEffects.where((e) => e.isPeriodChange).firstOrNull;
     final noteSummary = allEffects.isEmpty
-        ? null
+        ? (chatTurnRollback.hasChanges ? chatTurnRollback.periodSummary : null)
         : allEffects.map((e) => e.summary).toSet().join(' · ');
 
     if (!mounted) return;
@@ -1254,11 +1636,14 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
           isUser: false,
           time: DateTime.now(),
           autoLogNote: noteSummary,
-          autoLogDate: primaryLogEffect?.date,
+          autoLogDate: primaryLogEffect?.date ?? chatTurnRollback.primaryDate,
           autoLogPreviousEntry: primaryLogEffect?.previousEntry,
           previousPeriodDate: periodEffect?.previousAnchor,
           memoryId: memId,
           pendingActions: allPending,
+          periodRollbackRestore: chatTurnRollback.periodRestore,
+          periodRollbackDeleteIds: chatTurnRollback.periodDeleteIds,
+          logRollbacks: chatTurnRollback.logRollbacks,
         ),
       );
       _chatLoading = false;
@@ -1933,7 +2318,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
         ),
       );
       // Immediately sync explicit memories to cloud (user's data, not meta)
-      unawaited(CloudGroundTruthService.syncAll());
+      unawaited(CloudGroundTruthService.syncIfConnected());
     }
 
 
@@ -2767,6 +3152,9 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
                                     _showScienceCard = false;
                                     _lastUserText = '';
                                     _lastAutoLogSummary = null;
+                                    _lastAutoLogResult = null;
+                                    _seededCheckInResponse = null;
+                                    _lastCheckInRollback = const _TurnRollback();
                                     _isCheckInLogExpanded = false;
                                     _expandedChatLogIndices.clear();
                                   }),
@@ -3216,14 +3604,10 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
                   size: 14,
                   color: colors.accent.withValues(alpha: 0.6),
                 ),
-                if (msg.autoLogDate != null) ...[
+                if (msg.canUndoAutoLog) ...[
                   const SizedBox(width: 8),
                   GestureDetector(
-                    onTap: () => _undoAutoLog(
-                      msg.autoLogDate!,
-                      msg.autoLogPreviousEntry,
-                      messageIndex,
-                    ),
+                    onTap: () => _undoAutoLog(messageIndex),
                     child: Container(
                       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                       decoration: BoxDecoration(
@@ -3349,10 +3733,15 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
                 overflow: TextOverflow.ellipsis,
               ),
             ),
-            if (msg.previousPeriodDate != null) ...[
+            if (msg.previousPeriodDate != null ||
+                msg.periodRollbackDeleteIds.isNotEmpty ||
+                msg.periodRollbackRestore.isNotEmpty) ...[
               const SizedBox(width: 8),
               GestureDetector(
-                onTap: () => _undoPeriodDateUpdate(msg.previousPeriodDate!, messageIndex),
+                onTap: () => _undoPeriodDateUpdate(
+                  msg.previousPeriodDate ?? date,
+                  messageIndex,
+                ),
                 child: Container(
                   padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
                   decoration: BoxDecoration(
@@ -3935,6 +4324,60 @@ class _AutoLogResult {
   const _AutoLogResult({required this.summary, required this.date, this.previousEntry, this.memoryId});
 }
 
+class _TurnStorageSnapshot {
+  final List<PeriodEntry> periods;
+  final Map<String, LogEntry> logsByDayKey;
+  const _TurnStorageSnapshot({
+    required this.periods,
+    required this.logsByDayKey,
+  });
+}
+
+class _TurnRollback {
+  final List<PeriodEntry> periodRestore;
+  final List<String> periodDeleteIds;
+  final List<_LogDateRollback> logRollbacks;
+  final String? periodSummary;
+  final DateTime? primaryDate;
+
+  const _TurnRollback({
+    this.periodRestore = const [],
+    this.periodDeleteIds = const [],
+    this.logRollbacks = const [],
+    this.periodSummary,
+    this.primaryDate,
+  });
+
+  bool get hasChanges =>
+      periodRestore.isNotEmpty ||
+      periodDeleteIds.isNotEmpty ||
+      logRollbacks.isNotEmpty;
+}
+
+class _LogDateRollback {
+  final DateTime date;
+  final LogEntry? previousEntry;
+
+  const _LogDateRollback({
+    required this.date,
+    this.previousEntry,
+  });
+
+  Map<String, dynamic> toMap() => {
+        'date': date.toIso8601String(),
+        'previousEntry': previousEntry?.toMap(),
+      };
+
+  factory _LogDateRollback.fromMap(Map<String, dynamic> map) => _LogDateRollback(
+        date: DateTime.parse(map['date'] as String),
+        previousEntry: map['previousEntry'] != null
+            ? LogEntry.fromMap(
+                Map<String, dynamic>.from(map['previousEntry'] as Map),
+              )
+            : null,
+      );
+}
+
 /// Chat message model
 class _ChatMessage {
   final String text;
@@ -3951,6 +4394,9 @@ class _ChatMessage {
   final String? memoryId;
   final List<AiActionItem> pendingActions;
   final bool? pendingActionsResolved;
+  final List<PeriodEntry> periodRollbackRestore;
+  final List<String> periodRollbackDeleteIds;
+  final List<_LogDateRollback> logRollbacks;
 
   const _ChatMessage({
     required this.text,
@@ -3967,7 +4413,18 @@ class _ChatMessage {
     this.memoryId,
     this.pendingActions = const [],
     this.pendingActionsResolved,
+    this.periodRollbackRestore = const [],
+    this.periodRollbackDeleteIds = const [],
+    this.logRollbacks = const [],
   });
+
+  bool get canUndoAutoLog =>
+      autoLogDate != null ||
+      memoryId != null ||
+      periodRollbackRestore.isNotEmpty ||
+      periodRollbackDeleteIds.isNotEmpty ||
+      logRollbacks.isNotEmpty ||
+      previousPeriodDate != null;
 
   _ChatMessage copyWith({
     String? text,
@@ -3984,6 +4441,9 @@ class _ChatMessage {
     String? memoryId,
     List<AiActionItem>? pendingActions,
     bool? pendingActionsResolved,
+    List<PeriodEntry>? periodRollbackRestore,
+    List<String>? periodRollbackDeleteIds,
+    List<_LogDateRollback>? logRollbacks,
     bool clearPendingPeriodDate = false,
   }) {
     return _ChatMessage(
@@ -4003,6 +4463,9 @@ class _ChatMessage {
       memoryId: memoryId ?? this.memoryId,
       pendingActions: pendingActions ?? this.pendingActions,
       pendingActionsResolved: pendingActionsResolved ?? this.pendingActionsResolved,
+      periodRollbackRestore: periodRollbackRestore ?? this.periodRollbackRestore,
+      periodRollbackDeleteIds: periodRollbackDeleteIds ?? this.periodRollbackDeleteIds,
+      logRollbacks: logRollbacks ?? this.logRollbacks,
     );
   }
 
@@ -4022,6 +4485,13 @@ class _ChatMessage {
         if (pendingActions.isNotEmpty)
           'pendingActions': pendingActions.map((a) => a.toMap()).toList(),
         'pendingActionsResolved': pendingActionsResolved,
+        if (periodRollbackRestore.isNotEmpty)
+          'periodRollbackRestore':
+              periodRollbackRestore.map((p) => p.toMap()).toList(),
+        if (periodRollbackDeleteIds.isNotEmpty)
+          'periodRollbackDeleteIds': periodRollbackDeleteIds,
+        if (logRollbacks.isNotEmpty)
+          'logRollbacks': logRollbacks.map((r) => r.toMap()).toList(),
       };
 
   factory _ChatMessage.fromMap(Map<String, dynamic> map) => _ChatMessage(
@@ -4050,5 +4520,18 @@ class _ChatMessage {
             .map((e) => AiActionItem.fromMap(Map<String, dynamic>.from(e)))
             .toList(),
         pendingActionsResolved: map['pendingActionsResolved'] as bool?,
+        periodRollbackRestore:
+            (map['periodRollbackRestore'] as List<dynamic>? ?? const [])
+                .whereType<Map>()
+                .map((e) => PeriodEntry.fromMap(Map<String, dynamic>.from(e)))
+                .toList(),
+        periodRollbackDeleteIds:
+            (map['periodRollbackDeleteIds'] as List<dynamic>? ?? const [])
+                .map((e) => e.toString())
+                .toList(),
+        logRollbacks: (map['logRollbacks'] as List<dynamic>? ?? const [])
+            .whereType<Map>()
+            .map((e) => _LogDateRollback.fromMap(Map<String, dynamic>.from(e)))
+            .toList(),
       );
 }

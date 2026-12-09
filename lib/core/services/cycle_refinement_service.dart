@@ -20,7 +20,6 @@ class CycleRefinementService {
     if (!StorageService.isCycleLengthUnknown()) {
       return null;
     }
-    final prefs = await SharedPreferences.getInstance();
 
     final periodStarts = allEntries
         .where((e) => e.periodStarted == true)
@@ -48,9 +47,17 @@ class CycleRefinementService {
 
     await onUpdateCycle(avgCycle);
 
-    final count = (prefs.getInt(_refinementCountKey) ?? 0) + 1;
-    await prefs.setInt(_refinementCountKey, count);
-    await prefs.setInt(_lastRefinedKey, avgCycle);
+    int count;
+    if (StorageService.isInitialized) {
+      count = (StorageService.getScopedInt(_refinementCountKey) ?? 0) + 1;
+      await StorageService.setScopedInt(_refinementCountKey, count);
+      await StorageService.setScopedInt(_lastRefinedKey, avgCycle);
+    } else {
+      final prefs = await SharedPreferences.getInstance();
+      count = (prefs.getInt(_refinementCountKey) ?? 0) + 1;
+      await prefs.setInt(_refinementCountKey, count);
+      await prefs.setInt(_lastRefinedKey, avgCycle);
+    }
 
     if (count >= 2) {
       return 'Luna noticed your cycle is about $avgCycle days 🌙 Updated your rhythm.';

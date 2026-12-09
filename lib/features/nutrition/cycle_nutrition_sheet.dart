@@ -393,7 +393,7 @@ class _CycleNutritionSheetState extends ConsumerState<CycleNutritionSheet> {
         onTap: () {
           setState(() => _selectedDiet = id);
           StorageService.setDietPreference(id);
-          CloudGroundTruthService.syncAll();
+          CloudGroundTruthService.syncIfConnected();
         },
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 180),
