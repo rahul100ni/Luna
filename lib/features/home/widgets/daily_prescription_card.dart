@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../../../core/constants/phase_constants.dart';
+import '../../../core/models/log_entry.dart';
 import '../../../core/providers/cycle_provider.dart';
 import '../../../core/services/cycle_engine.dart';
 import '../../../core/services/deepseek_service.dart';
@@ -23,6 +24,7 @@ class _DailyPrescriptionCardState
     with SingleTickerProviderStateMixin {
   DailyPrescription? _prescription;
   bool _isFetching = false;
+  String? _loadedKey;
   late AnimationController _spinController;
 
   @override
@@ -41,32 +43,62 @@ class _DailyPrescriptionCardState
     super.dispose();
   }
 
-  String _cacheKey(bool hasAnchor, int day, CyclePhase phase, [CycleGapAnalysis? gap]) {
+  String _cacheKey(
+    bool hasAnchor,
+    int cycleLength,
+    int day,
+    CyclePhase phase, [
+    CycleGapAnalysis? gap,
+    MoodLevel? mood,
+    int? energyLevel,
+    List<String>? symptoms,
+  ]) {
     final now = DateTime.now();
-    final anchorPart = hasAnchor ? '${phase.name}_$day' : 'blueprint';
-    final gapPart = gap != null ? '_${gap.regularity.name}_${gap.deviationFromBaseline}' : '';
-    return '${now.year}_${now.month}_${now.day}_$anchorPart$gapPart';
+    final anchorPart = hasAnchor ? '${phase.name}_${cycleLength}_$day' : 'blueprint';
+    final gapPart =
+        gap != null ? '_${gap.regularity.name}_${gap.deviationFromBaseline}' : '';
+    final sortedSymptoms = [...?symptoms]..sort();
+    final symHash = sortedSymptoms.join(',').hashCode;
+    final obsPart = '_${mood?.index ?? -1}_${energyLevel ?? -1}_$symHash';
+    return '${now.year}_${now.month}_${now.day}_$anchorPart$gapPart$obsPart';
   }
 
   void _loadInitial() {
     final profile = ref.read(profileProvider);
     final cycleState = ref.read(cycleStateProvider);
+    final hasCycleAnchor = ref.read(hasCycleAnchorProvider);
     final phase = ref.read(currentPhaseProvider);
     final gapAnalysis = ref.read(cycleGapAnalysisProvider);
+    final todayLog = ref.read(todayLogProvider);
+    final isCalibrating = cycleState?.isPhaseCalibrating ?? false;
     final hasAnchor =
-        profile?.lastPeriodStart != null && (cycleState?.dayOfCycle ?? 0) > 0;
+        hasCycleAnchor && (cycleState?.isAnchored ?? false) && (cycleState?.dayOfCycle ?? 0) > 0;
+    final effectiveHasPhaseAnchor = hasAnchor && !isCalibrating;
     final day = cycleState?.dayOfCycle ?? 0;
 
-    final key = _cacheKey(hasAnchor, day, phase, gapAnalysis);
+    final key = _cacheKey(
+      effectiveHasPhaseAnchor,
+      profile?.averageCycleLength ?? 28,
+      isCalibrating ? -day : day,
+      phase,
+      gapAnalysis,
+      todayLog?.mood,
+      todayLog?.energyLevel,
+      todayLog?.symptoms,
+    );
+    _loadedKey = key;
     final cached = StorageService.getCachedDailyPrescription(key);
 
     if (cached != null) {
       try {
         final map = jsonDecode(cached) as Map<String, dynamic>;
-        setState(() {
-          _prescription = DailyPrescription.fromMap(map);
-        });
-        return;
+        final decoded = DailyPrescription.fromMap(map);
+        if (!decoded.isFallback) {
+          setState(() {
+            _prescription = decoded;
+          });
+          return;
+        }
       } catch (_) {}
     }
 
@@ -76,6 +108,9 @@ class _DailyPrescriptionCardState
         hasCycleAnchor: hasAnchor,
         phase: phase,
         dayOfCycle: day,
+        mood: todayLog?.mood,
+        energyLevel: todayLog?.energyLevel,
+        isCalibrating: isCalibrating,
       );
     });
 
@@ -88,65 +123,117 @@ class _DailyPrescriptionCardState
 
     final profile = ref.read(profileProvider);
     final cycleState = ref.read(cycleStateProvider);
+    final hasCycleAnchor = ref.read(hasCycleAnchorProvider);
     final phase = ref.read(currentPhaseProvider);
     final todayLog = ref.read(todayLogProvider);
     final patternProfile = ref.read(patternProfileProvider);
     final gapAnalysis = ref.read(cycleGapAnalysisProvider);
 
+    final isCalibrating = cycleState?.isPhaseCalibrating ?? false;
     final hasAnchor =
-        profile?.lastPeriodStart != null && (cycleState?.dayOfCycle ?? 0) > 0;
+        hasCycleAnchor && (cycleState?.isAnchored ?? false) && (cycleState?.dayOfCycle ?? 0) > 0;
+    final effectiveHasPhaseAnchor = hasAnchor && !isCalibrating;
     final day = cycleState?.dayOfCycle ?? 0;
-    final key = _cacheKey(hasAnchor, day, phase, gapAnalysis);
+    final key = _cacheKey(
+      effectiveHasPhaseAnchor,
+      profile?.averageCycleLength ?? 28,
+      isCalibrating ? -day : day,
+      phase,
+      gapAnalysis,
+      todayLog?.mood,
+      todayLog?.energyLevel,
+      todayLog?.symptoms,
+    );
+    _loadedKey = key;
 
-    // Bug 5 fix: always check cache first, even on manual Refresh tap,
-    // unless the user explicitly force-refreshes. This prevents burning API
-    // quota on every tap when the prescription is already fresh today.
     if (!forceRefresh) {
       final cached = StorageService.getCachedDailyPrescription(key);
       if (cached != null) {
         try {
           final map = jsonDecode(cached) as Map<String, dynamic>;
-          if (mounted) {
-            setState(() => _prescription = DailyPrescription.fromMap(map));
+          final decoded = DailyPrescription.fromMap(map);
+          if (!decoded.isFallback) {
+            if (mounted) {
+              setState(() => _prescription = decoded);
+            }
+            return;
           }
-          return;
         } catch (_) {}
       }
     }
 
+    _isFetching = true;
     if (!background) {
-      setState(() => _isFetching = true);
+      setState(() {});
       _spinController.repeat();
     }
 
-    final result = await DeepSeekService.getDailyPrescription(
-      userName: profile?.name ?? 'Beautiful',
-      hasCycleAnchor: hasAnchor,
-      phase: phase,
-      dayOfCycle: day,
-      cycleLength: profile?.averageCycleLength ?? 28,
-      mood: todayLog?.mood,
-      energyLevel: todayLog?.energyLevel,
-      symptoms: todayLog?.symptoms,
-      patternProfile: patternProfile,
-      gapAnalysis: gapAnalysis,
-    );
+    try {
+      final result = await DeepSeekService.getDailyPrescription(
+        userName: profile?.name ?? 'Beautiful',
+        hasCycleAnchor: hasAnchor,
+        phase: phase,
+        dayOfCycle: day,
+        cycleLength: profile?.averageCycleLength ?? 28,
+        mood: todayLog?.mood,
+        energyLevel: todayLog?.energyLevel,
+        symptoms: todayLog?.symptoms,
+        patternProfile: patternProfile,
+        gapAnalysis: gapAnalysis,
+        isPhaseCalibrating: isCalibrating,
+      );
 
-    await StorageService.cacheDailyPrescription(key, jsonEncode(result.toMap()));
+      if (!result.isFallback) {
+        await StorageService.cacheDailyPrescription(key, jsonEncode(result.toMap()));
+      }
 
-    if (mounted) {
-      _spinController.stop();
-      _spinController.reset();
-      setState(() {
-        _prescription = result;
-        _isFetching = false;
-      });
+      if (mounted) {
+        setState(() {
+          _prescription = result;
+        });
+      }
+    } finally {
+      _isFetching = false;
+      if (mounted) {
+        _spinController.stop();
+        _spinController.reset();
+        if (!background) {
+          setState(() {});
+        }
+      }
     }
   }
 
 
   @override
   Widget build(BuildContext context) {
+    final profile = ref.watch(profileProvider);
+    final cycleState = ref.watch(cycleStateProvider);
+    final hasCycleAnchor = ref.watch(hasCycleAnchorProvider);
+    final phase = ref.watch(currentPhaseProvider);
+    final gapAnalysis = ref.watch(cycleGapAnalysisProvider);
+    final todayLog = ref.watch(todayLogProvider);
+    final isCalibrating = cycleState?.isPhaseCalibrating ?? false;
+    final hasAnchor =
+        hasCycleAnchor && (cycleState?.isAnchored ?? false) && (cycleState?.dayOfCycle ?? 0) > 0;
+    final effectiveHasPhaseAnchor = hasAnchor && !isCalibrating;
+    final day = cycleState?.dayOfCycle ?? 0;
+    final currentKey = _cacheKey(
+      effectiveHasPhaseAnchor,
+      profile?.averageCycleLength ?? 28,
+      isCalibrating ? -day : day,
+      phase,
+      gapAnalysis,
+      todayLog?.mood,
+      todayLog?.energyLevel,
+      todayLog?.symptoms,
+    );
+    if (_loadedKey != null && _loadedKey != currentKey && !_isFetching) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _loadInitial();
+      });
+    }
+
     final colors = widget.colors;
     final p = _prescription;
     if (p == null) return const SizedBox.shrink();
@@ -166,29 +253,29 @@ class _DailyPrescriptionCardState
         children: [
           // Header row with Badge and Refresh button
           Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
-                decoration: BoxDecoration(
-                  color: colors.primary.withValues(alpha: 0.18),
-                  borderRadius: BorderRadius.circular(20),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      "✨ LUNA'S DAILY DISPATCH",
-                      style: GoogleFonts.dmSans(
-                        fontSize: 9.5,
-                        fontWeight: FontWeight.w700,
-                        color: colors.accent,
-                        letterSpacing: 0.9,
-                      ),
+              Flexible(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
+                  decoration: BoxDecoration(
+                    color: colors.primary.withValues(alpha: 0.18),
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: Text(
+                    "✨ LUNA'S DAILY DISPATCH",
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: GoogleFonts.dmSans(
+                      fontSize: 9.5,
+                      fontWeight: FontWeight.w700,
+                      color: colors.accent,
+                      letterSpacing: 0.9,
                     ),
-                  ],
+                  ),
                 ),
               ),
-              const Spacer(),
+              const SizedBox(width: 8),
               GestureDetector(
                 onTap: () => _fetchPrescription(background: false, forceRefresh: true),
                 child: Container(

@@ -1,4 +1,6 @@
 import 'dart:convert';
+import 'dart:io';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:luna_app/core/constants/phase_constants.dart';
@@ -17,6 +19,18 @@ import 'package:luna_app/core/services/cloud_ground_truth_service.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  late Directory databaseDir;
+  setUpAll(() async {
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfi;
+    databaseDir = await Directory.systemTemp.createTemp('luna-services-');
+    await databaseFactory.setDatabasesPath(databaseDir.path);
+  });
+  tearDownAll(() async {
+    final db = await databaseFactory.openDatabase('${databaseDir.path}/luna.db');
+    await db.close();
+    await databaseDir.delete(recursive: true);
+  });
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
     await StorageService.init();
@@ -443,6 +457,7 @@ void main() {
       final futurePhase = CycleEngine.phaseForDate(
         DateTime(2026, 11, 15),
         profile,
+        asOf: DateTime(2026, 10, 1),
         periodHistory: history,
         isCycleLengthUnknown: true,
       );
@@ -2271,29 +2286,6 @@ void main() {
         expect(hasExplicitSymptomAttribution(pastSymptomMention), isTrue);
       });
 
-      test('14-day cycle clustering prevents adjacent cycles 1 day apart (Bug 3)', () {
-        final sep30 = DateTime(2026, 9, 30);
-        final oct1 = DateTime(2026, 10, 1);
-
-        // Gap is 1 day (< 14 days)
-        final gap = oct1.difference(sep30).inDays.abs();
-        expect(gap, equals(1));
-        expect(gap < 14, isTrue);
-
-        // Invariant: Collapses into earlier Day 1
-        DateTime resolveCycleStart(DateTime existing, DateTime incoming) {
-          final normExisting = DateTime(existing.year, existing.month, existing.day);
-          final normIncoming = DateTime(incoming.year, incoming.month, incoming.day);
-          final g = normIncoming.difference(normExisting).inDays.abs();
-          if (g > 0 && g < 14) {
-            return normIncoming.isBefore(normExisting) ? normIncoming : normExisting;
-          }
-          return normIncoming;
-        }
-
-        final resolved = resolveCycleStart(sep30, oct1);
-        expect(resolved, equals(sep30)); // Sep 30 preserved as the true Day 1!
-      });
     });
   });
 }

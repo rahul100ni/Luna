@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 class LogEntry {
   final String id;
   final DateTime date;
@@ -12,7 +14,8 @@ class LogEntry {
 
   /// Canonicalizes a symptom name to its official Title Case dictionary representation.
   static String canonicalizeSymptom(String raw) {
-    final trimmed = raw.trim();
+    // Older manual logs prefixed labels with their display emoji.
+    final trimmed = raw.trim().replaceFirst(RegExp(r'^[💧🤕😴🧠😰😢🍫😤🤢💪🔥🌟]\s+', unicode: true), '');
     if (trimmed.isEmpty) return '';
     final lower = trimmed.toLowerCase();
 
@@ -114,25 +117,50 @@ class LogEntry {
         'periodStarted': periodStarted ? 1 : 0,
       };
 
+  static List<String> _parseSymptomsField(dynamic raw) {
+    if (raw is List) {
+      return raw.map((e) => e.toString()).where((s) => s.trim().isNotEmpty).toList();
+    }
+    final str = raw as String? ?? '';
+    final trimmed = str.trim();
+    if (trimmed.isEmpty) return const [];
+    if (trimmed.startsWith('[')) {
+      try {
+        final decoded = jsonDecode(trimmed);
+        if (decoded is List) {
+          return decoded.map((e) => e.toString()).where((s) => s.trim().isNotEmpty).toList();
+        }
+      } catch (_) {}
+    }
+    return trimmed.split(',').where((s) => s.trim().isNotEmpty).toList();
+  }
+
+  static T? _parseEnum<T>(List<T> values, dynamic raw) {
+    if (raw is int && raw >= 0 && raw < values.length) return values[raw];
+    if (raw is num) {
+      final idx = raw.toInt();
+      if (idx >= 0 && idx < values.length) return values[idx];
+    }
+    return null;
+  }
+
   factory LogEntry.fromMap(Map<String, dynamic> map) => LogEntry(
         id: map['id'] as String,
         date: DateTime.parse(map['date'] as String),
-        mood: map['mood'] != null ? MoodLevel.values[map['mood'] as int] : null,
+        mood: _parseEnum(MoodLevel.values, map['mood']),
         // Backward-compatible: old rows with `energyLevel = 3` (default) are
         // treated as "no explicit log" (null), since 3 was the silent default.
         // New rows that are explicitly set will persist as their actual value.
-        energyLevel: map['energyLevel'] != null ? map['energyLevel'] as int : null,
-        sleepQuality: map['sleepQuality'] != null
-            ? SleepQuality.values[map['sleepQuality'] as int]
-            : null,
-        flow: map['flow'] != null ? FlowLevel.values[map['flow'] as int] : null,
-        cramps: map['cramps'] != null ? CrampLevel.values[map['cramps'] as int] : null,
-        symptoms: (map['symptoms'] as String? ?? '')
-            .split(',')
-            .where((s) => s.trim().isNotEmpty)
-            .toList(),
+        energyLevel: (map['energyLevel'] as num?)?.toInt(),
+        sleepQuality: _parseEnum(SleepQuality.values, map['sleepQuality']),
+        flow: _parseEnum(FlowLevel.values, map['flow']),
+        cramps: _parseEnum(CrampLevel.values, map['cramps']),
+        symptoms: _parseSymptomsField(map['symptoms']),
         notes: map['notes'] as String?,
-        periodStarted: (map['periodStarted'] as int? ?? 0) == 1,
+        periodStarted: map['periodStarted'] == 1 ||
+            map['periodStarted'] == true ||
+            map['periodStarted'] == 'true' ||
+            map['periodStarted'] == '1',
       );
 
   LogEntry copyWith({

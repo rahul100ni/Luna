@@ -1,4 +1,4 @@
-import '../constants/phase_constants.dart';
+﻿import '../constants/phase_constants.dart';
 import '../models/log_entry.dart';
 import '../models/user_profile.dart';
 import '../models/period_entry.dart';
@@ -81,8 +81,6 @@ class PatternAnalysisService {
       CyclePhase.lateLuteal: [],
     };
 
-    // Day of cycle mapping (1-indexed) -> logs
-    final cycleDayLogs = <int, List<LogEntry>>{};
 
     double energySum = 0;
     int energyCount = 0;
@@ -96,18 +94,6 @@ class PatternAnalysisService {
         phaseLogs[phase]?.add(log);
       }
 
-      // Estimate cycle day if anchor exists
-      if (profile.lastPeriodStart != null) {
-        final inDays =
-            log.date.calendarDaysDifference(profile.lastPeriodStart!);
-        // Bug 8 fix: skip logs that predate the anchor, as they have no valid
-        // cycle day. Also use a Dart-safe positive modulo so day is always
-        // in range [1..cycleLength], regardless of Dart's signed % behavior.
-        if (inDays < 0) continue;
-        final day =
-            ((inDays % cycleLength) + cycleLength) % cycleLength + 1;
-        cycleDayLogs.putIfAbsent(day, () => []).add(log);
-      }
     }
 
     final averageEnergy = energyCount > 0 ? energySum / energyCount : 3.0;
@@ -151,9 +137,7 @@ class PatternAnalysisService {
       final sortedPeriods = [...periodHistory]..sort((a, b) => a.startDate.compareTo(b.startDate));
       int validCycles = 0;
       for (int i = 1; i < sortedPeriods.length; i++) {
-        final a = DateTime.utc(sortedPeriods[i].startDate.year, sortedPeriods[i].startDate.month, sortedPeriods[i].startDate.day);
-        final b = DateTime.utc(sortedPeriods[i - 1].startDate.year, sortedPeriods[i - 1].startDate.month, sortedPeriods[i - 1].startDate.day);
-        final gap = a.difference(b).inDays;
+        final gap = sortedPeriods[i].startDate.calendarDaysDifference(sortedPeriods[i - 1].startDate);
         if (gap >= 14 && gap <= 60) validCycles++;
       }
       estimatedCycles = (validCycles + 1).clamp(1, 12);
@@ -186,7 +170,7 @@ class PatternAnalysisService {
             id: 'luteal_energy_trough',
             title: 'Late-Luteal Energy Trough',
             category: 'Energy',
-            emoji: '📉',
+            emoji: 'ðŸ“‰',
             description: 'Your stamina drops in the late luteal phase (avg ${lateLutealEnergy.toStringAsFixed(1)}/5 vs ${follicularEnergy.toStringAsFixed(1)}/5 in follicular).',
             clinicalInsight: 'Rising progesterone and falling estrogen elevate basal body temperature and alter GABA receptors. This physiological shift calls for restorative pacing rather than pushing through.',
             confidence: lateLutealEnergyLogs.length >= 5 || estimatedCycles >= 2 ? 'Confirmed' : 'Emerging',
@@ -203,7 +187,7 @@ class PatternAnalysisService {
             id: 'estrogen_dopamine_peak',
             title: 'Estrogen Peak Acceleration',
             category: 'Energy',
-            emoji: '⚡',
+            emoji: 'âš¡',
             description: 'Pronounced stamina and focus across Days 10-14 (avg ${ovulatoryEnergy.toStringAsFixed(1)}/5 energy).',
             clinicalInsight: 'Estrogen sensitizes dopamine D2 receptors in the prefrontal cortex, enhancing focus, verbal memory, and metabolic efficiency.',
             confidence: (follicularEnergyLogs.length + ovulatoryEnergyLogs.length) >= 6 ? 'Confirmed' : 'Emerging',
@@ -222,7 +206,7 @@ class PatternAnalysisService {
           id: 'pms_mood_vulnerability',
           title: 'Premenstrual Emotional Sensitivity',
           category: 'Mood',
-          emoji: '💜',
+          emoji: 'ðŸ’œ',
           description: 'A recurring shift toward emotional tenderness in late luteal ($sensitiveMoodLogs of ${lateLutealLogs.length} late luteal check-ins).',
           clinicalInsight: 'The acute drop in allopregnanolone alters GABA-A receptor plasticity, heightening emotional processing. Protecting boundaries and avoiding stimulants 4 days pre-bleed is profoundly protective.',
           confidence: lateLutealLogs.length >= 5 ? 'Confirmed' : 'Emerging',
@@ -240,7 +224,7 @@ class PatternAnalysisService {
           id: 'cramp_velocity',
           title: 'Early-Bleed Prostaglandin Spike',
           category: 'Symptoms',
-          emoji: '🩸',
+          emoji: 'ðŸ©¸',
           description: 'Uterine cramping clusters predictably during Days 1-2 of bleeding before tapering off.',
           clinicalInsight: 'Uterine contractions driven by PGF2-alpha prostaglandins peak within the first 36 hours. Early warmth and magnesium glycinate before flow begins minimizes prostaglandin accumulation.',
           confidence: menstrualLogs.length >= 5 ? 'Confirmed' : 'Emerging',
@@ -258,7 +242,7 @@ class PatternAnalysisService {
           id: 'magnesium_sugar_craving',
           title: 'Luteal Micronutrient Craving Signal',
           category: 'Nutrition',
-          emoji: '🍫',
+          emoji: 'ðŸ«',
           description: 'Carbohydrate and chocolate cravings consistently emerge 24-72 hours prior to your period.',
           clinicalInsight: 'Metabolic demand rises ~150-300 kcal/day in late luteal while cellular magnesium drops. Your cravings are intelligent biological signals for calories and magnesium.',
           confidence: lutealCravingLogs >= 4 ? 'Confirmed' : 'Emerging',

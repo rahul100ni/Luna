@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:http/http.dart' as http;
 import '../constants/phase_constants.dart';
 import '../models/log_entry.dart';
@@ -7,9 +8,18 @@ import 'storage_service.dart';
 import 'pattern_analysis_service.dart';
 import 'telemetry_service.dart';
 import 'cycle_engine.dart';
+import 'luna_ai_orchestrator.dart';
 
 class DeepSeekService {
   static String? _inMemoryApiKey;
+
+  @visibleForTesting
+  static http.Client? clientOverride;
+
+  static void resetForTest() {
+    _inMemoryApiKey = null;
+    clientOverride = null;
+  }
 
   static String get apiKey {
     if (_inMemoryApiKey != null && _inMemoryApiKey!.isNotEmpty) {
@@ -57,6 +67,23 @@ class DeepSeekService {
   }
 
 
+  static bool _isPostBleedCalibrating({
+    required bool hasCycleAnchor,
+    required int dayOfCycle,
+    required CyclePhase phase,
+    required bool isUnknownBaseline,
+    bool? isPhaseCalibratingOverride,
+  }) {
+    if (isPhaseCalibratingOverride != null) {
+      return isPhaseCalibratingOverride;
+    }
+    if (!hasCycleAnchor || dayOfCycle <= 0 || !isUnknownBaseline) {
+      return false;
+    }
+    final periodLen = StorageService.getProfile()?.averagePeriodLength ?? 5;
+    return phase != CyclePhase.menstrual && dayOfCycle > periodLen;
+  }
+
   static String _buildSystemPrompt({
     required String userName,
     required bool hasCycleAnchor,
@@ -71,6 +98,7 @@ class DeepSeekService {
     List<LunaMemoryEntry>? memories,
     CycleGapAnalysis? gapAnalysis,
     bool isChatMode = false,
+    bool? isPhaseCalibratingOverride,
   }) {
     final phaseInfo = PhaseConstants.getPhaseInfo(phase);
 
@@ -86,6 +114,13 @@ class DeepSeekService {
     buffer.writeln("- Name: $userName");
 
     final isUnknownBaseline = StorageService.isCycleLengthUnknown();
+    final isCalibratingPostBleed = _isPostBleedCalibrating(
+      hasCycleAnchor: hasCycleAnchor,
+      dayOfCycle: dayOfCycle,
+      phase: phase,
+      isUnknownBaseline: isUnknownBaseline,
+      isPhaseCalibratingOverride: isPhaseCalibratingOverride,
+    );
     if (!hasCycleAnchor || dayOfCycle <= 0) {
       buffer.writeln(
           "- Cycle Status: Cycle start date has NOT been recorded yet (no period logged).");
@@ -93,12 +128,21 @@ class DeepSeekService {
           "- CRITICAL INSTRUCTION FOR NO-CYCLE STATE: You do NOT have her cycle data yet. NEVER pretend to guess or assume her phase! NEVER assume she is bleeding, having cramps, or on Day 0. Do NOT say 'since you are in your follicular phase' or 'as your body sheds'.");
       buffer.writeln(
           "- ATTITUDE: Be honest and natural: you don't know her cycle scientifically yet, but regardless of that, you are here as her genuine friend: 'I don't have your cycle data yet to break down the hormones, but I'm here right now as your friend. How are you feeling today?' Meet her where she is, without asking cold medical questions.");
+    } else if (isCalibratingPostBleed) {
+      buffer.writeln(
+          "- Cycle Status: Day $dayOfCycle -- Baseline cycle length is still calibrating from real history (post-bleed phase not yet predicted).");
+      buffer.writeln(
+          "- BASELINE MANDATE: She chose 'Luna will figure it out' and has NOT confirmed a baseline cycle length. NEVER claim a '28-day cycle', NEVER guess whether she is ovulating, fertile, or in her luteal phase, and NEVER invent phase-specific hormone claims until real cycles calibrate her rhythm.");
+      buffer.writeln(
+          "- Biological Phase: Calibrating Rhythm (Observing daily energy, sleep, and body signals while learning her personal cycle length)");
+      buffer.writeln(
+          "- Biological Guidance: Focus warmly on her lived symptoms, nervous system pacing, sleep, and nourishment rather than guessing unverified later-cycle phases.");
     } else {
       if (isUnknownBaseline) {
         buffer.writeln(
             "- Cycle Status: Day $dayOfCycle (${phaseInfo.name} Phase) -- Baseline cycle length is still calibrating from real history.");
         buffer.writeln(
-            "- BASELINE MANDATE: She chose 'Luna will figure it out' and has NOT confirmed a baseline cycle length. NEVER tell her she has a '28-day cycle' or '28-day baseline'!");
+            "- BASELINE MANDATE: She chose 'Luna will figure it out' and has NOT confirmed a baseline cycle length. NEVER tell her she has a '28-day cycle' or '28-day baseline', and do NOT predict ovulation or next period dates yet!");
       } else {
         buffer.writeln(
             "- Cycle Status: Day $dayOfCycle of $cycleLength-day cycle (${phaseInfo.name} Phase)");
@@ -119,19 +163,21 @@ class DeepSeekService {
       buffer.writeln('TEMPORAL & CALENDAR REALITY (YOU ARE THE APP -- YOU ALWAYS KNOW THESE EXACT DATES):');
       buffer.writeln('- Today is: $weekdayName, ${today.day} $monthName ${today.year}');
       if (hasCycleAnchor && dayOfCycle > 0) {
-        final cycleAnchor = today.subtract(Duration(days: dayOfCycle - 1));
+        final cycleAnchor = today.addCalendarDays(-(dayOfCycle - 1));
         final cycleAnchorMonthName = monthNames[cycleAnchor.month - 1];
         buffer.writeln('- Current Cycle Start (Day 1): ${weekdays[cycleAnchor.weekday - 1]}, ${cycleAnchor.day} $cycleAnchorMonthName ${cycleAnchor.year}');
-        final ovulationApproxDay = cycleAnchor.add(Duration(days: (cycleLength / 2).round() - 1));
-        final fertileStart = ovulationApproxDay.subtract(const Duration(days: 5));
-        final fertileEnd = ovulationApproxDay.add(const Duration(days: 1));
-        final nextPeriod = cycleAnchor.add(Duration(days: cycleLength));
-        String fmtDate(DateTime d) => '${weekdays[d.weekday - 1]}, ${d.day} ${monthNames[d.month - 1]} ${d.year}';
-        buffer.writeln('- Estimated Ovulation Window: ${fmtDate(ovulationApproxDay)} (approx)');
-        buffer.writeln('- Estimated Fertile Window: ${fertileStart.day} ${monthNames[fertileStart.month - 1]} to ${fertileEnd.day} ${monthNames[fertileEnd.month - 1]} ${fertileEnd.year}');
-        buffer.writeln('- Estimated Next Period Start: ${fmtDate(nextPeriod)}');
         if (isUnknownBaseline) {
-          buffer.writeln('- CALIBRATION & ESTIMATES: Because her baseline is still calibrating, ovulation and next period dates are early preliminary estimates based on an average cycle. When discussing dates, explain warmly that these dates are preliminary estimates while Luna learns her rhythm, and NEVER claim a 28-day baseline.');
+          buffer.writeln(
+              '- CALIBRATION & BASELINE: Because her personal baseline cycle length is still calibrating from logged history, ovulation windows, fertile windows, and next period start dates are intentionally withheld. If she asks when ovulation or her next period will occur, explain honestly that Luna needs real cycle history first and never quote a 28-day prediction.');
+        } else {
+          final ovulationApproxDay = cycleAnchor.addCalendarDays((cycleLength / 2).round() - 1);
+          final fertileStart = ovulationApproxDay.addCalendarDays(-5);
+          final fertileEnd = ovulationApproxDay.addCalendarDays(1);
+          final nextPeriod = cycleAnchor.addCalendarDays(cycleLength);
+          String fmtDate(DateTime d) => '${weekdays[d.weekday - 1]}, ${d.day} ${monthNames[d.month - 1]} ${d.year}';
+          buffer.writeln('- Estimated Ovulation Window: ${fmtDate(ovulationApproxDay)} (approx)');
+          buffer.writeln('- Estimated Fertile Window: ${fertileStart.day} ${monthNames[fertileStart.month - 1]} to ${fertileEnd.day} ${monthNames[fertileEnd.month - 1]} ${fertileEnd.year}');
+          buffer.writeln('- Estimated Next Period Start: ${fmtDate(nextPeriod)}');
         }
       }
       buffer.writeln('- RULE: You are the app and you are always fully aware of real-world dates. When she asks for calendar dates instead of cycle days, map them directly and confidently. NEVER say you do not know the date or ask her what today is.');
@@ -162,7 +208,10 @@ class DeepSeekService {
       }
     }
     if (additionalContext != null && additionalContext.trim().isNotEmpty) {
-      buffer.writeln("- What she told you: \"$additionalContext\"");
+      final safeContext = LunaAiOrchestrator.sanitizeUntrustedInput(additionalContext);
+      if (safeContext.isNotEmpty) {
+        buffer.writeln("- What she told you: \"$safeContext\"");
+      }
     }
 
     if (patternProfile != null && patternProfile.hasSufficientData) {
@@ -176,8 +225,24 @@ class DeepSeekService {
       buffer.writeln();
       buffer.writeln("=================================================");
       buffer.writeln("LUNA INTIMATE COMPANION MEMORY (VISION Pillar One):");
+      bool prefersShort = false;
       for (final m in memories) {
-        buffer.writeln("- [${m.category}] ${m.content}");
+        final safeContent = LunaAiOrchestrator.sanitizeUntrustedInput(m.content);
+        if (safeContent.isNotEmpty) {
+          buffer.writeln("- [${m.category}] $safeContent");
+          final cl = safeContent.toLowerCase();
+          if (cl.contains('shorter answer') ||
+              cl.contains('shorter response') ||
+              cl.contains('brief answer') ||
+              cl.contains('brief response') ||
+              cl.contains('concise')) {
+            prefersShort = true;
+          }
+        }
+      }
+      if (prefersShort) {
+        buffer.writeln(
+            "RESPONSE LENGTH PREFERENCE: The user prefers shorter answers. Keep your reply concise (1-2 brief sentences max) while accurately covering every confirmed and pending point.");
       }
       buffer.writeln("MEMORY SURFACING PROTOCOL:");
       buffer.writeln("- Surface these ONLY when naturally, warmly relevant and helpful. Never recite them like a list or party trick.");
@@ -201,8 +266,15 @@ class DeepSeekService {
 
     buffer.writeln(
         "6. NO EM DASHES: NEVER use em dashes. Use colons, commas, periods, or parentheses instead.");
+    final groundedStatusText = (!hasCycleAnchor || dayOfCycle <= 0)
+        ? '- Cycle Status: No cycle start date logged yet'
+        : (isUnknownBaseline
+            ? (isCalibratingPostBleed
+                ? '- Cycle Status: Day $dayOfCycle (Baseline still calibrating)'
+                : '- Cycle Status: Day $dayOfCycle (${phaseInfo.name} Phase, baseline calibrating)')
+            : '- Cycle Status: Day $dayOfCycle of $cycleLength-day cycle');
     buffer.writeln(
-        "7. GROUNDED REALITY & STRICT ANTI-GASLIGHTING: You are Luna. You and the app are one single source of truth. Your actual current cycle status is provided above under USER CONTEXT: '- Cycle Status: Day $dayOfCycle of $cycleLength-day cycle'. NEVER gaslight the user!");
+        "7. GROUNDED REALITY & STRICT ANTI-GASLIGHTING: You are Luna. You and the app are one single source of truth. Your actual current cycle status is provided above under USER CONTEXT: '$groundedStatusText'. NEVER gaslight the user!");
     buffer.writeln(
         "   - STRICT BAN ON SETTINGS DEFLECTION: NEVER, EVER tell the user 'I cannot edit your cycle start date from inside this chat' or 'that update has to happen in your cycle settings' or 'I am just an AI' or 'I cannot change dates'. That is completely FALSE and strictly forbidden! The app DOES support cycle date updates directly in conversation.");
     buffer.writeln(
@@ -241,11 +313,11 @@ class DeepSeekService {
       buffer.writeln(
           "CHAT MODE GUIDELINES: Respond in natural, conversational texting style (2-4 sentences max). NO bullet points. Speak like a loving, perceptive friend.");
       buffer.writeln(
-          "CHAT MODE AUTO-LOGGING & MEMORY HELPER (VISION Pillar One & Two):");
+          "CHAT MODE MULTI-ACTION & AUTO-LOGGING HELPER (VISION Pillar One & Two):");
       buffer.writeln(
-          "If she explicitly shares NEW personal body state, symptoms, sleep, cramps, or flow in HER VERY LATEST MESSAGE, append a clean, minimal JSON tag strictly formatted with ONLY the keys she explicitly mentioned:");
+          "If she shares NEW multi-date observations, corrections, or memories, append [ACTIONS:[{...}]] or [LOG:{...}] with ONLY explicitly stated attributes per date:");
       buffer.writeln(
-          r'[LOG:{"date":"YYYY-MM-DD", "cycleDay": <int>, "periodStartDate": "YYYY-MM-DD", ...only keys she mentioned...}]');
+          r'[ACTIONS:[{"date":"YYYY-MM-DD", "mood":"...", "energy":1-5, "sleep":"...", "flow":"...", "cramps":"...", "symptoms":[...], "memory":{"category":"...","note":"..."}}]]');
       buffer.writeln(
           "CRITICAL AUTO-LOG RESTRICTIONS:");
       buffer.writeln(
@@ -298,8 +370,16 @@ class DeepSeekService {
     String? additionalContext,
     LongitudinalProfile? patternProfile,
     CycleGapAnalysis? gapAnalysis,
+    bool? isPhaseCalibrating,
   }) async {
-    final memories = await StorageService.getMemories(limit: 50);
+    final isCalibrating = _isPostBleedCalibrating(
+      hasCycleAnchor: hasCycleAnchor,
+      dayOfCycle: dayOfCycle,
+      phase: phase,
+      isUnknownBaseline: StorageService.isCycleLengthUnknown(),
+      isPhaseCalibratingOverride: isPhaseCalibrating,
+    );
+    final memories = await StorageService.getMemories(limit: 50, includeMeta: false);
     final systemPrompt = _buildSystemPrompt(
       userName: userName,
       hasCycleAnchor: hasCycleAnchor,
@@ -314,9 +394,10 @@ class DeepSeekService {
       gapAnalysis: gapAnalysis,
       memories: memories,
       isChatMode: false,
+      isPhaseCalibratingOverride: isPhaseCalibrating,
     );
 
-    if (!hasApiKey) {
+    if (!hasApiKey && clientOverride == null) {
       await syncApiKeyFromRemote();
     }
     if (!hasApiKey) {
@@ -326,6 +407,7 @@ class DeepSeekService {
         dayOfCycle: dayOfCycle,
         mood: mood,
         symptoms: symptoms,
+        isCalibrating: isCalibrating,
       );
     }
     // Enforce daily AI request budget (Bug: previously tracked but never enforced)
@@ -336,10 +418,11 @@ class DeepSeekService {
         dayOfCycle: dayOfCycle,
         mood: mood,
         symptoms: symptoms,
+        isCalibrating: isCalibrating,
       );
     }
 
-    final cacheKey = 'mood_${dayOfCycle}_${phase.index}_${mood.index}_${symptoms?.join(',') ?? ''}';
+    final cacheKey = 'mood_${dayOfCycle}_${isCalibrating ? 'cal' : phase.index}_${mood.index}_${symptoms?.join(',') ?? ''}';
     final cached = StorageService.getCachedAiResponse(cacheKey);
     if (cached != null) {
       try {
@@ -357,7 +440,8 @@ class DeepSeekService {
     }
 
     try {
-      final response = await http.post(
+      final postFn = clientOverride?.post ?? http.post;
+      final response = await postFn(
         Uri.parse(_baseUrl),
         headers: {
           'Content-Type': 'application/json',
@@ -407,6 +491,7 @@ class DeepSeekService {
           dayOfCycle: dayOfCycle,
           mood: mood,
           symptoms: symptoms,
+          isCalibrating: isCalibrating,
         );
       }
     } catch (_) {
@@ -416,6 +501,7 @@ class DeepSeekService {
         dayOfCycle: dayOfCycle,
         mood: mood,
         symptoms: symptoms,
+        isCalibrating: isCalibrating,
       );
     }
   }
@@ -433,8 +519,16 @@ class DeepSeekService {
     List<String>? symptoms,
     LongitudinalProfile? patternProfile,
     CycleGapAnalysis? gapAnalysis,
+    bool? isPhaseCalibrating,
   }) async {
-    final memories = await StorageService.getMemories(limit: 50);
+    final isCalibrating = _isPostBleedCalibrating(
+      hasCycleAnchor: hasCycleAnchor,
+      dayOfCycle: dayOfCycle,
+      phase: phase,
+      isUnknownBaseline: StorageService.isCycleLengthUnknown(),
+      isPhaseCalibratingOverride: isPhaseCalibrating,
+    );
+    final memories = await StorageService.getMemories(limit: 50, includeMeta: false);
     final systemPrompt = _buildSystemPrompt(
       userName: userName,
       hasCycleAnchor: hasCycleAnchor,
@@ -449,9 +543,10 @@ class DeepSeekService {
       gapAnalysis: gapAnalysis,
       memories: memories,
       isChatMode: false,
+      isPhaseCalibratingOverride: isPhaseCalibrating,
     );
 
-    if (!hasApiKey) {
+    if (!hasApiKey && clientOverride == null) {
       await syncApiKeyFromRemote();
     }
     if (!hasApiKey) {
@@ -461,6 +556,7 @@ class DeepSeekService {
         dayOfCycle: dayOfCycle,
         mood: mood,
         symptoms: symptoms,
+        isCalibrating: isCalibrating,
       );
     }
     // Enforce daily AI request budget
@@ -471,10 +567,11 @@ class DeepSeekService {
         dayOfCycle: dayOfCycle,
         mood: mood,
         symptoms: symptoms,
+        isCalibrating: isCalibrating,
       );
     }
 
-    final cacheKey = 'freetext_${dayOfCycle}_${phase.index}_${userMessage.hashCode}';
+    final cacheKey = 'freetext_${dayOfCycle}_${isCalibrating ? 'cal' : phase.index}_${userMessage.hashCode}';
     final cached = StorageService.getCachedAiResponse(cacheKey);
     if (cached != null) {
       try {
@@ -492,7 +589,8 @@ class DeepSeekService {
     }
 
     try {
-      final response = await http.post(
+      final postFn = clientOverride?.post ?? http.post;
+      final response = await postFn(
         Uri.parse(_baseUrl),
         headers: {
           'Content-Type': 'application/json',
@@ -542,6 +640,7 @@ class DeepSeekService {
           dayOfCycle: dayOfCycle,
           mood: mood,
           symptoms: symptoms,
+          isCalibrating: isCalibrating,
         );
       }
     } catch (_) {
@@ -551,6 +650,7 @@ class DeepSeekService {
         dayOfCycle: dayOfCycle,
         mood: mood,
         symptoms: symptoms,
+        isCalibrating: isCalibrating,
       );
     }
   }
@@ -568,8 +668,9 @@ class DeepSeekService {
     List<String>? symptoms,
     LongitudinalProfile? patternProfile,
     CycleGapAnalysis? gapAnalysis,
+    bool? isPhaseCalibrating,
   }) async {
-    final memories = await StorageService.getMemories(limit: 50);
+    final memories = await StorageService.getMemories(limit: 50, includeMeta: false);
 
     final systemPrompt = _buildSystemPrompt(
       userName: userName,
@@ -584,9 +685,17 @@ class DeepSeekService {
       memories: memories,
       gapAnalysis: gapAnalysis,
       isChatMode: true,
+      isPhaseCalibratingOverride: isPhaseCalibrating,
     );
 
-    if (!hasApiKey) {
+    final prefersShort = memories.any((m) {
+      final c = m.content.toLowerCase();
+      return c.contains('shorter answer') ||
+          c.contains('brief answer') ||
+          c.contains('concise');
+    });
+
+    if (!hasApiKey && clientOverride == null) {
       await syncApiKeyFromRemote();
     }
     if (!hasApiKey) {
@@ -598,7 +707,17 @@ class DeepSeekService {
     }
 
     try {
-      final response = await http.post(
+      final postFn = clientOverride?.post ?? http.post;
+      final safeMessages = messages.map((m) {
+        if (m['role'] == 'user') {
+          return {
+            'role': 'user',
+            'content': LunaAiOrchestrator.sanitizeUntrustedInput(m['content'] ?? ''),
+          };
+        }
+        return m;
+      }).toList();
+      final response = await postFn(
         Uri.parse(_baseUrl),
         headers: {
           'Content-Type': 'application/json',
@@ -608,9 +727,9 @@ class DeepSeekService {
           'model': _model,
           'messages': [
             {'role': 'system', 'content': systemPrompt},
-            ...messages,
+            ...safeMessages,
           ],
-          'max_tokens': 350,
+          'max_tokens': prefersShort ? 150 : 350,
           'temperature': 0.7,
         }),
       ).timeout(const Duration(seconds: 15));
@@ -646,7 +765,15 @@ class DeepSeekService {
     List<String>? symptoms,
     LongitudinalProfile? patternProfile,
     CycleGapAnalysis? gapAnalysis,
+    bool? isPhaseCalibrating,
   }) async {
+    final isCalibrating = _isPostBleedCalibrating(
+      hasCycleAnchor: hasCycleAnchor,
+      dayOfCycle: dayOfCycle,
+      phase: phase,
+      isUnknownBaseline: StorageService.isCycleLengthUnknown(),
+      isPhaseCalibratingOverride: isPhaseCalibrating,
+    );
     final systemPrompt = _buildSystemPrompt(
       userName: userName,
       hasCycleAnchor: hasCycleAnchor,
@@ -658,18 +785,34 @@ class DeepSeekService {
       symptoms: symptoms,
       patternProfile: patternProfile,
       gapAnalysis: gapAnalysis,
+      isPhaseCalibratingOverride: isPhaseCalibrating,
     );
 
-    final cacheKey = 'daily_rx_${dayOfCycle}_${phase.index}_${mood?.index ?? -1}_${energyLevel ?? -1}';
+    final now = DateTime.now();
+    final sortedSymptoms = [...?symptoms]..sort();
+    final symptomKey = sortedSymptoms.join(',');
+    final cacheKey = 'daily_rx_${now.year}_${now.month}_${now.day}_${hasCycleAnchor}_${cycleLength}_${dayOfCycle}_${isCalibrating ? 'cal' : phase.index}_${mood?.index ?? -1}_${energyLevel ?? -1}_${symptomKey.hashCode}';
     final cached = StorageService.getCachedDailyPrescription(cacheKey);
     if (cached != null) {
       try {
         final parsed = jsonDecode(_cleanJsonString(cached)) as Map<String, dynamic>;
-        return DailyPrescription.fromMap(parsed);
+        final rx = DailyPrescription.fromMap(parsed);
+        if (!rx.isFallback) return rx;
       } catch (_) {}
     }
 
-    if (!hasApiKey) {
+    if (!StorageService.canMakeAiRequest) {
+      return DailyPrescription.smartFallback(
+        hasCycleAnchor: hasCycleAnchor,
+        phase: phase,
+        dayOfCycle: dayOfCycle,
+        mood: mood,
+        energyLevel: energyLevel,
+        isCalibrating: isCalibrating,
+      );
+    }
+
+    if (!hasApiKey && clientOverride == null) {
       await syncApiKeyFromRemote();
     }
     if (!hasApiKey) {
@@ -679,6 +822,7 @@ class DeepSeekService {
         dayOfCycle: dayOfCycle,
         mood: mood,
         energyLevel: energyLevel,
+        isCalibrating: isCalibrating,
       );
     }
 
@@ -695,7 +839,8 @@ Return ONLY a valid JSON object matching this schema:
 ''';
 
     try {
-      final response = await http.post(
+      final postFn = clientOverride?.post ?? http.post;
+      final response = await postFn(
         Uri.parse(_baseUrl),
         headers: {
           'Content-Type': 'application/json',
@@ -739,6 +884,7 @@ Return ONLY a valid JSON object matching this schema:
       dayOfCycle: dayOfCycle,
       mood: mood,
       energyLevel: energyLevel,
+      isCalibrating: isCalibrating,
     );
   }
 
@@ -754,7 +900,16 @@ Return ONLY a valid JSON object matching this schema:
     MoodLevel? mood,
     List<String>? symptoms,
     LongitudinalProfile? patternProfile,
+    bool? isPhaseCalibrating,
   }) async {
+    final isUnknownBaseline = StorageService.isCycleLengthUnknown();
+    final isCalibrating = _isPostBleedCalibrating(
+      hasCycleAnchor: hasCycleAnchor,
+      dayOfCycle: dayOfCycle,
+      phase: phase,
+      isUnknownBaseline: isUnknownBaseline,
+      isPhaseCalibratingOverride: isPhaseCalibrating,
+    );
     final phaseInfo = PhaseConstants.getPhaseInfo(phase);
     final dietLabel = dietType == 'veg'
         ? 'Pure Vegetarian (Strict: NO meat, NO fish, NO seafood, NO eggs)'
@@ -774,6 +929,16 @@ Return ONLY a valid JSON object matching this schema:
     final patternDigest = (patternProfile != null && patternProfile.hasSufficientData)
         ? "\nLONGITUDINAL PATTERN MEMORY:\n${patternProfile.aiContextDigest}\n"
         : "";
+    final cycleStatusLine = (!hasCycleAnchor || dayOfCycle <= 0)
+        ? 'Active Cycle Blueprint (General Circadian & Hormone Balance)'
+        : (isCalibrating
+            ? 'Day $dayOfCycle (Baseline still calibrating -- post-bleed phase intentionally unpredicted; support metabolic & circadian balance without guessing an unverified cycle phase)'
+            : (isUnknownBaseline
+                ? 'Day $dayOfCycle (${phaseInfo.name} Phase -- baseline calibrating)'
+                : 'Day $dayOfCycle of $cycleLength-day cycle (${phaseInfo.name} Phase)'));
+    final phaseInstruction = (isCalibrating || !hasCycleAnchor || dayOfCycle <= 0)
+        ? '1. "phaseContext": 1 sharp sentence on her digestive, hydration, and metabolic state today based on steady blood sugar, circadian energy, and any logged symptoms (do NOT guess an unverified later-cycle phase).'
+        : '1. "phaseContext": 1 sharp sentence on her digestive and metabolic state today (e.g. luteal insulin sensitivity drops and resting calorie burn climbs; menstrual iron loss and prostaglandin inflammation; follicular estrogen glycogen loading).';
 
     final systemPrompt = '''
 You are Luna's hormonal nutrition and functional medicine doctor for $userName.
@@ -783,12 +948,12 @@ USER BIOLOGICAL CONTEXT:
 - Dietary Restriction: $dietLabel
 - ABSOLUTE STRICT DIET RULE: Every single dish and ingredient MUST 100% strictly comply with $dietLabel. NEVER suggest meat, poultry, fish, gelatin, or bone broth to vegetarians or eggetarians. NEVER suggest eggs to pure vegetarians.
 - Craving / Food Vibe: $cravingLabel
-- Cycle Status: ${hasCycleAnchor && dayOfCycle > 0 ? "Day $dayOfCycle of $cycleLength-day cycle (${phaseInfo.name} Phase)" : "Active Cycle Blueprint (General Circadian & Hormone Balance)"}
+- Cycle Status: $cycleStatusLine
 ${symptoms != null && symptoms.isNotEmpty ? "- Current Symptoms: ${symptoms.join(', ')}" : ""}
 ${mood != null ? "- Current Mood: ${mood.label}" : ""}
 $patternDigest
 CRITICAL INSTRUCTIONS:
-1. "phaseContext": 1 sharp sentence on her digestive and metabolic state today (e.g. luteal insulin sensitivity drops and resting calorie burn climbs; menstrual iron loss and prostaglandin inflammation; follicular estrogen glycogen loading).
+$phaseInstruction
 2. "cravingTranslation": 1 empathetic sentence validating her craving and explaining how we adapt it to satisfy her hormones.
 3. "beneficial": Exactly 2 to 3 delicious, realistic meal or snack options that:
    - Fit her craving vibe ($cravingLabel)
@@ -814,16 +979,26 @@ Return ONLY a JSON object:
 }
 ''';
 
-    final cacheKey = 'nutrition_${dayOfCycle}_${phase.index}_${dietType}_${cravingVibe}_${symptoms?.join(',') ?? ''}';
+    final cacheKey = 'nutrition_${hasCycleAnchor}_${dayOfCycle}_${isCalibrating ? 'cal' : phase.index}_${dietType}_${cravingVibe}_${symptoms?.join(',') ?? ''}';
     final cached = StorageService.getCachedAiResponse(cacheKey);
     if (cached != null) {
       try {
         final parsed = jsonDecode(_cleanJsonString(cached)) as Map<String, dynamic>;
-        return NutritionPrescription.fromMap(parsed);
+        final rx = NutritionPrescription.fromMap(parsed);
+        if (!rx.isFallback) return rx;
       } catch (_) {}
     }
 
-    if (!hasApiKey) {
+    if (!StorageService.canMakeAiRequest) {
+      return NutritionPrescription.smartFallback(
+        dietType: dietType,
+        cravingVibe: cravingVibe,
+        phase: phase,
+        hasCycleAnchor: hasCycleAnchor && !isCalibrating,
+      );
+    }
+
+    if (!hasApiKey && clientOverride == null) {
       await syncApiKeyFromRemote();
     }
     if (!hasApiKey) {
@@ -831,12 +1006,13 @@ Return ONLY a JSON object:
         dietType: dietType,
         cravingVibe: cravingVibe,
         phase: phase,
-        hasCycleAnchor: hasCycleAnchor,
+        hasCycleAnchor: hasCycleAnchor && !isCalibrating,
       );
     }
 
     try {
-      final response = await http.post(
+      final postFn = clientOverride?.post ?? http.post;
+      final response = await postFn(
         Uri.parse(_baseUrl),
         headers: {
           'Content-Type': 'application/json',
@@ -878,7 +1054,7 @@ Return ONLY a JSON object:
       dietType: dietType,
       cravingVibe: cravingVibe,
       phase: phase,
-      hasCycleAnchor: hasCycleAnchor,
+      hasCycleAnchor: hasCycleAnchor && !isCalibrating,
     );
   }
 }
@@ -908,6 +1084,7 @@ class LunaResponse {
     required int dayOfCycle,
     MoodLevel? mood,
     List<String>? symptoms,
+    bool isCalibrating = false,
   }) {
     if (!hasCycleAnchor || dayOfCycle <= 0) {
       return const LunaResponse(
@@ -921,6 +1098,21 @@ class LunaResponse {
           'Do a gentle shoulder and neck roll sequence to release subconscious tension and improve cerebral circulation.',
         ],
         closing: 'Take things at your own steady pace today, I am right here with you. 🌸',
+        isError: false,
+      );
+    }
+    if (isCalibrating) {
+      return LunaResponse(
+        validation:
+            'Day $dayOfCycle is noted, and your body signals are completely valid while Luna is calibrating your personal cycle rhythm.',
+        science:
+            'Sleep debt, nervous system pacing, hydration, and daily stress shape neurochemistry right now without needing to guess an unverified later-cycle phase.',
+        actions: const [
+          'Pair hydration with balanced protein and slow carbs to steady your afternoon energy.',
+          'Log how your energy, mood, and any physical sensations shift today to calibrate your personal baseline.',
+          'Take a 5-minute physical decompression break away from screens.',
+        ],
+        closing: 'Honest observation builds your true baseline one day at a time. 💜',
         isError: false,
       );
     }
@@ -985,8 +1177,9 @@ class DailyPrescription {
     required int dayOfCycle,
     MoodLevel? mood,
     int? energyLevel,
+    bool isCalibrating = false,
   }) {
-    if (!hasCycleAnchor || dayOfCycle <= 0) {
+    if (!hasCycleAnchor || dayOfCycle <= 0 || isCalibrating) {
       return const DailyPrescription(
         headline: 'Calibrate your pacing and protect your baseline energy today.',
         biologicalBrief:

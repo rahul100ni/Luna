@@ -1,11 +1,14 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'core/services/cloud_ground_truth_service.dart';
 import 'core/services/storage_service.dart';
 import 'core/services/notification_service.dart';
 import 'core/services/cycle_engine.dart';
 import 'core/services/deepseek_service.dart';
+import 'core/providers/cycle_provider.dart';
 import 'core/providers/theme_provider.dart';
 import 'features/splash/splash_screen.dart';
 import 'features/onboarding/onboarding_screen.dart';
@@ -38,6 +41,11 @@ void main() async {
     DeepSeekService.syncApiKeyFromRemote();
   } catch (e) {
     debugPrint('StorageService init error: $e');
+    runApp(const MaterialApp(home: Scaffold(body: Center(child: TextButton(
+      onPressed: main,
+      child: Text('Could not open your local data. Tap to retry.'),
+    )))));
+    return;
   }
 
   // Init notifications and schedule
@@ -45,7 +53,12 @@ void main() async {
     await NotificationService.init();
     final profile = StorageService.getProfile();
     if (profile != null) {
-      final state = CycleEngine.calculate(profile);
+      final history = await StorageService.getPeriodHistory();
+      final state = CycleEngine.calculate(
+        profile,
+        periodHistory: history,
+        isCycleLengthUnknown: StorageService.isCycleLengthUnknown(),
+      );
       await NotificationService.schedulePhaseNotifications(state);
     }
   } catch (e) {
@@ -107,7 +120,7 @@ final _router = GoRouter(
       path: '/log',
       pageBuilder: (_, state) {
         final date = state.extra as DateTime?;
-        return NoTransitionPage(child: LogScreen(initialDate: date));
+        return NoTransitionPage(child: LogScreen(key: ValueKey(date), initialDate: date));
       },
     ),
     GoRoute(
@@ -121,11 +134,82 @@ final _router = GoRouter(
   ],
 );
 
-class LunaApp extends ConsumerWidget {
+class LunaApp extends ConsumerStatefulWidget {
   const LunaApp({super.key});
 
+  @visibleForTesting
+  static DateTime Function()? nowOverride;
+
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<LunaApp> createState() => _LunaAppState();
+}
+
+class _LunaAppState extends ConsumerState<LunaApp> with WidgetsBindingObserver {
+  late DateTime _lastActiveDate;
+
+  DateTime _currentCalendarDate() =>
+      (LunaApp.nowOverride?.call() ?? DateTime.now()).toCalendarDate();
+
+  @override
+  void initState() {
+    super.initState();
+    _lastActiveDate = _currentCalendarDate();
+    WidgetsBinding.instance.addObserver(this);
+    CloudGroundTruthService.onLocalDataMerged = _handleRemoteMerge;
+  }
+
+  @override
+  void dispose() {
+    if (CloudGroundTruthService.onLocalDataMerged == _handleRemoteMerge) {
+      CloudGroundTruthService.onLocalDataMerged = null;
+    }
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  void _handleRemoteMerge() {
+    if (!mounted) return;
+    ref.invalidate(profileProvider);
+    unawaited(_refreshAfterRemoteMerge());
+  }
+
+  Future<void> _refreshAfterRemoteMerge() async {
+    await ref.read(periodHistoryProvider.notifier).refresh();
+    if (!mounted) return;
+    await ref.read(logEntriesProvider.notifier).refresh();
+    if (!mounted) return;
+    final cycleState = ref.read(cycleStateProvider);
+    try {
+      if (cycleState != null && cycleState.isAnchored) {
+        await NotificationService.schedulePhaseNotifications(cycleState);
+      } else {
+        await NotificationService.cancelAll();
+      }
+    } catch (_) {}
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      final today = _currentCalendarDate();
+      if (today.calendarDaysDifference(_lastActiveDate) != 0) {
+        _lastActiveDate = today;
+        ref.invalidate(cycleStateProvider);
+        ref.invalidate(todayLogProvider);
+        ref.invalidate(cycleGapAnalysisProvider);
+        final cycleState = ref.read(cycleStateProvider);
+        if (cycleState != null) {
+          unawaited(NotificationService.schedulePhaseNotifications(cycleState));
+        }
+      }
+      if (StorageService.onboardingComplete) {
+        unawaited(CloudGroundTruthService.syncIfPending());
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final theme = ref.watch(themeProvider);
 
     return MaterialApp.router(

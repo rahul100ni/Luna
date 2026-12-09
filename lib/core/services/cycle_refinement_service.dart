@@ -1,57 +1,57 @@
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/user_profile.dart';
 import '../models/log_entry.dart';
+import 'cycle_engine.dart';
+import 'storage_service.dart';
 
-/// Called every time a period is logged.
-/// If cycle length was marked unknown OR actual gap differs from stored by >2 days,
-/// silently update to rolling average. After 2 refinements, return a gentle message.
+/// Legacy helper kept aligned with calendar-day arithmetic and unknown-baseline safety.
+/// Never overwrites explicitly user-configured cycle settings.
 class CycleRefinementService {
   static const _refinementCountKey = 'cycle_refinement_count';
   static const _lastRefinedKey = 'last_refined_cycle_length';
 
-  /// Returns a message to show the user if Luna has learned something new, or null if silent.
+  /// Returns a message to show the user if Luna calibrated an unknown baseline, or null if skipped.
   static Future<String?> checkAndRefine({
     required UserProfile profile,
     required List<LogEntry> allEntries,
     required Future<void> Function(int newCycleLength) onUpdateCycle,
     required Future<void> Function(int newPeriodLength) onUpdatePeriod,
   }) async {
+    if (!StorageService.isCycleLengthUnknown()) {
+      return null;
+    }
     final prefs = await SharedPreferences.getInstance();
 
-    // Find all period start entries, sorted by date
     final periodStarts = allEntries
         .where((e) => e.periodStarted == true)
         .toList()
-      ..sort((a, b) => a.date.compareTo(b.date));
+      ..sort((a, b) => a.date.toCalendarDate().compareTo(b.date.toCalendarDate()));
 
-    if (periodStarts.length < 2) return null; // not enough data
+    if (periodStarts.length < 4) return null;
 
-    // Calculate gaps between consecutive period starts
     final gaps = <int>[];
     for (int i = 1; i < periodStarts.length; i++) {
-      final gap = periodStarts[i].date.difference(periodStarts[i - 1].date).inDays;
-      if (gap >= 14 && gap <= 60) gaps.add(gap); // sanity check
+      final gap = periodStarts[i].date.calendarDaysDifference(periodStarts[i - 1].date);
+      if (gap >= 21 && gap <= 45) gaps.add(gap);
     }
 
-    if (gaps.isEmpty) return null;
+    if (gaps.length < 3) return null;
 
-    // Rolling average of last 3 gaps
-    final recent = gaps.length > 3 ? gaps.sublist(gaps.length - 3) : gaps;
+    final recent = gaps.sublist(gaps.length - 3);
     final avgCycle = (recent.reduce((a, b) => a + b) / recent.length).round();
 
     final currentCycle = profile.averageCycleLength;
     final diff = (avgCycle - currentCycle).abs();
 
-    if (diff <= 2) return null; // close enough, no update needed
+    await StorageService.setCycleLengthCalibrated();
+    if (diff < 2) return null;
 
-    // Update silently
     await onUpdateCycle(avgCycle);
 
     final count = (prefs.getInt(_refinementCountKey) ?? 0) + 1;
     await prefs.setInt(_refinementCountKey, count);
     await prefs.setInt(_lastRefinedKey, avgCycle);
 
-    // Only tell her after 2nd refinement
     if (count >= 2) {
       return 'Luna noticed your cycle is about $avgCycle days 🌙 Updated your rhythm.';
     }

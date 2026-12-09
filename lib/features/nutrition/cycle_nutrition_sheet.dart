@@ -80,12 +80,14 @@ class _CycleNutritionSheetState extends ConsumerState<CycleNutritionSheet> {
 
     final profile = ref.read(profileProvider);
     final cycleState = ref.read(cycleStateProvider);
+    final hasAnchor = ref.read(hasCycleAnchorProvider);
     final todayLog = ref.read(todayLogProvider);
     final currentPhase = ref.read(currentPhaseProvider);
     final patternProfile = ref.read(patternProfileProvider);
 
+    final isCalibrating = cycleState?.isPhaseCalibrating ?? false;
     final hasCycleAnchor =
-        profile?.lastPeriodStart != null && (cycleState?.dayOfCycle ?? 0) > 0;
+        hasAnchor && (cycleState?.isAnchored ?? false) && (cycleState?.dayOfCycle ?? 0) > 0;
 
     final advice = await DeepSeekService.getCycleNutritionAdvice(
       userName: profile?.name ?? 'Beautiful',
@@ -98,6 +100,7 @@ class _CycleNutritionSheetState extends ConsumerState<CycleNutritionSheet> {
       mood: todayLog?.mood,
       symptoms: todayLog?.symptoms,
       patternProfile: patternProfile,
+      isPhaseCalibrating: isCalibrating,
     );
 
     _loadingTimer?.cancel();
@@ -114,9 +117,10 @@ class _CycleNutritionSheetState extends ConsumerState<CycleNutritionSheet> {
   Widget build(BuildContext context) {
     final colors = ref.watch(phaseColorsProvider);
     final cycleState = ref.watch(cycleStateProvider);
-    final profile = ref.watch(profileProvider);
+    final hasAnchor = ref.watch(hasCycleAnchorProvider);
+    final isCalibrating = cycleState?.isPhaseCalibrating ?? false;
     final hasCycleAnchor =
-        profile?.lastPeriodStart != null && (cycleState?.dayOfCycle ?? 0) > 0;
+        hasAnchor && (cycleState?.isAnchored ?? false) && (cycleState?.dayOfCycle ?? 0) > 0;
 
     return Container(
       height: MediaQuery.of(context).size.height * 0.88,
@@ -174,9 +178,11 @@ class _CycleNutritionSheetState extends ConsumerState<CycleNutritionSheet> {
                         ),
                       ),
                       Text(
-                        hasCycleAnchor
-                            ? 'Day  ·  Metabolic Sync'
-                            : 'Cycle Blueprint · Nutritional Alignment',
+                        !hasCycleAnchor
+                            ? 'Cycle Blueprint · Nutritional Alignment'
+                            : isCalibrating
+                                ? 'Day ${cycleState?.dayOfCycle ?? ''} · Baseline Calibrating'
+                                : 'Day ${cycleState?.dayOfCycle ?? ''} · Metabolic Sync',
                         style: GoogleFonts.dmSans(
                           fontSize: 11,
                           color: colors.accent,
@@ -477,6 +483,7 @@ class _CycleNutritionSheetState extends ConsumerState<CycleNutritionSheet> {
   // ── Step 2: AI Results Display ────────────────────────────────────────────────
   Widget _buildResultsState(PhaseColors colors) {
     final p = _prescription!;
+    final isCalibrating = ref.watch(cycleStateProvider)?.isPhaseCalibrating ?? false;
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(20, 16, 20, 36),
@@ -516,11 +523,15 @@ class _CycleNutritionSheetState extends ConsumerState<CycleNutritionSheet> {
                     ),
                   ),
                   const SizedBox(width: 8),
-                  Text(
-                    'Craving: ',
-                    style: GoogleFonts.dmSans(
-                      fontSize: 11,
-                      color: colors.onSurface.withValues(alpha: 0.6),
+                  Expanded(
+                    child: Text(
+                      'Craving: ${_cravings.firstWhere((c) => c['id'] == _selectedCraving, orElse: () => {'label': _selectedCraving})['label']}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: GoogleFonts.dmSans(
+                        fontSize: 11,
+                        color: colors.onSurface.withValues(alpha: 0.6),
+                      ),
                     ),
                   ),
                 ],
@@ -563,13 +574,17 @@ class _CycleNutritionSheetState extends ConsumerState<CycleNutritionSheet> {
                   color: Color(0xFF4CAF87), size: 16),
             ),
             const SizedBox(width: 8),
-            Text(
-              'BENEFICIAL FOR YOUR HORMONES RIGHT NOW',
-              style: GoogleFonts.dmSans(
-                fontSize: 10.5,
-                fontWeight: FontWeight.w700,
-                color: const Color(0xFF4CAF87),
-                letterSpacing: 0.8,
+            Expanded(
+              child: Text(
+                isCalibrating
+                    ? 'BALANCED FUEL WHILE CALIBRATING'
+                    : 'BENEFICIAL FOR YOUR HORMONES RIGHT NOW',
+                style: GoogleFonts.dmSans(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w700,
+                  color: const Color(0xFF4CAF87),
+                  letterSpacing: 0.8,
+                ),
               ),
             ),
           ],
@@ -593,13 +608,15 @@ class _CycleNutritionSheetState extends ConsumerState<CycleNutritionSheet> {
                   color: Color(0xFFE07070), size: 16),
             ),
             const SizedBox(width: 8),
-            Text(
-              'MUST AVOID TODAY & BIOLOGICAL WHY',
-              style: GoogleFonts.dmSans(
-                fontSize: 10.5,
-                fontWeight: FontWeight.w700,
-                color: const Color(0xFFE07070),
-                letterSpacing: 0.8,
+            Expanded(
+              child: Text(
+                'MUST AVOID TODAY & BIOLOGICAL WHY',
+                style: GoogleFonts.dmSans(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w700,
+                  color: const Color(0xFFE07070),
+                  letterSpacing: 0.8,
+                ),
               ),
             ),
           ],

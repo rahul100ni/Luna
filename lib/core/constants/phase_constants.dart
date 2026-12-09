@@ -284,12 +284,13 @@ class PhaseConstants {
   /// Determines cycle phase from day of cycle (1-indexed), respecting individual period length.
   static CyclePhase phaseFromDay(int day, int cycleLength, {int periodLength = 5}) {
     if (day <= 0) return CyclePhase.follicular; // guard for invalid input
-    final safePeriod = periodLength.clamp(1, (cycleLength - 8).clamp(1, 12));
+    final safePeriod = periodLength.clamp(1, cycleLength < 1 ? 1 : cycleLength);
     if (day <= safePeriod) return CyclePhase.menstrual;
 
     // Standard endocrinology:
     // Luteal phase is relatively fixed (14 days, early luteal ~7 days, late luteal ~7 days).
     // Ovulatory surge is centered ~14 days before end of cycle.
+    if (cycleLength - 8 < safePeriod + 2) return CyclePhase.follicular;
     final ovulationDay = (cycleLength - 14).clamp(safePeriod + 2, cycleLength - 4);
     final ovulatoryStart = ovulationDay;
     final ovulatoryEnd = (ovulationDay + 2).clamp(ovulatoryStart, cycleLength - 8);
@@ -298,6 +299,26 @@ class PhaseConstants {
     if (day <= ovulatoryEnd) return CyclePhase.ovulatory;
     if (day <= cycleLength - 7) return CyclePhase.earlyLuteal;
     return CyclePhase.lateLuteal;
+  }
+
+  /// Exact inclusive day-of-cycle ranges per phase, derived directly from [phaseFromDay]
+  /// so Legend, Cycle Architecture, and Knowledge screens never disagree.
+  static Map<CyclePhase, (int start, int end)> phaseRanges(
+    int cycleLength, {
+    int periodLength = 5,
+  }) {
+    final safeCycle = cycleLength < 1 ? 28 : cycleLength;
+    final ranges = <CyclePhase, (int start, int end)>{};
+    for (int d = 1; d <= safeCycle; d++) {
+      final p = phaseFromDay(d, safeCycle, periodLength: periodLength);
+      final existing = ranges[p];
+      if (existing == null) {
+        ranges[p] = (d, d);
+      } else {
+        ranges[p] = (existing.$1, d);
+      }
+    }
+    return ranges;
   }
 
   static bool isComfortMode(CyclePhase phase) =>

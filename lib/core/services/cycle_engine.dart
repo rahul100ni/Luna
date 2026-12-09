@@ -3,9 +3,25 @@ import "../models/user_profile.dart";
 import "../models/period_entry.dart";
 
 extension CalendarDays on DateTime {
+  /// Converts UTC timestamps that include non-midnight time components to local time
+  /// before stripping time-of-day, while keeping UTC date-only values (`00:00:00Z`) stable.
+  DateTime toCalendarDate() {
+    final hasSubDayUtc = isUtc &&
+        (hour != 0 || minute != 0 || second != 0 || millisecond != 0 || microsecond != 0);
+    final d = hasSubDayUtc ? toLocal() : this;
+    return DateTime(d.year, d.month, d.day);
+  }
+
+  DateTime addCalendarDays(int days) {
+    final d = toCalendarDate();
+    return DateTime(d.year, d.month, d.day + days);
+  }
+
   int calendarDaysDifference(DateTime other) {
-    final a = DateTime.utc(year, month, day);
-    final b = DateTime.utc(other.year, other.month, other.day);
+    final d1 = toCalendarDate();
+    final d2 = other.toCalendarDate();
+    final a = DateTime.utc(d1.year, d1.month, d1.day);
+    final b = DateTime.utc(d2.year, d2.month, d2.day);
     return a.difference(b).inDays;
   }
 }
@@ -20,6 +36,8 @@ class CycleState {
   final bool isPeriodOverdue;
   final bool isPeriodSoon;
   final bool isAnchored;
+  final bool isCycleLengthUnknown;
+  final bool isPhaseCalibrating;
 
   const CycleState({
     required this.dayOfCycle,
@@ -31,6 +49,8 @@ class CycleState {
     this.isPeriodOverdue = false,
     this.isPeriodSoon = false,
     this.isAnchored = true,
+    this.isCycleLengthUnknown = false,
+    this.isPhaseCalibrating = false,
   });
 }
 
@@ -89,39 +109,97 @@ class CycleContext {
   });
 }
 
+class PeriodStartConflict {
+  final PeriodEntry? overlappingPeriod;
+  final PeriodEntry? nearbyEarlierPeriod;
+  final PeriodEntry? nearbyLaterPeriod;
+
+  const PeriodStartConflict({
+    this.overlappingPeriod,
+    this.nearbyEarlierPeriod,
+    this.nearbyLaterPeriod,
+  });
+
+  bool get hasConflict =>
+      overlappingPeriod != null ||
+      nearbyEarlierPeriod != null ||
+      nearbyLaterPeriod != null;
+}
+
 class CycleEngine {
+  static PeriodStartConflict inspectStartCandidate(
+    DateTime targetDate,
+    List<PeriodEntry> history,
+  ) {
+    final norm = targetDate.toCalendarDate();
+    final sortedAsc = [...history]
+      ..sort((a, b) => a.startDate.toCalendarDate().compareTo(b.startDate.toCalendarDate()));
+
+    PeriodEntry? overlapping;
+    PeriodEntry? earlier;
+    PeriodEntry? later;
+
+    for (final p in sortedAsc) {
+      final pStart = p.startDate.toCalendarDate();
+      final pEnd = p.endDate?.toCalendarDate();
+      if (pStart.isBefore(norm) && pEnd != null && !norm.isAfter(pEnd)) {
+        overlapping = p;
+      }
+      final diffAfter = norm.calendarDaysDifference(pStart);
+      if (diffAfter >= 1 && diffAfter < 14) {
+        earlier = p; // closest earlier start (< 14 days before target)
+      }
+      final diffBefore = pStart.calendarDaysDifference(norm);
+      if (diffBefore >= 1 && diffBefore < 14 && later == null) {
+        later = p; // closest later start (< 14 days after target)
+      }
+    }
+
+    return PeriodStartConflict(
+      overlappingPeriod: overlapping,
+      nearbyEarlierPeriod: earlier,
+      nearbyLaterPeriod: later,
+    );
+  }
   static CycleContext? findCycleContext(
     DateTime normDate,
     UserProfile profile,
     List<PeriodEntry>? periodHistory, {
     int? periodLength,
   }) {
+    final targetDate = normDate.toCalendarDate();
     if (periodHistory != null && periodHistory.isNotEmpty) {
-      final sorted = [...periodHistory]..sort((a, b) => a.startDate.compareTo(b.startDate));
-      final candidates = sorted.where((p) => !p.startDate.isAfter(normDate)).toList();
+      final sorted = [...periodHistory]
+        ..sort((a, b) => a.startDate.toCalendarDate().compareTo(b.startDate.toCalendarDate()));
+      final candidates = sorted.where((p) {
+        final startNorm = p.startDate.toCalendarDate();
+        return !startNorm.isAfter(targetDate);
+      }).toList();
       if (candidates.isEmpty) {
         return null;
       }
       final current = candidates.last;
+      final currentStart = current.startDate.toCalendarDate();
       final currentIndex = sorted.indexOf(current);
       final hasNext = currentIndex != -1 && currentIndex + 1 < sorted.length;
       final nextEntry = hasNext ? sorted[currentIndex + 1] : null;
+      final nextStart = nextEntry?.startDate.toCalendarDate();
 
-      int bleedLength = current.bleedDurationDays ??
-          (current.endDate != null
-              ? current.endDate!.calendarDaysDifference(current.startDate) + 1
-              : (periodLength ?? profile.averagePeriodLength));
+      final endNorm = current.endDate?.toCalendarDate();
+      int bleedLength = endNorm != null
+          ? (endNorm.calendarDaysDifference(currentStart) + 1).clamp(1, 30)
+          : (current.bleedDurationDays ?? (periodLength ?? profile.averagePeriodLength));
 
-      if (nextEntry != null) {
+      if (nextStart != null) {
         // Closed historical cycle: calendar gap is absolute truth
-        final actualGap = nextEntry.startDate.calendarDaysDifference(current.startDate);
+        final actualGap = nextStart.calendarDaysDifference(currentStart);
         final cycleLength = actualGap > 0
             ? actualGap
             : (current.actualCycleLength ?? profile.averageCycleLength);
         return CycleContext(
           entry: current,
-          cycleStart: current.startDate,
-          nextCycleStart: nextEntry.startDate,
+          cycleStart: currentStart,
+          nextCycleStart: nextStart,
           isClosed: true,
           cycleLength: cycleLength,
           periodLength: bleedLength,
@@ -130,7 +208,7 @@ class CycleEngine {
         // Active ongoing cycle or future dates
         return CycleContext(
           entry: current,
-          cycleStart: current.startDate,
+          cycleStart: currentStart,
           nextCycleStart: null,
           isClosed: false,
           cycleLength: profile.averageCycleLength,
@@ -142,7 +220,7 @@ class CycleEngine {
     final lp = profile.lastPeriodStart;
     if (lp == null) return null;
     final lpDate = DateTime(lp.year, lp.month, lp.day);
-    if (lpDate.isAfter(normDate)) return null;
+    if (lpDate.isAfter(targetDate)) return null;
 
     int fallbackBleedLength = periodLength ?? profile.averagePeriodLength;
 
@@ -162,49 +240,83 @@ class CycleEngine {
     return ctx?.cycleStart;
   }
 
-  static CycleState calculate(UserProfile profile, {List<PeriodEntry>? periodHistory, int? periodLength}) {
+  static CycleState calculate(
+    UserProfile profile, {
+    List<PeriodEntry>? periodHistory,
+    int? periodLength,
+    bool isCycleLengthUnknown = false,
+  }) {
     final lastPeriod = profile.lastPeriodStart;
     if (lastPeriod == null && (periodHistory == null || periodHistory.isEmpty)) {
-      return CycleState(dayOfCycle: 0, phase: CyclePhase.follicular,
+      return CycleState(
+        dayOfCycle: 0,
+        phase: CyclePhase.follicular,
         phaseInfo: PhaseConstants.getPhaseInfo(CyclePhase.follicular),
-        daysUntilNextPeriod: profile.averageCycleLength, daysUntilPhaseChange: 0, isAnchored: false);
+        daysUntilNextPeriod: profile.averageCycleLength,
+        daysUntilPhaseChange: 0,
+        isAnchored: false,
+        isCycleLengthUnknown: isCycleLengthUnknown,
+        isPhaseCalibrating: false,
+      );
     }
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
     final ctx = findCycleContext(today, profile, periodHistory, periodLength: periodLength);
     final cycleLen = ctx?.cycleLength ?? profile.averageCycleLength;
     final periodLen = ctx?.periodLength ?? (periodLength ?? profile.averagePeriodLength);
-    final anchor = ctx?.cycleStart ?? lastPeriod ?? (periodHistory!.first.startDate);
+    final fallbackStart = (periodHistory != null && periodHistory.isNotEmpty)
+        ? ([...periodHistory]
+              ..sort((a, b) => b.startDate.toCalendarDate().compareTo(a.startDate.toCalendarDate())))
+            .first
+            .startDate
+        : lastPeriod;
+    final anchorRaw = ctx?.cycleStart ?? fallbackStart!;
+    final anchor = anchorRaw.toCalendarDate();
 
     final dayOfCycle = today.calendarDaysDifference(anchor) + 1;
-    final phaseDay = dayOfCycle.clamp(1, cycleLen);
-    final phase = PhaseConstants.phaseFromDay(
-      phaseDay,
-      cycleLen,
-      periodLength: periodLen,
-    );
+    final isClosed = ctx?.isClosed ?? false;
+    final isPhaseCalibrating =
+        isCycleLengthUnknown && !isClosed && dayOfCycle > periodLen;
+    final phase = isPhaseCalibrating
+        ? CyclePhase.follicular
+        : PhaseConstants.phaseFromDay(
+            dayOfCycle.clamp(1, cycleLen),
+            cycleLen,
+            periodLength: periodLen,
+          );
     final phaseInfo = PhaseConstants.getPhaseInfo(phase);
-    final nextPeriodDate = anchor.add(Duration(days: cycleLen));
+    final nextPeriodDate = anchor.addCalendarDays(cycleLen);
     final daysUntilNextPeriod = nextPeriodDate.calendarDaysDifference(today);
     int daysUntilPhaseChange = 0;
-    for (int d = dayOfCycle + 1; d <= dayOfCycle + 14; d++) {
-      final np = d.clamp(1, cycleLen);
-      if (PhaseConstants.phaseFromDay(np, cycleLen, periodLength: periodLen) != phase) {
-        daysUntilPhaseChange = d - dayOfCycle; break;
+    if (!isCycleLengthUnknown) {
+      for (int d = dayOfCycle + 1; d <= dayOfCycle + 14; d++) {
+        final np = d.clamp(1, cycleLen);
+        if (PhaseConstants.phaseFromDay(np, cycleLen, periodLength: periodLen) != phase) {
+          daysUntilPhaseChange = d - dayOfCycle;
+          break;
+        }
       }
     }
-    return CycleState(dayOfCycle: dayOfCycle, phase: phase, phaseInfo: phaseInfo,
-      nextPeriodDate: nextPeriodDate, daysUntilNextPeriod: daysUntilNextPeriod,
+    return CycleState(
+      dayOfCycle: dayOfCycle,
+      phase: phase,
+      phaseInfo: phaseInfo,
+      nextPeriodDate: isCycleLengthUnknown ? null : nextPeriodDate,
+      daysUntilNextPeriod: daysUntilNextPeriod,
       daysUntilPhaseChange: daysUntilPhaseChange,
-      isPeriodOverdue: daysUntilNextPeriod < -3,
-      isPeriodSoon: daysUntilNextPeriod >= 0 && daysUntilNextPeriod <= 3, isAnchored: true);
+      isPeriodOverdue: isCycleLengthUnknown ? false : daysUntilNextPeriod < -3,
+      isPeriodSoon: isCycleLengthUnknown ? false : (daysUntilNextPeriod >= 0 && daysUntilNextPeriod <= 3),
+      isAnchored: true,
+      isCycleLengthUnknown: isCycleLengthUnknown,
+      isPhaseCalibrating: isPhaseCalibrating,
+    );
   }
 
   static CyclePhase? phaseForDate(DateTime date, UserProfile profile,
-      {List<PeriodEntry>? periodHistory, bool isCycleLengthUnknown = false, int? periodLength}) {
+      {DateTime? asOf, List<PeriodEntry>? periodHistory, bool isCycleLengthUnknown = false, int? periodLength}) {
     if (profile.lastPeriodStart == null && (periodHistory == null || periodHistory.isEmpty)) return null;
     final normDate = DateTime(date.year, date.month, date.day);
-    final now = DateTime.now();
+    final now = asOf ?? DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
     final ctx = findCycleContext(normDate, profile, periodHistory, periodLength: periodLength);
     if (ctx == null) return null;
@@ -214,11 +326,13 @@ class CycleEngine {
 
     if (!normDate.isAfter(today)) {
       final dayOfCycle = daysSinceStart + 1;
+      if (isCycleLengthUnknown && !ctx.isClosed && dayOfCycle > ctx.periodLength) {
+        return null;
+      }
       final phaseDay = dayOfCycle.clamp(1, ctx.cycleLength);
       return PhaseConstants.phaseFromDay(phaseDay, ctx.cycleLength, periodLength: ctx.periodLength);
     }
-    final historyCount = periodHistory?.length ?? 1;
-    if (isCycleLengthUnknown && historyCount < 2) return null;
+    if (isCycleLengthUnknown) return null;
     final futureDay = (daysSinceStart % ctx.cycleLength) + 1;
     return PhaseConstants.phaseFromDay(futureDay, ctx.cycleLength, periodLength: ctx.periodLength);
   }
@@ -235,38 +349,58 @@ class CycleEngine {
     final daysSinceStart = normDate.calendarDaysDifference(ctx.cycleStart);
     if (daysSinceStart < 0) return null;
 
-    final historyCount = periodHistory?.length ?? 1;
     int dayOfCycle;
-    DateTime nextPeriodDate;
+    DateTime? nextPeriodDate;
+    final int daysUntilNextPeriod;
 
     if (ctx.isClosed && ctx.nextCycleStart != null) {
       dayOfCycle = daysSinceStart + 1;
-      nextPeriodDate = ctx.nextCycleStart!;
+      final exactNext = ctx.nextCycleStart!;
+      nextPeriodDate = exactNext;
+      daysUntilNextPeriod = exactNext.calendarDaysDifference(normDate);
     } else if (!normDate.isAfter(today)) {
       dayOfCycle = daysSinceStart + 1;
-      nextPeriodDate = ctx.cycleStart.add(Duration(days: ctx.cycleLength));
+      final projectedNext = ctx.cycleStart.addCalendarDays(ctx.cycleLength);
+      nextPeriodDate = isCycleLengthUnknown ? null : projectedNext;
+      daysUntilNextPeriod = projectedNext.calendarDaysDifference(normDate);
     } else {
-      if (isCycleLengthUnknown && historyCount < 2) {
+      if (isCycleLengthUnknown) {
         return null;
       }
       dayOfCycle = (daysSinceStart % ctx.cycleLength) + 1;
       final cyclesAhead = daysSinceStart ~/ ctx.cycleLength;
-      nextPeriodDate = ctx.cycleStart.add(Duration(days: (cyclesAhead + 1) * ctx.cycleLength));
+      final projectedNext = ctx.cycleStart.addCalendarDays((cyclesAhead + 1) * ctx.cycleLength);
+      nextPeriodDate = projectedNext;
+      daysUntilNextPeriod = projectedNext.calendarDaysDifference(normDate);
     }
 
-    final phaseDay = dayOfCycle.clamp(1, ctx.cycleLength);
-    final phase = PhaseConstants.phaseFromDay(phaseDay, ctx.cycleLength, periodLength: ctx.periodLength);
+    final isPhaseCalibrating =
+        isCycleLengthUnknown && !ctx.isClosed && dayOfCycle > ctx.periodLength;
+    final phase = isPhaseCalibrating
+        ? CyclePhase.follicular
+        : PhaseConstants.phaseFromDay(
+            dayOfCycle.clamp(1, ctx.cycleLength),
+            ctx.cycleLength,
+            periodLength: ctx.periodLength,
+          );
     final phaseInfo = PhaseConstants.getPhaseInfo(phase);
-    return CycleState(dayOfCycle: dayOfCycle, phase: phase,
-      phaseInfo: phaseInfo, nextPeriodDate: nextPeriodDate,
-      daysUntilNextPeriod: nextPeriodDate.calendarDaysDifference(normDate),
-      daysUntilPhaseChange: 0, isAnchored: true);
+    return CycleState(
+      dayOfCycle: dayOfCycle,
+      phase: phase,
+      phaseInfo: phaseInfo,
+      nextPeriodDate: nextPeriodDate,
+      daysUntilNextPeriod: daysUntilNextPeriod,
+      daysUntilPhaseChange: 0,
+      isAnchored: true,
+      isCycleLengthUnknown: isCycleLengthUnknown,
+      isPhaseCalibrating: isPhaseCalibrating,
+    );
   }
 
   static List<DateTime> getPeriodDatesForMonth(DateTime month, UserProfile profile,
       {List<PeriodEntry>? periodHistory, bool isCycleLengthUnknown = false, int? periodLength}) {
     final dates = <DateTime>[];
-    if (profile.lastPeriodStart == null) return dates;
+    if (profile.lastPeriodStart == null && (periodHistory == null || periodHistory.isEmpty)) return dates;
     final dim = DateTime(month.year, month.month + 1, 0).day;
     for (int d = 1; d <= dim; d++) {
       final dt = DateTime(month.year, month.month, d);
@@ -287,7 +421,10 @@ class CycleEngine {
     final baseline = profile.averageCycleLength;
 
     final latestAnchor = (periodHistory != null && periodHistory.isNotEmpty)
-        ? ([...periodHistory]..sort((a, b) => b.startDate.compareTo(a.startDate))).first.startDate
+        ? ([...periodHistory]
+              ..sort((a, b) => b.startDate.toCalendarDate().compareTo(a.startDate.toCalendarDate())))
+            .first
+            .startDate
         : profile.lastPeriodStart;
     int overdueDays = 0;
     if (latestAnchor != null) {
@@ -311,13 +448,27 @@ class CycleEngine {
       return CycleGapAnalysis.unknown;
     }
 
-    final sorted = [...periodHistory]..sort((a, b) => a.startDate.compareTo(b.startDate));
+    final sorted = [...periodHistory]
+      ..sort((a, b) => a.startDate.toCalendarDate().compareTo(b.startDate.toCalendarDate()));
+    final latestRawGap = sorted.length >= 2
+        ? sorted.last.startDate.calendarDaysDifference(sorted[sorted.length - 2].startDate)
+        : null;
     final gaps = <int>[];
     for (int i = 1; i < sorted.length; i++) {
-      final a = DateTime.utc(sorted[i].startDate.year, sorted[i].startDate.month, sorted[i].startDate.day);
-      final b = DateTime.utc(sorted[i - 1].startDate.year, sorted[i - 1].startDate.month, sorted[i - 1].startDate.day);
-      final gap = a.difference(b).inDays;
+      final gap = sorted[i].startDate.calendarDaysDifference(sorted[i - 1].startDate);
       if (gap >= 14 && gap <= 60) gaps.add(gap);
+    }
+
+    if (latestRawGap != null && latestRawGap > 0 && latestRawGap < 14 && !isCycleLengthUnknown) {
+      return CycleGapAnalysis(
+        lastCycleGap: latestRawGap,
+        deviationFromBaseline: latestRawGap - baseline,
+        regularity: CycleRegularity.early,
+        biologicalSummary:
+            'Most recent bleed started only $latestRawGap days after the prior cycle start (short <14-day interval vs $baseline-day baseline).',
+        clinicalGuidanceDirective:
+            'Her latest recorded bleeding episode began only $latestRawGap days after the prior cycle start. Acknowledge this gently: an interval under 14 days may reflect breakthrough bleeding, an anovulatory cycle, or a mid-cycle shift rather than a standard ovulatory cycle, and encourage checking in with a clinician if it recurs.',
+      );
     }
 
     if (gaps.isEmpty) {
@@ -340,19 +491,29 @@ class CycleEngine {
     final latestGap = gaps.last;
     final deviation = latestGap - baseline;
 
+    if (isCycleLengthUnknown) {
+      return CycleGapAnalysis(
+        lastCycleGap: latestGap,
+        deviationFromBaseline: null,
+        currentDaysOverdue: 0,
+        regularity: CycleRegularity.normal,
+        biologicalSummary:
+            'Last completed cycle was $latestGap days. Baseline rhythm is still calibrating from her real history.',
+        clinicalGuidanceDirective:
+            'Her baseline cycle length is still calibrating from her real history (most recent completed cycle was $latestGap days). Do not assume a 28-day baseline or label her early, delayed, or overdue.',
+      );
+    }
+
     // Build baseline reference string: avoid stating "28-day baseline" if user never confirmed one.
-    final baselineRef = isCycleLengthUnknown
-        ? 'her emerging rhythm (baseline calibrating)'
-        : 'her $baseline-day baseline';
+    final baselineRef = 'her $baseline-day baseline';
 
     if (deviation >= 4) {
       return CycleGapAnalysis(
         lastCycleGap: latestGap,
         deviationFromBaseline: deviation,
         regularity: CycleRegularity.delayed,
-        biologicalSummary: isCycleLengthUnknown
-            ? 'Last cycle was $latestGap days. Baseline rhythm is still calibrating from her real history.'
-            : 'Last cycle was $latestGap days ($deviation days longer than $baselineRef).',
+        biologicalSummary:
+            'Last cycle was $latestGap days ($deviation days longer than $baselineRef).',
         clinicalGuidanceDirective: 'Her cycle was delayed by $deviation days. Address this variation with deep endocrinological empathy: explain that the follicular phase stretched due to delayed ovulation (often caused by cortisol, psychological stress, circadian shift, travel, metabolic strain, or illness), while the luteal phase remains biologically fixed at 12-14 days. Reassure her that this is a healthy, protective nervous system response, not a failure of her body. Do not offer generic dos and donts.',
       );
     } else if (deviation <= -4) {
@@ -360,33 +521,28 @@ class CycleEngine {
         lastCycleGap: latestGap,
         deviationFromBaseline: deviation,
         regularity: CycleRegularity.early,
-        biologicalSummary: isCycleLengthUnknown
-            ? 'Last cycle was $latestGap days. Baseline rhythm is still calibrating from her real history.'
-            : 'Last cycle was $latestGap days (${-deviation} days shorter than $baselineRef).',
+        biologicalSummary:
+            'Last cycle was $latestGap days (${-deviation} days shorter than $baselineRef).',
         clinicalGuidanceDirective: 'Her cycle arrived ${-deviation} days early. Explain the biology: early follicular recruitment, anovulatory cycle, or a shorter luteal phase due to lower progesterone synthesis. Guide her with nourishing foods that support progesterone and nervous system grounding, without sounding clinical or giving generic clichés.',
       );
     } else if (overdueDays >= 4) {
-      final summary = isCycleLengthUnknown
-          ? 'Current cycle is Day ${overdueDays + baseline + 1}. Baseline rhythm is still calibrating from her real history.'
-          : 'Current cycle is Day ${overdueDays + baseline + 1} ($overdueDays days overdue), previous gap was $latestGap days.';
+      final summary =
+          'Current cycle is Day ${overdueDays + baseline + 1} ($overdueDays days overdue), previous gap was $latestGap days.';
       return CycleGapAnalysis(
         lastCycleGap: latestGap,
         deviationFromBaseline: deviation,
-        currentDaysOverdue: isCycleLengthUnknown ? 0 : overdueDays,
-        regularity: isCycleLengthUnknown ? CycleRegularity.normal : CycleRegularity.overdue,
+        currentDaysOverdue: overdueDays,
+        regularity: CycleRegularity.overdue,
         biologicalSummary: summary,
-        clinicalGuidanceDirective: isCycleLengthUnknown
-            ? 'Cycle is in progress. Continue observing rhythm without assuming an overdue state.'
-            : 'Her period is currently $overdueDays days delayed past expected date. Explain endocrinology of delayed ovulation (stress, cortisol, sleep or metabolic shift) rather than generic dos and donts.',
+        clinicalGuidanceDirective: 'Her period is currently $overdueDays days delayed past expected date. Explain endocrinology of delayed ovulation (stress, cortisol, sleep or metabolic shift) rather than generic dos and donts.',
       );
     } else {
       return CycleGapAnalysis(
         lastCycleGap: latestGap,
         deviationFromBaseline: deviation,
         regularity: CycleRegularity.normal,
-        biologicalSummary: isCycleLengthUnknown
-            ? 'Cycle gap is $latestGap days. Baseline is calibrating from her real history.'
-            : 'Cycle gap is $latestGap days (consistent with $baselineRef).',
+        biologicalSummary:
+            'Cycle gap is $latestGap days (consistent with $baselineRef).',
         clinicalGuidanceDirective: 'Cycle rhythm is consistent with baseline.',
       );
     }

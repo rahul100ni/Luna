@@ -8,6 +8,7 @@ import 'package:uuid/uuid.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../core/models/user_profile.dart';
 import '../../core/providers/cycle_provider.dart';
+import '../../core/services/cycle_engine.dart';
 import '../../core/services/notification_service.dart';
 import '../../core/services/storage_service.dart';
 
@@ -55,6 +56,13 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
     setState(() => _isFinishing = true);
 
     try {
+      final normLastPeriod = _lastPeriodDate == null
+          ? null
+          : DateTime(
+              _lastPeriodDate!.year,
+              _lastPeriodDate!.month,
+              _lastPeriodDate!.day,
+            );
       final profile = UserProfile(
         id: const Uuid().v4(),
         name: _nameController.text.trim().isEmpty
@@ -62,28 +70,28 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
             : _nameController.text.trim(),
         averageCycleLength: _cycleLength,
         averagePeriodLength: _periodLength,
-        lastPeriodStart: _lastPeriodDate,
+        lastPeriodStart: normLastPeriod,
         createdAt: DateTime.now(),
       );
-      await ref.read(profileProvider.notifier).saveProfile(profile);
-
-      // Persist the last period date to history so Period History is immediately populated
-      if (_lastPeriodDate != null) {
-        try {
-          await ref.read(periodHistoryProvider.notifier).addPeriodStart(
-            _lastPeriodDate!,
-            source: 'onboarding',
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('cycle_length_unknown', _cycleLengthUnknown);
+      await prefs.setBool('period_length_unknown', _periodLengthUnknown);
+      await ref.read(periodHistoryProvider.notifier).ready;
+      await ref.read(profileProvider.notifier).saveProfile(
+            normLastPeriod != null
+                ? profile.copyWith(clearLastPeriod: true)
+                : profile,
           );
-        } catch (e) {
-          debugPrint('Error adding onboarding period start: $e');
-        }
+
+      // Persist the last period date to history so Period History and anchor are set cleanly in one sequence
+      if (normLastPeriod != null) {
+        await ref.read(periodHistoryProvider.notifier).addPeriodStart(
+              normLastPeriod,
+              source: 'onboarding',
+            );
       }
 
       await StorageService.setOnboardingComplete();
-      final prefs = await SharedPreferences.getInstance();
-      if (_cycleLengthUnknown) await prefs.setBool('cycle_length_unknown', true);
-      if (_periodLengthUnknown) await prefs.setBool('period_length_unknown', true);
-
       // Non-blocking notification permission request with 1.2s timeout
       try {
         await NotificationService.requestPermission().timeout(
@@ -91,11 +99,11 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
           onTimeout: () => false,
         );
       } catch (_) {}
+      if (mounted) context.go('/home');
     } catch (e) {
-      debugPrint('Error finishing onboarding: $e');
-    } finally {
       if (mounted) {
-        context.go('/home');
+        setState(() => _isFinishing = false);
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not save your profile: $e')));
       }
     }
   }
@@ -171,46 +179,53 @@ class _WelcomePage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.all(32),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          const Text('🌙', style: TextStyle(fontSize: 80))
-              .animate()
-              .scale(duration: 600.ms, curve: Curves.elasticOut),
-          const SizedBox(height: 40),
-          Text(
-            'Hi, I\'m Luna',
-            style: GoogleFonts.cormorantGaramond(
-              fontSize: 42,
-              fontWeight: FontWeight.w700,
-              color: Colors.white,
-            ),
-          ).animate().fadeIn(delay: 300.ms),
-          const SizedBox(height: 16),
-          Text(
-            'I\'m about to become your favourite app.',
-            textAlign: TextAlign.center,
-            style: GoogleFonts.dmSans(
-              fontSize: 18,
-              color: Colors.white70,
-              height: 1.6,
-            ),
-          ).animate().fadeIn(delay: 500.ms),
-          const SizedBox(height: 12),
-          Text(
-            'I\'ll learn your cycle, understand your moods, and show up for you at exactly the right moments, with science, warmth, and a little magic.',
-            textAlign: TextAlign.center,
-            style: GoogleFonts.dmSans(
-              fontSize: 15,
-              color: Colors.white54,
-              height: 1.7,
-            ),
-          ).animate().fadeIn(delay: 700.ms),
-          const SizedBox(height: 56),
-          _LunaButton(label: 'Let\'s begin 🌸', onTap: onNext),
-        ],
+    return LayoutBuilder(
+      builder: (context, constraints) => SingleChildScrollView(
+        padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 20),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            minHeight: (constraints.maxHeight - 40).clamp(0.0, double.infinity),
+          ),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              const Text('🌙', style: TextStyle(fontSize: 72))
+                  .animate()
+                  .scale(duration: 600.ms, curve: Curves.elasticOut),
+              const SizedBox(height: 28),
+              Text(
+                'Hi, I\'m Luna',
+                style: GoogleFonts.cormorantGaramond(
+                  fontSize: 40,
+                  fontWeight: FontWeight.w700,
+                  color: Colors.white,
+                ),
+              ).animate().fadeIn(delay: 300.ms),
+              const SizedBox(height: 14),
+              Text(
+                'I\'m about to become your favourite app.',
+                textAlign: TextAlign.center,
+                style: GoogleFonts.dmSans(
+                  fontSize: 17,
+                  color: Colors.white70,
+                  height: 1.5,
+                ),
+              ).animate().fadeIn(delay: 500.ms),
+              const SizedBox(height: 12),
+              Text(
+                'I\'ll learn your cycle, understand your moods, and show up for you at exactly the right moments, with science, warmth, and a little magic.',
+                textAlign: TextAlign.center,
+                style: GoogleFonts.dmSans(
+                  fontSize: 14.5,
+                  color: Colors.white54,
+                  height: 1.6,
+                ),
+              ).animate().fadeIn(delay: 700.ms),
+              const SizedBox(height: 40),
+              _LunaButton(label: 'Let\'s begin 🌸', onTap: onNext),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -223,63 +238,70 @@ class _NamePage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.all(32),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Text('✨', style: TextStyle(fontSize: 48)),
-          const SizedBox(height: 24),
-          Text(
-            'What should I call you?',
-            style: GoogleFonts.cormorantGaramond(
-              fontSize: 34,
-              fontWeight: FontWeight.w700,
-              color: Colors.white,
-            ),
+    return LayoutBuilder(
+      builder: (context, constraints) => SingleChildScrollView(
+        padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 20),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            minHeight: (constraints.maxHeight - 40).clamp(0.0, double.infinity),
           ),
-          const SizedBox(height: 8),
-          Text(
-            'Just your first name (it stays safely on your phone).',
-            style: GoogleFonts.dmSans(fontSize: 15, color: Colors.white54),
-          ),
-          const SizedBox(height: 40),
-          TextField(
-            controller: controller,
-            autofocus: true,
-            style: GoogleFonts.dmSans(fontSize: 18, color: Colors.white),
-            decoration: InputDecoration(
-              filled: true,
-              fillColor: const Color(0xFF1E1530),
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(16),
-                borderSide: BorderSide.none,
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('✨', style: TextStyle(fontSize: 44)),
+              const SizedBox(height: 20),
+              Text(
+                'What should I call you?',
+                style: GoogleFonts.cormorantGaramond(
+                  fontSize: 32,
+                  fontWeight: FontWeight.w700,
+                  color: Colors.white,
+                ),
               ),
-              focusedBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(16),
-                borderSide:
-                    const BorderSide(color: Color(0xFF9B84D4), width: 1.5),
+              const SizedBox(height: 8),
+              Text(
+                'Just your first name (it stays safely on your phone).',
+                style: GoogleFonts.dmSans(fontSize: 15, color: Colors.white54),
               ),
-              hintText: 'Your name...',
-              hintStyle: const TextStyle(color: Colors.white30),
-              contentPadding:
-                  const EdgeInsets.symmetric(horizontal: 20, vertical: 18),
-            ),
-            onSubmitted: (_) {
-              FocusScope.of(context).unfocus();
-              Future.delayed(const Duration(milliseconds: 200), onNext);
-            },
+              const SizedBox(height: 32),
+              TextField(
+                controller: controller,
+                autofocus: true,
+                style: GoogleFonts.dmSans(fontSize: 18, color: Colors.white),
+                decoration: InputDecoration(
+                  filled: true,
+                  fillColor: const Color(0xFF1E1530),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(16),
+                    borderSide: BorderSide.none,
+                  ),
+                  focusedBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(16),
+                    borderSide:
+                        const BorderSide(color: Color(0xFF9B84D4), width: 1.5),
+                  ),
+                  hintText: 'Your name...',
+                  hintStyle: const TextStyle(color: Colors.white30),
+                  contentPadding:
+                      const EdgeInsets.symmetric(horizontal: 20, vertical: 18),
+                ),
+                onSubmitted: (_) {
+                  FocusScope.of(context).unfocus();
+                  Future.delayed(const Duration(milliseconds: 200), onNext);
+                },
+              ),
+              const SizedBox(height: 32),
+              _LunaButton(
+                label: 'That\'s me 💜',
+                onTap: () {
+                  FocusScope.of(context).unfocus();
+                  Future.delayed(const Duration(milliseconds: 200), onNext);
+                },
+              ),
+            ],
           ),
-          const SizedBox(height: 40),
-          _LunaButton(
-            label: 'That\'s me 💜',
-            onTap: () {
-              FocusScope.of(context).unfocus();
-              Future.delayed(const Duration(milliseconds: 200), onNext);
-            },
-          ),
-        ],
+        ),
       ),
     );
   }
@@ -850,7 +872,11 @@ class _LastPeriodPage extends StatelessWidget {
               final picked = await showDatePicker(
                 context: context,
                 initialDate: selectedDate ?? DateTime.now(),
-                firstDate: DateTime.now().subtract(const Duration(days: 60)),
+                firstDate: DateTime(
+                  DateTime.now().year,
+                  DateTime.now().month,
+                  DateTime.now().day,
+                ).addCalendarDays(-60),
                 lastDate: DateTime.now(),
                 builder: (context, child) {
                   return Theme(

@@ -105,32 +105,40 @@ class _CalendarScreenState extends ConsumerState<CalendarScreen> with WidgetsBin
                     padding: const EdgeInsets.fromLTRB(22, 14, 20, 0),
                     child: Row(
                       children: [
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              'Cycle Rhythm',
-                              style: GoogleFonts.cormorantGaramond(
-                                fontSize: 28,
-                                fontWeight: FontWeight.w700,
-                                color: colors.onSurface,
-                                letterSpacing: -0.3,
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'Cycle Rhythm',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: GoogleFonts.cormorantGaramond(
+                                  fontSize: 28,
+                                  fontWeight: FontWeight.w700,
+                                  color: colors.onSurface,
+                                  letterSpacing: -0.3,
+                                ),
                               ),
-                            ),
-                            const SizedBox(height: 1),
-                            Text(
-                              profile?.lastPeriodStart != null
-                                  ? '${profile!.averageCycleLength}-day rhythm · Predictions synced'
-                                  : 'Cycle Blueprint · Tap date to log',
-                              style: GoogleFonts.dmSans(
-                                fontSize: 11.5,
-                                color: colors.onSurface.withValues(alpha: 0.4),
-                                fontWeight: FontWeight.w500,
+                              const SizedBox(height: 1),
+                              Text(
+                                ref.watch(hasCycleAnchorProvider)
+                                    ? (isCycleLengthUnknown
+                                        ? 'Calibrating rhythm · Learning from your history'
+                                        : '${profile?.averageCycleLength ?? 28}-day rhythm · Predictions synced')
+                                    : 'Cycle Blueprint · Tap date to log',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: GoogleFonts.dmSans(
+                                  fontSize: 11.5,
+                                  color: colors.onSurface.withValues(alpha: 0.4),
+                                  fontWeight: FontWeight.w500,
+                                ),
                               ),
-                            ),
-                          ],
+                            ],
+                          ),
                         ),
-                        const Spacer(),
+                        const SizedBox(width: 8),
 
                         // Quick Jump to Today (if not on today)
                         if (!isSelectedToday || !isViewingCurrentMonth)
@@ -168,7 +176,11 @@ class _CalendarScreenState extends ConsumerState<CalendarScreen> with WidgetsBin
                           ),
 
                         // Phase Guide Pill
-                        _PhaseLegendButton(colors: colors, profile: profile),
+                        _PhaseLegendButton(
+                          colors: colors,
+                          profile: profile,
+                          isCycleLengthUnknown: isCycleLengthUnknown,
+                        ),
                       ],
                     ),
                   ),
@@ -312,7 +324,12 @@ class _CalendarScreenState extends ConsumerState<CalendarScreen> with WidgetsBin
 class _PhaseLegendButton extends StatelessWidget {
   final PhaseColors colors;
   final UserProfile? profile;
-  const _PhaseLegendButton({required this.colors, this.profile});
+  final bool isCycleLengthUnknown;
+  const _PhaseLegendButton({
+    required this.colors,
+    this.profile,
+    this.isCycleLengthUnknown = false,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -367,7 +384,11 @@ class _PhaseLegendButton extends StatelessWidget {
     showModalBottomSheet(
       context: context,
       backgroundColor: Colors.transparent,
-      builder: (_) => _LegendSheet(colors: colors, profile: profile),
+      builder: (_) => _LegendSheet(
+        colors: colors,
+        profile: profile,
+        isCycleLengthUnknown: isCycleLengthUnknown,
+      ),
     );
   }
 }
@@ -375,19 +396,32 @@ class _PhaseLegendButton extends StatelessWidget {
 class _LegendSheet extends StatelessWidget {
   final PhaseColors colors;
   final UserProfile? profile;
-  const _LegendSheet({required this.colors, this.profile});
+  final bool isCycleLengthUnknown;
+  const _LegendSheet({
+    required this.colors,
+    this.profile,
+    this.isCycleLengthUnknown = false,
+  });
 
   @override
   Widget build(BuildContext context) {
+    final cycleLen = profile?.averageCycleLength ?? 28;
     final periodLen = profile?.averagePeriodLength ?? 5;
-    final folStart = periodLen + 1;
-    final folEnd = 13.clamp(folStart, 16);
+    final ranges = PhaseConstants.phaseRanges(cycleLen, periodLength: periodLen);
+    String fmtRange(CyclePhase p) {
+      if (isCycleLengthUnknown && p != CyclePhase.menstrual) {
+        return 'Calibrating rhythm';
+      }
+      final r = ranges[p];
+      if (r == null) return 'Cycle adaptive';
+      return r.$1 == r.$2 ? 'Day ${r.$1}' : 'Days ${r.$1}-${r.$2}';
+    }
     final items = [
-      (const Color(0xFFD94F6E), '🩸', 'Menstrual Phase', 'Days 1-$periodLen · Period flow & deep system reset'),
-      (const Color(0xFF4CAF87), '🌱', 'Follicular Phase', 'Days $folStart-$folEnd · Rising estrogen & mental drive'),
-      (const Color(0xFFF2B43A), '✨', 'Ovulation Peak', 'Days 14-16 · Peak energy, confidence & fertile window'),
-      (const Color(0xFFE8A87C), '🍂', 'Early Luteal', 'Days 17-22 · Calming progesterone & focus'),
-      (const Color(0xFF9B84D4), '🌙', 'Late Luteal (PMS)', 'Days 23-28 · Amygdala sensitivity & gentle pacing'),
+      (const Color(0xFFD94F6E), '🩸', 'Menstrual Phase', '${fmtRange(CyclePhase.menstrual)} · Period flow & deep system reset'),
+      (const Color(0xFF4CAF87), '🌱', 'Follicular Phase', '${fmtRange(CyclePhase.follicular)} · Rising estrogen & mental drive'),
+      (const Color(0xFFF2B43A), '✨', 'Ovulation Peak', '${fmtRange(CyclePhase.ovulatory)} · Peak energy, confidence & fertile window'),
+      (const Color(0xFFE8A87C), '🍂', 'Early Luteal', '${fmtRange(CyclePhase.earlyLuteal)} · Calming progesterone & focus'),
+      (const Color(0xFF9B84D4), '🌙', 'Late Luteal (PMS)', '${fmtRange(CyclePhase.lateLuteal)} · Amygdala sensitivity & gentle pacing'),
     ];
 
     return Container(
@@ -404,15 +438,18 @@ class _LegendSheet extends StatelessWidget {
         children: [
           Row(
             children: [
-              Text(
-                'Phase Navigation Guide',
-                style: GoogleFonts.cormorantGaramond(
-                  fontSize: 22,
-                  fontWeight: FontWeight.w700,
-                  color: colors.onSurface,
+              Expanded(
+                child: Text(
+                  'Phase Navigation Guide',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: GoogleFonts.cormorantGaramond(
+                    fontSize: 22,
+                    fontWeight: FontWeight.w700,
+                    color: colors.onSurface,
+                  ),
                 ),
               ),
-              const Spacer(),
               IconButton(
                 icon: Icon(Icons.close_rounded, color: colors.onSurface.withValues(alpha: 0.4), size: 20),
                 onPressed: () => Navigator.of(context).pop(),
@@ -514,7 +551,7 @@ class _CalendarGrid extends StatelessWidget {
       cells.add(const SizedBox());
     }
 
-    final hasAnchor = profile.lastPeriodStart != null;
+    final hasAnchor = profile.lastPeriodStart != null || periodHistory.isNotEmpty;
 
     for (int day = 1; day <= daysInMonth; day++) {
       final date = DateTime(focusedMonth.year, focusedMonth.month, day);
@@ -534,12 +571,13 @@ class _CalendarGrid extends StatelessWidget {
       final phaseColor = phase != null ? _phaseColor(phase) : colors.accent.withValues(alpha: 0.3);
       final dayLog = logEntries.where((e) =>
           e.date.year == date.year && e.date.month == date.month && e.date.day == date.day).firstOrNull;
-      final hasLoggedFlow = dayLog != null && (dayLog.flow != null || dayLog.periodStarted);
-      final isMenstrual = hasAnchor && (phase == CyclePhase.menstrual || isConfirmedStart || hasLoggedFlow);
-      final isOvulation = hasAnchor && phase == CyclePhase.ovulatory && !isConfirmedStart && !hasLoggedFlow;
+      final hasActiveFlow = dayLog != null &&
+          ((dayLog.flow != null && dayLog.flow != FlowLevel.spotting) || dayLog.periodStarted);
+      final isMenstrual = hasAnchor && (phase == CyclePhase.menstrual || isConfirmedStart || hasActiveFlow);
+      final isOvulation = hasAnchor && phase == CyclePhase.ovulatory && !isConfirmedStart && !hasActiveFlow;
 
-      // Check if user logged on this date
-      final hasLog = dayLog != null;
+      // Check if user logged biomarker observations on this date
+      final hasLog = dayLog != null && dayLog.hasBiomarkerData;
 
       cells.add(
         GestureDetector(
@@ -673,7 +711,7 @@ class _SelectedDayCard extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final hasAnchor = profile.lastPeriodStart != null;
+    final hasAnchor = profile.lastPeriodStart != null || periodHistory.isNotEmpty;
     final state = hasAnchor
         ? CycleEngine.calculateForDate(
             profile,
@@ -689,7 +727,7 @@ class _SelectedDayCard extends ConsumerWidget {
     final isToday = target.isAtSameMomentAs(today);
     final isPast = target.isBefore(today);
     final isFuture = target.isAfter(today);
-    final daysFromToday = target.difference(today).inDays;
+    final daysFromToday = target.calendarDaysDifference(today);
 
     // Check if user logged on this selected date
     LogEntry? entry;
@@ -702,7 +740,8 @@ class _SelectedDayCard extends ConsumerWidget {
       }
     }
 
-    final phase = state?.phase;
+    final isPhaseCalibrating = state?.isPhaseCalibrating ?? false;
+    final phase = isPhaseCalibrating ? null : state?.phase;
     final phaseInfo = phase != null ? PhaseConstants.getPhaseInfo(phase) : null;
 
     Color phaseAccent;
@@ -750,20 +789,27 @@ class _SelectedDayCard extends ConsumerWidget {
         selectedDay.year == recordedEndDate.year &&
         selectedDay.month == recordedEndDate.month &&
         selectedDay.day == recordedEndDate.day;
+    final hasActiveFlow = entry != null &&
+        ((entry.flow != null && entry.flow != FlowLevel.spotting) || entry.periodStarted);
     final isInPeriodDays = (daysDiff != null && daysDiff >= 0 && daysDiff < periodLen) ||
-        (entry != null && (entry.flow != null || entry.periodStarted)) ||
+        hasActiveFlow ||
         isRecordedEndDate;
-    final canStartNewPeriodToday = !isConfirmedStart &&
-        (closestAnchor == null || daysDiff == null || daysDiff < 0 || daysDiff >= 14);
-    final canMarkPastStart = !isConfirmedStart &&
-        (closestAnchor == null || daysDiff == null || daysDiff <= 0 || daysDiff >= 14);
+    final hasCheckIn = entry != null && entry.hasBiomarkerData;
+    final canStartNewPeriodToday = !isConfirmedStart;
+    final canMarkPastStart = !isConfirmedStart;
     final isExtendedCycleDay = !isFuture &&
+        !isCycleLengthUnknown &&
+        ctx != null &&
+        !ctx.isClosed &&
         daysDiff != null &&
-        (daysDiff + 1) > profile.averageCycleLength &&
+        (daysDiff + 1) > ctx.cycleLength &&
         !isConfirmedStart;
-    final isEarlyStartCandidate = daysDiff != null &&
+    final isEarlyStartCandidate = ctx != null &&
+        !ctx.isClosed &&
+        !isCycleLengthUnknown &&
+        daysDiff != null &&
         daysDiff >= 14 &&
-        (daysDiff + 1) < (profile.averageCycleLength - 2);
+        (daysDiff + 1) < (ctx.cycleLength - 2);
     final isImmediateExtensionCandidate = !isFuture &&
         !isConfirmedStart &&
         matchingPeriod?.endDate == null &&
@@ -816,35 +862,48 @@ class _SelectedDayCard extends ConsumerWidget {
                 ),
               ),
               const SizedBox(width: 8),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
-                decoration: BoxDecoration(
-                  color: (hasAnchor && phase != null ? phaseAccent : colors.accent).withValues(alpha: 0.15),
-                  borderRadius: BorderRadius.circular(20),
-                  border: Border.all(
-                    color: (hasAnchor && phase != null ? phaseAccent : colors.accent).withValues(alpha: 0.25),
-                  ),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(phaseInfo != null ? phaseInfo.emoji : '✨', style: const TextStyle(fontSize: 12)),
-                    const SizedBox(width: 5),
-                    Text(
-                      phaseInfo != null
-                          ? (isFuture
-                              ? 'Est. ${phaseInfo.name}'
-                              : isExtendedCycleDay
-                                  ? 'Extended · Day ${daysDiff + 1}'
-                                  : '${phaseInfo.name} · Day ${state?.dayOfCycle ?? 0}')
-                          : (hasAnchor ? 'Unrecorded Cycle' : 'Day View'),
-                      style: GoogleFonts.dmSans(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w700,
-                        color: hasAnchor && phase != null ? phaseAccent : colors.accent,
-                      ),
+              Flexible(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
+                  decoration: BoxDecoration(
+                    color: (hasAnchor && phase != null ? phaseAccent : colors.accent).withValues(alpha: 0.15),
+                    borderRadius: BorderRadius.circular(20),
+                    border: Border.all(
+                      color: (hasAnchor && phase != null ? phaseAccent : colors.accent).withValues(alpha: 0.25),
                     ),
-                  ],
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        isPhaseCalibrating
+                            ? '🌙'
+                            : (phaseInfo != null ? phaseInfo.emoji : '✨'),
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                      const SizedBox(width: 5),
+                      Flexible(
+                        child: Text(
+                          isPhaseCalibrating
+                              ? 'Calibrating · Day ${state?.dayOfCycle ?? 0}'
+                              : phaseInfo != null
+                              ? (isFuture
+                                  ? 'Est. ${phaseInfo.name}'
+                                  : isExtendedCycleDay
+                                      ? 'Extended · Day ${daysDiff + 1}'
+                                      : '${isConfirmedStart || entry?.flow != null ? '' : 'Est. '}${phaseInfo.name} · Day ${state?.dayOfCycle ?? 0}')
+                              : (hasAnchor ? 'Unrecorded Cycle' : 'Day View'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: GoogleFonts.dmSans(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            color: hasAnchor && phase != null ? phaseAccent : colors.accent,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ],
@@ -895,7 +954,8 @@ class _SelectedDayCard extends ConsumerWidget {
               ),
             ),
             const SizedBox(height: 10),
-          ] else if (isRecordedEndDate && !isFuture) ...[
+          ],
+          if (isRecordedEndDate && !isFuture) ...[
             Container(
               width: double.infinity,
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8.5),
@@ -957,7 +1017,7 @@ class _SelectedDayCard extends ConsumerWidget {
                       daysDiff != null
                           ? (daysDiff >= periodLen
                               ? 'Extended bleed · Day ${daysDiff + 1}'
-                              : 'Menstrual bleed · Day ${daysDiff + 1}')
+                              : '${isConfirmedStart || entry?.flow != null ? 'Menstrual bleed' : 'Estimated bleed'} · Day ${daysDiff + 1}')
                           : 'Menstrual flow recorded',
                       style: GoogleFonts.dmSans(
                         fontSize: 11.5,
@@ -966,7 +1026,7 @@ class _SelectedDayCard extends ConsumerWidget {
                       ),
                     ),
                   ),
-                  if (daysDiff != null && daysDiff >= 1 && daysDiff <= 9) ...[
+                  if (daysDiff != null && daysDiff >= 0) ...[
                     InkWell(
                       onTap: () => _showPeriodEndedDialog(context, colors, ref, selectedDay, daysDiff + 1),
                       borderRadius: BorderRadius.circular(8),
@@ -997,7 +1057,7 @@ class _SelectedDayCard extends ConsumerWidget {
           ],
 
           // ── Logged State Summary (Personal Biomarker Memory) ────────────
-          if (entry != null) ...[
+          if (hasCheckIn) ...[
             Container(
               padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
@@ -1105,7 +1165,26 @@ class _SelectedDayCard extends ConsumerWidget {
           ],
 
           // ── Biological Attunement / Foresight ───────────────────────────
-          if (!hasAnchor || state == null || dayGuidance == null) ...[
+          if (isPhaseCalibrating) ...[
+            Text(
+              'Calibrating Rhythm',
+              style: GoogleFonts.cormorantGaramond(
+                fontSize: 18,
+                fontWeight: FontWeight.w700,
+                color: colors.onSurface,
+              ),
+            ),
+            const SizedBox(height: 3),
+            Text(
+              'Luna is observing your cycle history before predicting post-period phases or ovulation windows.',
+              style: GoogleFonts.dmSans(
+                fontSize: 12,
+                color: colors.onSurface.withValues(alpha: 0.55),
+                height: 1.35,
+              ),
+            ),
+            const SizedBox(height: 12),
+          ] else if (!hasAnchor || state == null || dayGuidance == null) ...[
             Text(
               'Cycle Blueprint',
               style: GoogleFonts.cormorantGaramond(
@@ -1116,7 +1195,9 @@ class _SelectedDayCard extends ConsumerWidget {
             ),
             const SizedBox(height: 3),
             Text(
-              hasAnchor
+              isFuture && isCycleLengthUnknown
+                  ? 'Luna is still learning your cycle length.'
+                  : hasAnchor
                   ? 'This date is before your earliest recorded cycle. Record a log or period start to track this date.'
                   : 'No cycle anchor recorded yet. Mark your period start date to unlock hormonal guidance and accurate rhythm predictions.',
               style: GoogleFonts.dmSans(
@@ -1302,7 +1383,7 @@ class _SelectedDayCard extends ConsumerWidget {
           // On FUTURE dates: Zero buttons! Foresight information only.
           if (!isFuture) ...[
             if (isToday) ...[
-              if (entry == null)
+              if (!hasCheckIn)
                 GestureDetector(
                   onTap: () => context.push('/log', extra: selectedDay),
                   child: Container(
@@ -1319,12 +1400,16 @@ class _SelectedDayCard extends ConsumerWidget {
                       children: [
                         const Icon(Icons.edit_calendar_rounded, size: 14, color: Colors.white),
                         const SizedBox(width: 6),
-                        Text(
-                          'Check In for Today',
-                          style: GoogleFonts.dmSans(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w700,
-                            color: Colors.white,
+                        Flexible(
+                          child: Text(
+                            'Check In for Today',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: GoogleFonts.dmSans(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                              color: Colors.white,
+                            ),
                           ),
                         ),
                       ],
@@ -1334,27 +1419,19 @@ class _SelectedDayCard extends ConsumerWidget {
 
               if (canStartNewPeriodToday)
                 GestureDetector(
-                  onTap: () async {
-                    await ref.read(periodHistoryProvider.notifier).addPeriodStart(selectedDay, source: 'calendar');
-                    if (context.mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: Text(
-                            'Period start recorded for today 🩸',
-                            style: GoogleFonts.dmSans(color: Colors.white, fontWeight: FontWeight.w500),
-                          ),
-                          backgroundColor: const Color(0xFF2A1F3D),
-                          behavior: SnackBarBehavior.floating,
-                          duration: const Duration(seconds: 2),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                        ),
-                      );
-                    }
-                  },
+                  onTap: () => _handleMarkPeriodStart(
+                    context,
+                    ref,
+                    selectedDay,
+                    entry,
+                    daysDiff,
+                    colors,
+                    isToday: true,
+                  ),
                   child: Container(
-                    margin: EdgeInsets.only(top: entry == null ? 8 : 0),
+                    margin: EdgeInsets.only(top: !hasCheckIn ? 8 : 0),
                     width: double.infinity,
-                    padding: const EdgeInsets.symmetric(vertical: 10),
+                    padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 10),
                     decoration: BoxDecoration(
                       color: const Color(0xFFD94F6E).withValues(alpha: 0.12),
                       borderRadius: BorderRadius.circular(14),
@@ -1365,16 +1442,20 @@ class _SelectedDayCard extends ConsumerWidget {
                       children: [
                         const Text('🩸', style: TextStyle(fontSize: 12)),
                         const SizedBox(width: 6),
-                        Text(
-                          isEarlyStartCandidate
-                              ? 'Period started early today · Day ${daysDiff + 1}'
-                              : isExtendedCycleDay
-                                  ? 'Period arrived today · Day ${daysDiff + 1}'
-                                  : 'My period started today',
-                          style: GoogleFonts.dmSans(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                            color: colors.accent,
+                        Flexible(
+                          child: Text(
+                            isEarlyStartCandidate
+                                ? 'Period started early today · Day ${daysDiff + 1}'
+                                : isExtendedCycleDay
+                                    ? 'Period arrived today · Day ${daysDiff + 1}'
+                                    : 'My period started today',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: GoogleFonts.dmSans(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: colors.accent,
+                            ),
                           ),
                         ),
                       ],
@@ -1406,7 +1487,7 @@ class _SelectedDayCard extends ConsumerWidget {
                     }
                   },
                   child: Container(
-                    margin: EdgeInsets.only(top: entry == null ? 8 : 0),
+                    margin: EdgeInsets.only(top: !hasCheckIn ? 8 : 0),
                     width: double.infinity,
                     padding: const EdgeInsets.symmetric(vertical: 10),
                     decoration: BoxDecoration(
@@ -1419,12 +1500,16 @@ class _SelectedDayCard extends ConsumerWidget {
                       children: [
                         const Text('🩸', style: TextStyle(fontSize: 12)),
                         const SizedBox(width: 6),
-                        Text(
-                          'Still bleeding today · Log flow',
-                          style: GoogleFonts.dmSans(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                            color: colors.accent,
+                        Flexible(
+                          child: Text(
+                            'Still bleeding today · Log flow',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: GoogleFonts.dmSans(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: colors.accent,
+                            ),
                           ),
                         ),
                       ],
@@ -1433,14 +1518,14 @@ class _SelectedDayCard extends ConsumerWidget {
                 ),
             ] else if (isPast) ...[
               // Past day actions
-              if (entry == null && !isConfirmedStart)
+              if (!hasCheckIn)
                 Row(
                   children: [
                     Expanded(
                       child: GestureDetector(
                         onTap: () => context.push('/log', extra: selectedDay),
                         child: Container(
-                          padding: const EdgeInsets.symmetric(vertical: 10),
+                          padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
                           decoration: BoxDecoration(
                             color: colors.primary.withValues(alpha: 0.16),
                             borderRadius: BorderRadius.circular(14),
@@ -1451,12 +1536,17 @@ class _SelectedDayCard extends ConsumerWidget {
                             children: [
                               Icon(Icons.edit_calendar_rounded, size: 13, color: colors.accent),
                               const SizedBox(width: 5),
-                              Text(
-                                'Record Past Log',
-                                style: GoogleFonts.dmSans(
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w700,
-                                  color: colors.accent,
+                              Flexible(
+                                child: Text(
+                                  'Record Past Log',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  softWrap: false,
+                                  style: GoogleFonts.dmSans(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: colors.accent,
+                                  ),
                                 ),
                               ),
                             ],
@@ -1469,25 +1559,17 @@ class _SelectedDayCard extends ConsumerWidget {
                       const SizedBox(width: 8),
                       Expanded(
                         child: GestureDetector(
-                          onTap: () async {
-                            await ref.read(periodHistoryProvider.notifier).addPeriodStart(selectedDay, source: 'calendar');
-                            if (context.mounted) {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(
-                                  content: Text(
-                                    'Period start recorded: ${DateFormat('MMMM d').format(selectedDay)} 🩸',
-                                    style: GoogleFonts.dmSans(color: Colors.white, fontWeight: FontWeight.w500),
-                                  ),
-                                  backgroundColor: const Color(0xFF2A1F3D),
-                                  behavior: SnackBarBehavior.floating,
-                                  duration: const Duration(seconds: 2),
-                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                                ),
-                              );
-                            }
-                          },
+                          onTap: () => _handleMarkPeriodStart(
+                            context,
+                            ref,
+                            selectedDay,
+                            entry,
+                            daysDiff,
+                            colors,
+                            isToday: false,
+                          ),
                           child: Container(
-                            padding: const EdgeInsets.symmetric(vertical: 10),
+                            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
                             decoration: BoxDecoration(
                               color: const Color(0xFFD94F6E).withValues(alpha: 0.12),
                               borderRadius: BorderRadius.circular(14),
@@ -1498,16 +1580,21 @@ class _SelectedDayCard extends ConsumerWidget {
                               children: [
                                 const Text('🩸', style: TextStyle(fontSize: 11)),
                                 const SizedBox(width: 5),
-                                Text(
-                                  isEarlyStartCandidate
-                                      ? 'Started early · Day ${daysDiff + 1}'
-                                      : isExtendedCycleDay
-                                          ? 'Started · Day ${daysDiff + 1}'
-                                          : 'Period Start',
-                                  style: GoogleFonts.dmSans(
-                                    fontSize: 11.5,
-                                    fontWeight: FontWeight.w700,
-                                    color: colors.accent,
+                                Flexible(
+                                  child: Text(
+                                    isEarlyStartCandidate
+                                        ? 'Started early · Day ${daysDiff + 1}'
+                                        : isExtendedCycleDay
+                                            ? 'Started · Day ${daysDiff + 1}'
+                                            : 'Period Start',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    softWrap: false,
+                                    style: GoogleFonts.dmSans(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: colors.accent,
+                                    ),
                                   ),
                                 ),
                               ],
@@ -1556,37 +1643,33 @@ class _SelectedDayCard extends ConsumerWidget {
                       children: [
                         const Text('🩸', style: TextStyle(fontSize: 12)),
                         const SizedBox(width: 6),
-                        Text(
-                          'Still bled on Day ${daysDiff + 1} · Log flow',
-                          style: GoogleFonts.dmSans(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                            color: colors.accent,
+                        Flexible(
+                          child: Text(
+                            'Still bled on Day ${daysDiff + 1} · Log flow',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: GoogleFonts.dmSans(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: colors.accent,
+                            ),
                           ),
                         ),
                       ],
                     ),
                   ),
                 )
-              else if (entry != null && canMarkPastStart && !isConfirmedStart && !isInPeriodDays)
+              else if (hasCheckIn && canMarkPastStart && !isConfirmedStart && !isInPeriodDays)
                 GestureDetector(
-                  onTap: () async {
-                    await ref.read(periodHistoryProvider.notifier).addPeriodStart(selectedDay, source: 'calendar');
-                    if (context.mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: Text(
-                            'Period start recorded: ${DateFormat('MMMM d').format(selectedDay)} 🩸',
-                            style: GoogleFonts.dmSans(color: Colors.white, fontWeight: FontWeight.w500),
-                          ),
-                          backgroundColor: const Color(0xFF2A1F3D),
-                          behavior: SnackBarBehavior.floating,
-                          duration: const Duration(seconds: 2),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                        ),
-                      );
-                    }
-                  },
+                  onTap: () => _handleMarkPeriodStart(
+                    context,
+                    ref,
+                    selectedDay,
+                    entry,
+                    daysDiff,
+                    colors,
+                    isToday: false,
+                  ),
                   child: Container(
                     width: double.infinity,
                     padding: const EdgeInsets.symmetric(vertical: 9),
@@ -1600,16 +1683,20 @@ class _SelectedDayCard extends ConsumerWidget {
                       children: [
                         const Text('🩸', style: TextStyle(fontSize: 11)),
                         const SizedBox(width: 5),
-                        Text(
-                          isEarlyStartCandidate
-                              ? 'Period started early on this date · Day ${daysDiff + 1}'
-                              : isExtendedCycleDay
-                                  ? 'Period arrived on this date · Day ${daysDiff + 1}'
-                                  : 'Mark as Period Start',
-                          style: GoogleFonts.dmSans(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w600,
-                            color: colors.accent,
+                        Flexible(
+                          child: Text(
+                            isEarlyStartCandidate
+                                ? 'Period started early on this date · Day ${daysDiff + 1}'
+                                : isExtendedCycleDay
+                                    ? 'Period arrived on this date · Day ${daysDiff + 1}'
+                                    : 'Mark as Period Start',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: GoogleFonts.dmSans(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: colors.accent,
+                            ),
                           ),
                         ),
                       ],
@@ -1621,6 +1708,229 @@ class _SelectedDayCard extends ConsumerWidget {
         ],
       ),
     );
+  }
+
+  Future<void> _handleMarkPeriodStart(
+    BuildContext context,
+    WidgetRef ref,
+    DateTime targetDay,
+    LogEntry? entry,
+    int? daysDiff,
+    PhaseColors colors, {
+    required bool isToday,
+  }) async {
+    final history = ref.read(periodHistoryProvider);
+    final conflict = CycleEngine.inspectStartCandidate(targetDay, history);
+
+    if (conflict.overlappingPeriod != null) {
+      final overlap = conflict.overlappingPeriod!;
+      final confirmOverlap = await showDialog<String>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: colors.surface,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+          title: Text(
+            'Overlaps recorded period',
+            style: GoogleFonts.cormorantGaramond(
+              fontSize: 22,
+              fontWeight: FontWeight.w700,
+              color: colors.onSurface,
+            ),
+          ),
+          content: Text(
+            '${DateFormat('MMMM d').format(targetDay)} falls inside your recorded period (${DateFormat('MMM d').format(overlap.startDate)}–${DateFormat('MMM d').format(overlap.endDate!)}). Log ongoing flow instead, or end that bleed the day before?',
+            style: GoogleFonts.dmSans(
+              fontSize: 13,
+              color: colors.onSurface.withValues(alpha: 0.72),
+              height: 1.45,
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text('Cancel', style: TextStyle(color: colors.onSurface.withValues(alpha: 0.5))),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'flow'),
+              child: Text('Log ongoing flow', style: TextStyle(color: colors.accent)),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'split'),
+              child: Text(
+                'Start new cycle here',
+                style: TextStyle(color: colors.primary, fontWeight: FontWeight.w700),
+              ),
+            ),
+          ],
+        ),
+      );
+      if (!context.mounted || confirmOverlap == null) return;
+      if (confirmOverlap == 'flow') {
+        final entryId =
+            entry?.id ?? 'log_${targetDay.year}_${targetDay.month}_${targetDay.day}';
+        final updated =
+            (entry ?? LogEntry(id: entryId, date: targetDay, symptoms: const []))
+                .copyWith(flow: FlowLevel.medium);
+        await ref.read(logEntriesProvider.notifier).addEntry(updated);
+        return;
+      }
+      await ref
+          .read(periodHistoryProvider.notifier)
+          .recordPeriodStop(targetDay.addCalendarDays(-1));
+      await ref
+          .read(periodHistoryProvider.notifier)
+          .addPeriodStart(targetDay, source: 'calendar');
+      return;
+    }
+
+    if (conflict.nearbyLaterPeriod != null &&
+        conflict.nearbyEarlierPeriod == null) {
+      final nextStart = conflict.nearbyLaterPeriod!;
+      final gap = nextStart.startDate.calendarDaysDifference(targetDay.toCalendarDate());
+      final choice = await showDialog<String>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: colors.surface,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+          title: Text(
+            'Move existing start or add new?',
+            style: GoogleFonts.cormorantGaramond(
+              fontSize: 22,
+              fontWeight: FontWeight.w700,
+              color: colors.onSurface,
+            ),
+          ),
+          content: Text(
+            'You already have a period starting ${DateFormat('MMMM d').format(nextStart.startDate)} ($gap days later). Did that cycle actually start on ${DateFormat('MMMM d').format(targetDay)} instead?',
+            style: GoogleFonts.dmSans(
+              fontSize: 13,
+              color: colors.onSurface.withValues(alpha: 0.72),
+              height: 1.45,
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text('Cancel', style: TextStyle(color: colors.onSurface.withValues(alpha: 0.5))),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'separate'),
+              child: Text('Separate start', style: TextStyle(color: colors.accent)),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'move'),
+              child: Text(
+                'Move start here',
+                style: TextStyle(color: colors.primary, fontWeight: FontWeight.w700),
+              ),
+            ),
+          ],
+        ),
+      );
+      if (!context.mounted || choice == null) return;
+      if (choice == 'move') {
+        try {
+          await ref
+              .read(periodHistoryProvider.notifier)
+              .editPeriodEntry(nextStart.id, targetDay);
+        } on StateError catch (err) {
+          if (context.mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err.message)));
+          }
+        }
+        return;
+      }
+    } else if (daysDiff != null && daysDiff >= 1 && daysDiff < 14) {
+      final choice = await showDialog<String>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: colors.surface,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20),
+          ),
+          title: Text(
+            'New cycle or ongoing flow?',
+            style: GoogleFonts.cormorantGaramond(
+              fontSize: 22,
+              fontWeight: FontWeight.w700,
+              color: colors.onSurface,
+            ),
+          ),
+          content: Text(
+            'You are on Day ${daysDiff + 1} of an active cycle. Did bleeding just continue, or did a new cycle start on this date?',
+            style: GoogleFonts.dmSans(
+              fontSize: 13,
+              color: colors.onSurface.withValues(alpha: 0.72),
+              height: 1.45,
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text(
+                'Cancel',
+                style: TextStyle(color: colors.onSurface.withValues(alpha: 0.5)),
+              ),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'flow'),
+              child: Text('Log ongoing flow', style: TextStyle(color: colors.accent)),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'start'),
+              child: Text(
+                'New cycle start',
+                style: TextStyle(color: colors.primary, fontWeight: FontWeight.w700),
+              ),
+            ),
+          ],
+        ),
+      );
+      if (!context.mounted || choice == null) return;
+      if (choice == 'flow') {
+        final entryId =
+            entry?.id ?? 'log_${targetDay.year}_${targetDay.month}_${targetDay.day}';
+        final updated =
+            (entry ?? LogEntry(id: entryId, date: targetDay, symptoms: const []))
+                .copyWith(flow: FlowLevel.medium);
+        await ref.read(logEntriesProvider.notifier).addEntry(updated);
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                'Bleeding flow recorded for Day ${daysDiff + 1} 🩸',
+                style: GoogleFonts.dmSans(color: Colors.white, fontWeight: FontWeight.w500),
+              ),
+              backgroundColor: const Color(0xFF2A1F3D),
+              behavior: SnackBarBehavior.floating,
+              duration: const Duration(seconds: 2),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+            ),
+          );
+        }
+        return;
+      }
+    }
+
+    await ref
+        .read(periodHistoryProvider.notifier)
+        .addPeriodStart(targetDay, source: 'calendar');
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            isToday
+                ? 'Period start recorded for today 🩸'
+                : 'Period start recorded: ${DateFormat('MMMM d').format(targetDay)} 🩸',
+            style: GoogleFonts.dmSans(color: Colors.white, fontWeight: FontWeight.w500),
+          ),
+          backgroundColor: const Color(0xFF2A1F3D),
+          behavior: SnackBarBehavior.floating,
+          duration: const Duration(seconds: 2),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+        ),
+      );
+    }
   }
 
   Widget _buildBiomarkerBadge(String text, Color bg, Color textColor) {
@@ -1759,7 +2069,6 @@ class _SelectedDayCard extends ConsumerWidget {
     );
     if (confirm == true) {
       await ref.read(periodHistoryProvider.notifier).recordPeriodStop(selectedDay);
-      await ref.read(logEntriesProvider.notifier).clearFlowAfterDate(selectedDay);
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(

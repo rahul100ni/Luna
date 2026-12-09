@@ -160,7 +160,9 @@ class _PhaseDeepDiveState extends ConsumerState<_PhaseDeepDive> {
   Widget build(BuildContext context) {
     final profile = ref.watch(profileProvider);
     final cycleState = ref.watch(cycleStateProvider);
-    final hasPeriod = profile?.lastPeriodStart != null;
+    final hasPeriod = ref.watch(hasCycleAnchorProvider);
+    final cycleLen = profile?.averageCycleLength ?? 28;
+    final periodLen = profile?.averagePeriodLength ?? 5;
 
     final activePhase = (hasPeriod && cycleState != null)
         ? cycleState.phase
@@ -168,6 +170,7 @@ class _PhaseDeepDiveState extends ConsumerState<_PhaseDeepDive> {
 
     final selectedPhase = _overridePhase ?? activePhase;
     final phaseInfo = PhaseConstants.getPhaseInfo(selectedPhase);
+    final dayRangeLabel = _getDayRange(phaseInfo.phase, cycleLen, periodLen);
     final isLiveActivePhase = hasPeriod && cycleState != null && selectedPhase == cycleState.phase;
 
     final allPhases = [
@@ -295,8 +298,8 @@ class _PhaseDeepDiveState extends ConsumerState<_PhaseDeepDive> {
                               const SizedBox(width: 6),
                               Text(
                                 isLiveActivePhase
-                                    ? 'CURRENT PHASE · DAYS ${_getDayRange(phaseInfo.phase)}'
-                                    : 'PHASE ${_getPhaseNumber(phaseInfo.phase)} · DAYS ${_getDayRange(phaseInfo.phase)}',
+                                    ? 'CURRENT PHASE · ${dayRangeLabel.toUpperCase()}'
+                                    : 'PHASE ${_getPhaseNumber(phaseInfo.phase)} · ${dayRangeLabel.toUpperCase()}',
                                 style: GoogleFonts.dmSans(
                                   fontSize: 10,
                                   fontWeight: FontWeight.w700,
@@ -437,14 +440,11 @@ class _PhaseDeepDiveState extends ConsumerState<_PhaseDeepDive> {
     }
   }
 
-  String _getDayRange(CyclePhase phase) {
-    switch (phase) {
-      case CyclePhase.menstrual: return '1-5';
-      case CyclePhase.follicular: return '6-13';
-      case CyclePhase.ovulatory: return '14-16';
-      case CyclePhase.earlyLuteal: return '17-22';
-      case CyclePhase.lateLuteal: return '23-28';
-    }
+  String _getDayRange(CyclePhase phase, int cycleLength, int periodLength) {
+    final ranges = PhaseConstants.phaseRanges(cycleLength, periodLength: periodLength);
+    final r = ranges[phase];
+    if (r == null) return 'Cycle adaptive';
+    return r.$1 == r.$2 ? 'Day ${r.$1}' : 'Days ${r.$1}-${r.$2}';
   }
 }
 

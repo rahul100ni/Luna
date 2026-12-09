@@ -152,11 +152,18 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
     if (mounted) setState(() => _loadingApiKey = false);
   }
 
+  static bool _isValidHttpUrl(String raw) {
+    final uri = Uri.tryParse(raw.trim());
+    return uri != null &&
+        (uri.scheme == 'https' || uri.scheme == 'http') &&
+        uri.host.isNotEmpty;
+  }
+
   // ── Open Link in External Browser ────────────────────────────────────────
   Future<void> _openInBrowser(String url) async {
     final trimmed = url.trim();
-    if (trimmed.isEmpty) {
-      _showSnack('No URL provided');
+    if (!_isValidHttpUrl(trimmed)) {
+      _showSnack('Please enter a valid http/https URL');
       return;
     }
     try {
@@ -194,33 +201,51 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
           });
           return;
         }
-        final data = Map<String, dynamic>.from(body as Map);
-        final list = data.entries.map((e) {
-          final v = Map<String, dynamic>.from(e.value as Map);
-          return _VersionEntry(
-            id: e.key,
-            version: v['version'] as String? ?? '',
-            description: v['description'] as String? ?? '',
-            url: v['url'] as String? ?? '',
-            date: v['date'] as String? ?? '',
-          );
-        }).toList();
+        final list = <_VersionEntry>[];
+        void collectEntry(String id, dynamic rawValue) {
+          if (rawValue is! Map) return;
+          final v = Map<String, dynamic>.from(rawValue);
+          final version = v['version']?.toString().trim() ?? '';
+          final url = v['url']?.toString().trim() ?? '';
+          if (version.isEmpty && url.isEmpty) return;
+          list.add(_VersionEntry(
+            id: id,
+            version: version,
+            description: v['description']?.toString() ?? '',
+            url: url,
+            date: v['date']?.toString() ?? '',
+          ));
+        }
 
-        // Sort semantically (e.g., v1.1.24.5 > v1.1.24)
+        if (body is Map) {
+          body.forEach((key, value) => collectEntry(key.toString(), value));
+        } else if (body is List) {
+          for (var i = 0; i < body.length; i++) {
+            collectEntry(i.toString(), body[i]);
+          }
+        } else {
+          setState(() {
+            _error = 'Unexpected server response format';
+            _loading = false;
+          });
+          return;
+        }
+
+        // Sort semantically (e.g., v1.2 > v1.1.24.5 > v1.1.24)
+        final semverRegExp = RegExp(r'v?(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?');
         list.sort((a, b) {
-          final RegExp semverRegExp = RegExp(r'v?(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?');
           final matchA = semverRegExp.firstMatch(a.version);
           final matchB = semverRegExp.firstMatch(b.version);
 
           if (matchA != null && matchB != null) {
             final aMajor = int.parse(matchA.group(1)!);
             final aMinor = int.parse(matchA.group(2)!);
-            final aPatch = int.parse(matchA.group(3)!);
+            final aPatch = matchA.group(3) != null ? int.parse(matchA.group(3)!) : 0;
             final aSub = matchA.group(4) != null ? int.parse(matchA.group(4)!) : 0;
 
             final bMajor = int.parse(matchB.group(1)!);
             final bMinor = int.parse(matchB.group(2)!);
-            final bPatch = int.parse(matchB.group(3)!);
+            final bPatch = matchB.group(3) != null ? int.parse(matchB.group(3)!) : 0;
             final bSub = matchB.group(4) != null ? int.parse(matchB.group(4)!) : 0;
 
             if (aMajor != bMajor) return bMajor.compareTo(aMajor);
@@ -228,6 +253,9 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
             if (aPatch != bPatch) return bPatch.compareTo(aPatch);
             if (aSub != bSub) return bSub.compareTo(aSub);
           }
+          final dtA = DateTime.tryParse(a.date)?.toUtc();
+          final dtB = DateTime.tryParse(b.date)?.toUtc();
+          if (dtA != null && dtB != null) return dtB.compareTo(dtA);
           return b.date.compareTo(a.date);
         });
 
@@ -263,21 +291,28 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
       _showSnack('Version and download URL are required');
       return;
     }
+    if (!_isValidHttpUrl(url)) {
+      _showSnack('Download URL must be a valid http/https URL');
+      return;
+    }
 
     setState(() => _publishing = true);
     try {
-      final id = 'v_${DateTime.now().millisecondsSinceEpoch}';
-      final res = await http.put(
-        Uri.parse('$_dbBase/$id.json'),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({
-          'version': ver,
-          'description': desc,
-          'url': url,
-          'date': DateTime.now().toIso8601String(),
-        }),
-      );
+      final id = 'v_${DateTime.now().toUtc().millisecondsSinceEpoch}';
+      final res = await http
+          .put(
+            Uri.parse('$_dbBase/$id.json'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'version': ver,
+              'description': desc,
+              'url': url,
+              'date': DateTime.now().toUtc().toIso8601String(),
+            }),
+          )
+          .timeout(const Duration(seconds: 10));
 
+      if (!mounted) return;
       if (res.statusCode == 200) {
         _verCtrl.clear();
         _descCtrl.clear();
@@ -298,17 +333,30 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
   // ── Edit version (Admin) ──────────────────────────────────────────────────
   Future<void> _editVersion(
       _VersionEntry entry, String newVer, String newDesc, String newUrl) async {
+    final ver = newVer.trim();
+    final url = newUrl.trim();
+    if (ver.isEmpty || url.isEmpty) {
+      _showSnack('Version and download URL are required');
+      return;
+    }
+    if (!_isValidHttpUrl(url)) {
+      _showSnack('Download URL must be a valid http/https URL');
+      return;
+    }
     try {
-      final res = await http.patch(
-        Uri.parse('$_dbBase/${entry.id}.json'),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({
-          'version': newVer,
-          'description': newDesc,
-          'url': newUrl,
-        }),
-      );
+      final res = await http
+          .patch(
+            Uri.parse('$_dbBase/${entry.id}.json'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'version': ver,
+              'description': newDesc.trim(),
+              'url': url,
+            }),
+          )
+          .timeout(const Duration(seconds: 10));
 
+      if (!mounted) return;
       if (res.statusCode == 200) {
         _showSnack('Version updated ✓');
         await _fetchVersions();
@@ -356,7 +404,10 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
     if (confirm != true) return;
 
     try {
-      final res = await http.delete(Uri.parse('$_dbBase/${entry.id}.json'));
+      final res = await http
+          .delete(Uri.parse('$_dbBase/${entry.id}.json'))
+          .timeout(const Duration(seconds: 10));
+      if (!mounted) return;
       if (res.statusCode == 200) {
         _showSnack('${entry.version} deleted');
         await _fetchVersions();
@@ -370,7 +421,12 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
 
   // ── Download + install APK ────────────────────────────────────────────────
   Future<void> _downloadAndInstall(_VersionEntry ver) async {
-    if (ver.url.isEmpty) return;
+    if (_isDownloading) return;
+    final trimmedUrl = ver.url.trim();
+    if (!_isValidHttpUrl(trimmedUrl)) {
+      _showSnack('Invalid APK download URL');
+      return;
+    }
 
     if (Platform.isAndroid) {
       final status = await Permission.requestInstallPackages.request();
@@ -380,61 +436,96 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
       }
     }
 
+    if (!mounted) return;
     setState(() {
       _isDownloading = true;
       _downloadingId = ver.id;
       _downloadProgress = 0;
     });
 
+    File? file;
+    http.Client? client;
     try {
       final dir = await getTemporaryDirectory();
       final safeName =
           'Luna_${ver.version.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '_')}.apk';
-      final file = File('${dir.path}/$safeName');
-      final request = http.Request('GET', Uri.parse(ver.url));
-      final response = await http.Client().send(request);
+      file = File('${dir.path}/$safeName');
+      client = http.Client();
+      final request = http.Request('GET', Uri.parse(trimmedUrl));
+      final response =
+          await client.send(request).timeout(const Duration(seconds: 20));
 
       if (response.statusCode != 200) {
-        throw Exception('Download returned HTTP ${response.statusCode}. The release asset may still be building or unavailable.');
+        throw Exception(
+            'Download returned HTTP ${response.statusCode}. The release asset may still be building or unavailable.');
       }
 
       final total = response.contentLength ?? 0;
       int received = 0;
 
       final sink = file.openWrite();
-      await response.stream.forEach((chunk) {
-        sink.add(chunk);
-        received += chunk.length;
-        if (total > 0 && mounted) {
-          setState(() => _downloadProgress = received / total);
+      try {
+        await for (final chunk
+            in response.stream.timeout(const Duration(seconds: 30))) {
+          sink.add(chunk);
+          received += chunk.length;
+          if (total > 0 && mounted) {
+            setState(() => _downloadProgress = received / total);
+          }
         }
-      });
-      await sink.close();
+      } finally {
+        await sink.close();
+      }
 
       final fileSize = await file.length();
       if (fileSize < 500000) {
-        if (await file.exists()) {
-          await file.delete();
-        }
-        throw Exception('Downloaded file is incomplete ($fileSize bytes). Please try again.');
+        throw Exception(
+            'Downloaded file is incomplete ($fileSize bytes). Please try again.');
+      }
+
+      // Every Android APK is a ZIP container beginning with 'PK\x03\x04'.
+      final header = await file.openRead(0, 4).fold<List<int>>(
+            <int>[],
+            (acc, chunk) => acc..addAll(chunk),
+          );
+      if (header.length < 4 ||
+          header[0] != 0x50 ||
+          header[1] != 0x4B ||
+          header[2] != 0x03 ||
+          header[3] != 0x04) {
+        throw Exception(
+            'Downloaded file is not a valid Android APK package. Use Browser download instead.');
       }
 
       if (mounted) {
         setState(() {
           _isDownloading = false;
+          _downloadingId = '';
           _downloadProgress = 0;
         });
-        await OpenFilex.open(file.path,
+        final openResult = await OpenFilex.open(file.path,
             type: 'application/vnd.android.package-archive');
+        if (openResult.type != ResultType.done) {
+          _showSnack(
+              'Could not launch installer (${openResult.message}). Try Browser download.');
+        }
       }
     } catch (e) {
+      if (file != null) {
+        try {
+          if (await file.exists()) await file.delete();
+        } catch (_) {}
+      }
       if (mounted) {
         setState(() {
           _isDownloading = false;
+          _downloadingId = '';
           _downloadProgress = 0;
         });
         _showSnack('Download failed: ${e.toString().split('\n').first}');
       }
+    } finally {
+      client?.close();
     }
   }
 
@@ -468,50 +559,53 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
                       size: 18, color: c.onSurface.withValues(alpha: 0.45)),
                   onPressed: widget.onClose,
                 ),
-                const Spacer(),
-                GestureDetector(
-                  onTap: _onTitleTap,
-                  child: Column(children: [
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text('Luna Updates',
-                            style: GoogleFonts.cormorantGaramond(
-                                fontSize: 22,
-                                fontWeight: FontWeight.w700,
-                                color: c.onSurface)),
-                        if (_isAdmin) ...[
-                          const SizedBox(width: 6),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 6, vertical: 2),
-                            decoration: BoxDecoration(
-                              color: Colors.amber.withValues(alpha: 0.2),
-                              borderRadius: BorderRadius.circular(8),
-                              border: Border.all(
-                                  color: Colors.amber.withValues(alpha: 0.4)),
-                            ),
-                            child: Text('ADMIN',
-                                style: GoogleFonts.dmSans(
-                                    fontSize: 9,
-                                    fontWeight: FontWeight.w800,
-                                    color: Colors.amber)),
+                Expanded(
+                  child: GestureDetector(
+                    onTap: _onTitleTap,
+                    child: Column(children: [
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Flexible(
+                            child: Text('Luna Updates',
+                                overflow: TextOverflow.ellipsis,
+                                style: GoogleFonts.cormorantGaramond(
+                                    fontSize: 22,
+                                    fontWeight: FontWeight.w700,
+                                    color: c.onSurface)),
                           ),
+                          if (_isAdmin) ...[
+                            const SizedBox(width: 6),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 6, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: Colors.amber.withValues(alpha: 0.2),
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(
+                                    color: Colors.amber.withValues(alpha: 0.4)),
+                              ),
+                              child: Text('ADMIN',
+                                  style: GoogleFonts.dmSans(
+                                      fontSize: 9,
+                                      fontWeight: FontWeight.w800,
+                                      color: Colors.amber)),
+                            ),
+                          ],
                         ],
-                      ],
-                    ),
-                    Text(
-                        _isAdmin
-                            ? 'Admin console active'
-                            : 'tap a version to install',
-                        style: GoogleFonts.dmSans(
-                            fontSize: 10,
-                            color: _isAdmin
-                                ? Colors.amber.withValues(alpha: 0.7)
-                                : c.onSurface.withValues(alpha: 0.3))),
-                  ]),
+                      ),
+                      Text(
+                          _isAdmin
+                              ? 'Admin console active'
+                              : 'tap a version to install',
+                          style: GoogleFonts.dmSans(
+                              fontSize: 10,
+                              color: _isAdmin
+                                  ? Colors.amber.withValues(alpha: 0.7)
+                                  : c.onSurface.withValues(alpha: 0.3))),
+                    ]),
+                  ),
                 ),
-                const Spacer(),
                 IconButton(
                   icon: Icon(Icons.refresh_rounded,
                       size: 20, color: c.onSurface.withValues(alpha: 0.4)),
@@ -639,14 +733,17 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
                                 size: 18,
                                 color: c.accent),
                             const SizedBox(width: 8),
-                            Text(
-                              _showAddForm
-                                  ? 'Close Add Build Form'
-                                  : '+ Add New Release Build',
-                              style: GoogleFonts.dmSans(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w700,
-                                  color: c.accent),
+                            Flexible(
+                              child: Text(
+                                _showAddForm
+                                    ? 'Close Add Build Form'
+                                    : '+ Add New Release Build',
+                                overflow: TextOverflow.ellipsis,
+                                style: GoogleFonts.dmSans(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w700,
+                                    color: c.accent),
+                              ),
                             ),
                           ],
                         ),
@@ -722,13 +819,16 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
                     const SizedBox(height: 20),
                     Row(
                       children: [
-                        Text('DISTRIBUTED BUILDS',
-                            style: GoogleFonts.dmSans(
-                                fontSize: 10,
-                                fontWeight: FontWeight.w700,
-                                color: c.onSurface.withValues(alpha: 0.35),
-                                letterSpacing: 1.2)),
-                        const Spacer(),
+                        Expanded(
+                          child: Text('DISTRIBUTED BUILDS',
+                              overflow: TextOverflow.ellipsis,
+                              style: GoogleFonts.dmSans(
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w700,
+                                  color: c.onSurface.withValues(alpha: 0.35),
+                                  letterSpacing: 1.2)),
+                        ),
+                        const SizedBox(width: 8),
                         Text('${_versions.length} versions',
                             style: GoogleFonts.dmSans(
                                 fontSize: 11,
@@ -786,11 +886,13 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
                       return Padding(
                         padding: const EdgeInsets.only(bottom: 12),
                         child: _VersionCard(
+                          key: ValueKey(ver.id),
                           ver: ver,
                           colors: c,
                           isAdmin: _isAdmin,
                           isDownloading:
                               _isDownloading && _downloadingId == ver.id,
+                          anyDownloading: _isDownloading,
                           downloadProgress: _downloadingId == ver.id
                               ? _downloadProgress
                               : 0,
@@ -850,15 +952,18 @@ class _AdminTelemetryCard extends StatelessWidget {
             children: [
               const Text('⚡', style: TextStyle(fontSize: 16)),
               const SizedBox(width: 8),
-              Text(
-                'AI Usage & Token Consumption',
-                style: GoogleFonts.cormorantGaramond(
-                  fontSize: 18,
-                  fontWeight: FontWeight.w700,
-                  color: c.onSurface,
+              Expanded(
+                child: Text(
+                  'AI Usage & Token Consumption',
+                  overflow: TextOverflow.ellipsis,
+                  style: GoogleFonts.cormorantGaramond(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w700,
+                    color: c.onSurface,
+                  ),
                 ),
               ),
-              const Spacer(),
+              const SizedBox(width: 8),
               if (loading)
                 const SizedBox(
                     width: 14,
@@ -1017,11 +1122,14 @@ class _AdminApiKeyCard extends StatelessWidget {
             children: [
               const Text('🔑', style: TextStyle(fontSize: 16)),
               const SizedBox(width: 8),
-              Text('Active DeepSeek API Key',
-                  style: GoogleFonts.cormorantGaramond(
-                      fontSize: 18,
-                      fontWeight: FontWeight.w700,
-                      color: c.onSurface)),
+              Expanded(
+                child: Text('Active DeepSeek API Key',
+                    overflow: TextOverflow.ellipsis,
+                    style: GoogleFonts.cormorantGaramond(
+                        fontSize: 18,
+                        fontWeight: FontWeight.w700,
+                        color: c.onSurface)),
+              ),
             ],
           ),
           const SizedBox(height: 4),
@@ -1127,16 +1235,19 @@ class _AdminTestingOverridesCard extends StatelessWidget {
             children: [
               const Text('🧪', style: TextStyle(fontSize: 16)),
               const SizedBox(width: 8),
-              Text(
-                'Device Testing Controls',
-                style: GoogleFonts.cormorantGaramond(
-                  fontSize: 18,
-                  fontWeight: FontWeight.w700,
-                  color: c.onSurface,
+              Expanded(
+                child: Text(
+                  'Device Testing Controls',
+                  overflow: TextOverflow.ellipsis,
+                  style: GoogleFonts.cormorantGaramond(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w700,
+                    color: c.onSurface,
+                  ),
                 ),
               ),
-              const Spacer(),
-              if (isUnlimited)
+              if (isUnlimited) ...[
+                const SizedBox(width: 8),
                 Container(
                   padding:
                       const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
@@ -1155,6 +1266,7 @@ class _AdminTestingOverridesCard extends StatelessWidget {
                     ),
                   ),
                 ),
+              ],
             ],
           ),
           const SizedBox(height: 4),
@@ -1227,6 +1339,7 @@ class _VersionCard extends StatefulWidget {
   final PhaseColors colors;
   final bool isAdmin;
   final bool isDownloading;
+  final bool anyDownloading;
   final double downloadProgress;
   final bool isLatest;
   final VoidCallback onInstall;
@@ -1235,10 +1348,12 @@ class _VersionCard extends StatefulWidget {
   final VoidCallback onDelete;
 
   const _VersionCard({
+    super.key,
     required this.ver,
     required this.colors,
     required this.isAdmin,
     required this.isDownloading,
+    this.anyDownloading = false,
     required this.downloadProgress,
     required this.isLatest,
     required this.onInstall,
@@ -1263,6 +1378,23 @@ class _VersionCardState extends State<_VersionCard> {
     _editVer = TextEditingController(text: widget.ver.version);
     _editDesc = TextEditingController(text: widget.ver.description);
     _editUrl = TextEditingController(text: widget.ver.url);
+  }
+
+  @override
+  void didUpdateWidget(covariant _VersionCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.ver.id != widget.ver.id ||
+        (!_editing &&
+            (oldWidget.ver.version != widget.ver.version ||
+                oldWidget.ver.description != widget.ver.description ||
+                oldWidget.ver.url != widget.ver.url))) {
+      _editVer.text = widget.ver.version;
+      _editDesc.text = widget.ver.description;
+      _editUrl.text = widget.ver.url;
+      if (oldWidget.ver.id != widget.ver.id) {
+        _editing = false;
+      }
+    }
   }
 
   @override
@@ -1382,12 +1514,15 @@ class _VersionCardState extends State<_VersionCard> {
                               color: c.accent,
                               letterSpacing: 1)),
                     ),
-                  Text(widget.ver.version,
-                      style: GoogleFonts.dmSans(
-                          fontSize: 17,
-                          fontWeight: FontWeight.w700,
-                          color: c.onSurface)),
-                  const Spacer(),
+                  Expanded(
+                    child: Text(widget.ver.version,
+                        overflow: TextOverflow.ellipsis,
+                        style: GoogleFonts.dmSans(
+                            fontSize: 17,
+                            fontWeight: FontWeight.w700,
+                            color: c.onSurface)),
+                  ),
+                  const SizedBox(width: 8),
                   if (dateStr.isNotEmpty)
                     Text(dateStr,
                         style: GoogleFonts.dmSans(
@@ -1424,7 +1559,7 @@ class _VersionCardState extends State<_VersionCard> {
                   children: [
                     Expanded(
                       child: GestureDetector(
-                        onTap: widget.isDownloading ? null : widget.onInstall,
+                        onTap: widget.anyDownloading ? null : widget.onInstall,
                         child: AnimatedContainer(
                           duration: const Duration(milliseconds: 200),
                           padding: const EdgeInsets.symmetric(vertical: 13),
@@ -1445,43 +1580,49 @@ class _VersionCardState extends State<_VersionCard> {
                                 : null,
                           ),
                           child: Center(
-                            child: widget.isDownloading
-                                ? Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      SizedBox(
-                                          width: 14,
-                                          height: 14,
-                                          child: CircularProgressIndicator(
-                                              strokeWidth: 2,
-                                              color: c.accent,
-                                              value: widget.downloadProgress > 0
-                                                  ? widget.downloadProgress
-                                                  : null)),
-                                      const SizedBox(width: 10),
-                                      Text(
-                                          widget.downloadProgress > 0
-                                              ? 'Downloading ${(widget.downloadProgress * 100).toStringAsFixed(0)}%'
-                                              : 'Starting...',
-                                          style: GoogleFonts.dmSans(
-                                              fontSize: 13,
-                                              fontWeight: FontWeight.w600,
-                                              color: c.accent)),
-                                    ],
-                                  )
-                                : Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      const Icon(Icons.download_rounded,
-                                          size: 16, color: Colors.white),
-                                      const SizedBox(width: 8),
-                                      Text('Install APK',
-                                          style: GoogleFonts.dmSans(
-                                              fontSize: 13,
-                                              fontWeight: FontWeight.w700,
-                                              color: Colors.white)),
-                                    ],
-                                  ),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 10),
+                              child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: widget.isDownloading
+                                    ? Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          SizedBox(
+                                              width: 14,
+                                              height: 14,
+                                              child: CircularProgressIndicator(
+                                                  strokeWidth: 2,
+                                                  color: c.accent,
+                                                  value: widget.downloadProgress > 0
+                                                      ? widget.downloadProgress
+                                                      : null)),
+                                          const SizedBox(width: 10),
+                                          Text(
+                                              widget.downloadProgress > 0
+                                                  ? 'Downloading ${(widget.downloadProgress * 100).toStringAsFixed(0)}%'
+                                                  : 'Starting...',
+                                              style: GoogleFonts.dmSans(
+                                                  fontSize: 13,
+                                                  fontWeight: FontWeight.w600,
+                                                  color: c.accent)),
+                                        ],
+                                      )
+                                    : Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          const Icon(Icons.download_rounded,
+                                              size: 16, color: Colors.white),
+                                          const SizedBox(width: 8),
+                                          Text('Install APK',
+                                              style: GoogleFonts.dmSans(
+                                                  fontSize: 13,
+                                                  fontWeight: FontWeight.w700,
+                                                  color: Colors.white)),
+                                        ],
+                                      ),
+                              ),
+                            ),
                           ),
                         ),
                       ),

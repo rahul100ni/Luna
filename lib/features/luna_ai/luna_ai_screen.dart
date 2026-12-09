@@ -11,11 +11,13 @@ import 'package:uuid/uuid.dart';
 import '../../core/constants/phase_constants.dart';
 import '../../core/models/log_entry.dart';
 import '../../core/models/luna_memory_entry.dart';
+import '../../core/models/period_entry.dart';
 import '../../core/providers/cycle_provider.dart';
 import '../../core/providers/theme_provider.dart';
 import '../../core/services/cloud_ground_truth_service.dart';
 import '../../core/services/cycle_engine.dart';
 import '../../core/services/deepseek_service.dart';
+import '../../core/services/luna_ai_orchestrator.dart';
 import '../../core/services/period_date_extractor.dart';
 import '../../core/services/storage_service.dart';
 import '../../shared/widgets/bottom_nav.dart';
@@ -30,7 +32,7 @@ String _formatPeriodDate(DateTime d) {
   final now = DateTime.now();
   final today = DateTime(now.year, now.month, now.day);
   final target = DateTime(d.year, d.month, d.day);
-  final diff = today.difference(target).inDays;
+  final diff = today.calendarDaysDifference(target);
   if (diff == 0) return 'today (${_monthName(d.month)} ${d.day})';
   if (diff == 1) return 'yesterday (${_monthName(d.month)} ${d.day})';
   if (diff == 2) return '2 days ago (${_monthName(d.month)} ${d.day})';
@@ -92,7 +94,9 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
   List<String> _dynamicChips = [];
   DateTime? _pendingPeriodDate;
   DateTime? _pendingStopDate;
+  List<AiActionItem> _pendingAiItems = [];
   DateTime? _lastPreviousAnchor;
+  final LunaAiOrchestrator _orchestrator = LunaAiOrchestrator();
   // Midnight-boundary safety: locked at session start, never re-evaluated mid-conversation.
   // Prevents log dates drifting to the next day if user chats across midnight.
   DateTime _sessionDate = DateTime.now();
@@ -152,7 +156,8 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
   Future<void> _checkForTimeBoundExpectations() async {
     if (_chatHistory.isNotEmpty) return; // Don't interrupt existing sessions
     final memories = await StorageService.getMemories(limit: 100);
-    final yesterday = DateTime.now().subtract(const Duration(days: 1));
+    final now = DateTime.now();
+    final yesterday = DateTime(now.year, now.month, now.day).addCalendarDays(-1);
     final expectationMemories = memories.where((m) {
       final sameDay = m.createdAt.year == yesterday.year &&
           m.createdAt.month == yesterday.month &&
@@ -180,14 +185,14 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
           time: DateTime.now(),
         ));
       });
-      _persistChatHistory();
+      _persistChatHistory(markDirty: false);
     }
   }
 
   String _getLastChatSnippet() {
     for (int i = _chatHistory.length - 1; i >= 0; i--) {
       final msg = _chatHistory[i];
-      final text = msg.text.replaceAll(RegExp(r'\[LOG:.*?\]', dotAll: true), '').trim();
+      final text = LunaAiOrchestrator.stripControlTagsFromResponse(msg.text);
       if (text.isNotEmpty) {
         return text;
       }
@@ -284,8 +289,17 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
       }
     } catch (_) {}
 
+    if (!mounted) return;
+
     // 2. Today's logged symptoms / biomarkers
-    final todayEntry = ref.read(todayLogProvider);
+    dynamic todayEntry;
+    dynamic cycleState;
+    try {
+      todayEntry = ref.read(todayLogProvider);
+      cycleState = ref.read(cycleStateProvider);
+    } catch (_) {
+      return;
+    }
     if (todayEntry != null) {
       if (todayEntry.cramps != null && todayEntry.cramps != CrampLevel.none) {
         chips.add('Any relief tips for my cramps?');
@@ -302,34 +316,39 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     }
 
     // 3. Cycle phase context
-    final cycleState = ref.read(cycleStateProvider);
-    final phase = cycleState?.phase ?? CyclePhase.follicular;
-    switch (phase) {
-      case CyclePhase.menstrual:
-        chips.add('What gentle foods are best right now?');
-        chips.add('Comfort stretch ideas for cramps');
-        chips.add('Why is my body so exhausted today?');
-        break;
-      case CyclePhase.follicular:
-        chips.add('Best ways to channel this rising energy');
-        chips.add('What workouts work best in follicular phase?');
-        chips.add('Why does estrogen boost my mood?');
-        break;
-      case CyclePhase.ovulatory:
-        chips.add('Why do I feel so confident today?');
-        chips.add('What are my peak fertile signs right now?');
-        chips.add('Best nutrition for ovulation phase');
-        break;
-      case CyclePhase.earlyLuteal:
-        chips.add('Why am I craving comforting foods?');
-        chips.add('How to keep energy steady in early luteal');
-        chips.add('Tips for focusing on detailed tasks today');
-        break;
-      case CyclePhase.lateLuteal:
-        chips.add('Why am I feeling so sensitive today?');
-        chips.add('Cozy ways to handle PMS emotional dips');
-        chips.add('Is it normal to crave sweets right now?');
-        break;
+    if (cycleState?.isPhaseCalibrating == true) {
+      chips.add('How does Luna learn my rhythm?');
+      chips.add('What patterns should I track while calibrating?');
+      chips.add('How can I support steady energy today?');
+    } else {
+      final phase = cycleState?.phase ?? CyclePhase.follicular;
+      switch (phase) {
+        case CyclePhase.menstrual:
+          chips.add('What gentle foods are best right now?');
+          chips.add('Comfort stretch ideas for cramps');
+          chips.add('Why is my body so exhausted today?');
+          break;
+        case CyclePhase.follicular:
+          chips.add('Best ways to channel this rising energy');
+          chips.add('What workouts work best in follicular phase?');
+          chips.add('Why does estrogen boost my mood?');
+          break;
+        case CyclePhase.ovulatory:
+          chips.add('Why do I feel so confident today?');
+          chips.add('What are my peak fertile signs right now?');
+          chips.add('Best nutrition for ovulation phase');
+          break;
+        case CyclePhase.earlyLuteal:
+          chips.add('Why am I craving comforting foods?');
+          chips.add('How to keep energy steady in early luteal');
+          chips.add('Tips for focusing on detailed tasks today');
+          break;
+        case CyclePhase.lateLuteal:
+          chips.add('Why am I feeling so sensitive today?');
+          chips.add('Cozy ways to handle PMS emotional dips');
+          chips.add('Is it normal to crave sweets right now?');
+          break;
+      }
     }
 
     // 4. Default fallbacks if empty
@@ -355,6 +374,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
       try {
         final messages = raw.map(_ChatMessage.fromMap).toList();
         DateTime? pending;
+        List<AiActionItem> pendingActions = [];
         for (int i = messages.length - 1; i >= 0; i--) {
           if (messages[i].pendingPeriodDate != null &&
               messages[i].periodDateConfirmed == null) {
@@ -362,17 +382,28 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
             break;
           }
         }
+        for (int i = messages.length - 1; i >= 0; i--) {
+          if (messages[i].pendingActions.isNotEmpty &&
+              messages[i].pendingActionsResolved == null) {
+            pendingActions = messages[i].pendingActions;
+            break;
+          }
+        }
         setState(() {
           _chatHistory = messages;
           _pendingPeriodDate = pending;
+          _pendingAiItems = pendingActions;
         });
       } catch (_) {}
     }
   }
 
-  void _persistChatHistory() {
+  void _persistChatHistory({bool? markDirty}) {
+    final hasUserTurn = _chatHistory.any((m) => m.isUser);
     StorageService.saveLastChatSession(
-        _chatHistory.map((m) => m.toMap()).toList());
+      _chatHistory.map((m) => m.toMap()).toList(),
+      markDirty: markDirty ?? hasUserTurn,
+    );
   }
 
   @override
@@ -406,40 +437,78 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
       _response = null;
     });
 
-    // Check if check-in text asserts period start or cycle day
-    final requestedPeriodDate = PeriodDateExtractor.extractDate(userText);
+    // Check if check-in text asserts period start or cycle day (guarded against injections, hypotheticals, 3rd-person, negations, questions)
+    final suppressTextMutation =
+        userText.isNotEmpty && LunaAiOrchestrator.shouldSuppressDirectPeriodMutation(userText);
+    final targetDateResult = PeriodDateExtractor.extractTargetDate(
+      userText,
+      referenceDate: _sessionDate,
+    );
+    final requestedPeriodDate = (targetDateResult.isFuture || suppressTextMutation)
+        ? null
+        : PeriodDateExtractor.extractDate(userText, referenceDate: _sessionDate);
     DateTime? previousAnchorForCheckIn;
+    DateTime? pendingPeriodDateForCheckIn;
     if (requestedPeriodDate != null) {
-      final currentAnchor = ref.read(profileProvider)?.lastPeriodStart;
-      // VISION Pillar Ten: self-verify before acting. If the extracted date is identical
-      // to the current anchor, there is nothing to update. Skip to avoid a phantom confirmation.
-      final isSameAsAnchor = currentAnchor != null &&
-          currentAnchor.year == requestedPeriodDate.year &&
-          currentAnchor.month == requestedPeriodDate.month &&
-          currentAnchor.day == requestedPeriodDate.day;
-      if (!isSameAsAnchor) {
-        final isPrior = currentAnchor != null &&
-            currentAnchor.difference(requestedPeriodDate).inDays >= 14;
-        if (isPrior) {
-          // Historical cycle: record in history without overwriting active cycle anchor
-          await ref.read(periodHistoryProvider.notifier).addPeriodStart(requestedPeriodDate, source: 'checkin');
-        } else {
-          previousAnchorForCheckIn = currentAnchor;
-          await ref.read(periodHistoryProvider.notifier).updatePeriodStart(requestedPeriodDate);
+      final history = ref.read(periodHistoryProvider);
+      final alreadyExists = history.any(
+        (p) => p.startDate.calendarDaysDifference(requestedPeriodDate) == 0,
+      );
+      if (!alreadyExists) {
+        final conflict = CycleEngine.inspectStartCandidate(requestedPeriodDate, history);
+        final resolvedClause = PeriodDateExtractor.resolveClauseDate(
+          userText,
+          referenceDate: _sessionDate,
+        );
+        final explicitContrast = resolvedClause.contrastDate;
+        final isExplicitCmd =
+            PeriodDateExtractor.isDirectCorrectionCommand(userText) ||
+                explicitContrast != null;
 
-          final currentToday = ref.read(todayLogProvider);
-          final now = _sessionDate;
-          final isToday = requestedPeriodDate.year == now.year &&
-              requestedPeriodDate.month == now.month &&
-              requestedPeriodDate.day == now.day;
-          if (!isToday && currentToday?.periodStarted == true) {
-            final updatedToday = currentToday!.copyWith(periodStarted: false);
-            await ref.read(logEntriesProvider.notifier).addEntry(updatedToday);
+        if (!conflict.hasConflict) {
+          previousAnchorForCheckIn = ref.read(profileProvider)?.lastPeriodStart;
+          await ref.read(periodHistoryProvider.notifier).addPeriodStart(
+                requestedPeriodDate,
+                source: 'checkin',
+              );
+        } else {
+          final conflictingEntries = <PeriodEntry>{
+            if (conflict.overlappingPeriod != null) conflict.overlappingPeriod!,
+            if (conflict.nearbyEarlierPeriod != null) conflict.nearbyEarlierPeriod!,
+            if (conflict.nearbyLaterPeriod != null) conflict.nearbyLaterPeriod!,
+          }.toList();
+          final matchedContrast = explicitContrast == null
+              ? null
+              : history
+                  .where((p) => p.startDate.calendarDaysDifference(explicitContrast) == 0)
+                  .firstOrNull;
+          final PeriodEntry? unambiguousTarget = matchedContrast ??
+              (conflictingEntries.length == 1 ? conflictingEntries.single : null);
+
+          if (isExplicitCmd && unambiguousTarget != null) {
+            previousAnchorForCheckIn = unambiguousTarget.startDate;
+            await ref.read(periodHistoryProvider.notifier).updatePeriodStart(
+                  requestedPeriodDate,
+                  oldDate: unambiguousTarget.startDate,
+                );
+            final currentToday = ref.read(todayLogProvider);
+            final now = _sessionDate;
+            final isToday = requestedPeriodDate.year == now.year &&
+                requestedPeriodDate.month == now.month &&
+                requestedPeriodDate.day == now.day;
+            if (!isToday && currentToday?.periodStarted == true) {
+              final updatedToday = currentToday!.copyWith(periodStarted: false);
+              await ref.read(logEntriesProvider.notifier).addEntry(updatedToday);
+            }
+          } else {
+            // VISION Pillar Three & Nine: hold conflicting/ambiguous period shift for explicit user confirmation
+            pendingPeriodDateForCheckIn = requestedPeriodDate;
           }
         }
       }
     }
     _lastPreviousAnchor = previousAnchorForCheckIn;
+    _pendingPeriodDate = pendingPeriodDateForCheckIn;
 
 
     final profile = ref.read(profileProvider);
@@ -452,8 +521,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
       return;
     }
 
-    final hasCycleAnchor =
-        profile.lastPeriodStart != null && cycleState.dayOfCycle > 0;
+    final hasCycleAnchor = cycleState.isAnchored && cycleState.dayOfCycle > 0;
     final allSymptoms =
         {..._selectedSymptoms, ...?todayEntry?.symptoms}.toList();
 
@@ -471,6 +539,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
         symptoms: allSymptoms,
         patternProfile: patternProfile,
         gapAnalysis: gapAnalysis,
+        isPhaseCalibrating: cycleState.isPhaseCalibrating,
       );
     } else {
       response = await DeepSeekService.getMoodResponse(
@@ -484,6 +553,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
         symptoms: allSymptoms,
         patternProfile: patternProfile,
         gapAnalysis: gapAnalysis,
+        isPhaseCalibrating: cycleState.isPhaseCalibrating,
       );
     }
 
@@ -491,12 +561,16 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     // Bug 13 fix: only pass fallbackMood if the user actively changed it
     // from the pre-filled value (or there was no pre-fill at all).
     final userChangedMood = _selectedMood != null && _selectedMood != _prefillMood;
-    final autoLogResult = await _processAutoLog(
-      logMap: response.logMap,
-      userText: userText,
+    final autoLogResult = targetDateResult.isFuture
+        ? null
+        : await _processAutoLog(
+      logMap: suppressTextMutation ? null : response.logMap,
+      userText: suppressTextMutation ? '' : userText,
       fallbackMood: userChangedMood ? _selectedMood : null,
       fallbackSymptoms: _selectedSymptoms.toList(),
       sessionDate: _sessionDate,
+      suppressPeriodStartWrite:
+          pendingPeriodDateForCheckIn != null || requestedPeriodDate != null,
     );
 
     // Store the user message text before we clear for check-in history seeding
@@ -530,6 +604,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
           isUser: false,
           time: DateTime.now(),
           autoLogNote: _lastAutoLogSummary,
+          pendingPeriodDate: _pendingPeriodDate,
           previousPeriodDate: _lastPreviousAnchor,
           memoryId: _lastAutoLogResult?.memoryId,
         ),
@@ -589,6 +664,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
         ),
       );
       _pendingPeriodDate = null;
+      _pendingAiItems = [];
     });
 
     _persistChatHistory();
@@ -667,6 +743,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
         ),
       );
       _pendingPeriodDate = null;
+      _pendingAiItems = [];
     });
 
     _persistChatHistory();
@@ -674,17 +751,6 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
   }
 
   Future<void> _confirmPeriodStop(DateTime stopDate) async {
-    final allEntries = ref.read(logEntriesProvider);
-    final stopEntry = allEntries.where((e) =>
-        e.date.year == stopDate.year &&
-        e.date.month == stopDate.month &&
-        e.date.day == stopDate.day).firstOrNull;
-
-    if (stopEntry != null) {
-      final updated = stopEntry.copyWith(flow: null, periodStarted: false);
-      await ref.read(logEntriesProvider.notifier).addEntry(updated);
-    }
-
     await ref.read(periodHistoryProvider.notifier).recordPeriodStop(stopDate);
 
     final profile = ref.read(profileProvider);
@@ -728,9 +794,6 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     _scrollToBottom();
   }
 
-  /// VISION Pillar Ten: Silently captures message meta-data (length bucket + cycle day)
-  /// as a background memory entry so Luna can observe communication rhythm patterns
-  /// over time. Fire-and-forget -- never awaited, never shown to the user.
   Future<void> _captureMessageMeta(String text) async {
     if (text.trim().isEmpty) return;
     final len = text.trim().length;
@@ -738,14 +801,55 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     final cycleState = ref.read(cycleStateProvider);
     final day = cycleState?.dayOfCycle;
     final label = day != null ? 'Day $day' : 'no-cycle';
-    await StorageService.saveMemory(
-      LunaMemoryEntry(
-        id: LunaMemoryEntry.newId(),
-        category: 'communication_meta',
-        content: '$label: $bucket message ($len chars)',
-        createdAt: DateTime.now(),
-      ),
+    await StorageService.saveCommunicationMeta(
+      dayLabel: label,
+      bucket: bucket,
+      length: len,
+      at: DateTime.now(),
     );
+  }
+
+  Future<void> _resolvePendingActionCard(int msgIndex, {required bool accept}) async {
+    if (msgIndex >= _chatHistory.length) return;
+    final pending = _chatHistory[msgIndex].pendingActions;
+    if (pending.isEmpty) return;
+    final executor = WidgetRefLunaActionExecutor(ref);
+    final report = await _orchestrator.resolvePendingItems(
+      pendingItems: pending,
+      userReply: accept ? 'yes confirm all' : 'cancel keep as is',
+      executor: executor,
+    );
+    if (!mounted) return;
+    final effects = report.appliedEffects;
+    final primaryEffect =
+        effects.where((e) => !e.isPeriodChange && e.memoryId == null).firstOrNull ??
+            effects.firstOrNull;
+    final periodEffect = effects.where((e) => e.isPeriodChange).firstOrNull;
+    final memId = effects.where((e) => e.memoryId != null).firstOrNull?.memoryId;
+    setState(() {
+      _chatHistory[msgIndex] = _chatHistory[msgIndex].copyWith(
+        pendingActionsResolved: accept,
+      );
+      _pendingAiItems = report.pendingItems;
+      final summaryText = report.systemFeedback.isNotEmpty
+          ? report.systemFeedback
+          : (accept ? 'Updated your records as requested 🌙' : 'Understood, I kept your existing records.');
+      _chatHistory.add(_ChatMessage(
+        text: summaryText,
+        isUser: false,
+        time: DateTime.now(),
+        autoLogNote: effects.isNotEmpty
+            ? effects.map((e) => e.summary).toSet().join(' · ')
+            : null,
+        autoLogDate: primaryEffect?.date,
+        autoLogPreviousEntry: primaryEffect?.previousEntry,
+        previousPeriodDate: periodEffect?.previousAnchor,
+        memoryId: memId,
+        pendingActions: report.pendingItems,
+      ));
+    });
+    _persistChatHistory();
+    _scrollToBottom();
   }
 
   Future<void> _sendChatMessage([String? prefilledText]) async {
@@ -762,8 +866,9 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
       _sessionDate = DateTime.now();
     }
     final sessionDate = _sessionDate;
+    final executor = WidgetRefLunaActionExecutor(ref);
 
-    // ── Pending Stop Interception ──────────────────────────────────────────
+    // ── Legacy Pending Stop / Period Confirmation Interception ─────────────
     if (_pendingStopDate != null) {
       if (PeriodDateExtractor.isConfirmation(text)) {
         setState(() {
@@ -782,11 +887,11 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
       }
     }
 
-    // ── Pending Date Confirmation Interception ─────────────────────────────
     if (_pendingPeriodDate != null) {
       final isConfirm = PeriodDateExtractor.isConfirmation(text) ||
           (PeriodDateExtractor.extractCycleDay(text) != null &&
-           PeriodDateExtractor.extractDate(text)?.day == _pendingPeriodDate!.day);
+              PeriodDateExtractor.extractDate(text)?.day ==
+                  _pendingPeriodDate!.day);
       if (isConfirm) {
         setState(() {
           _chatHistory.add(
@@ -804,19 +909,163 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
       }
     }
 
-    // ── Discrepancy Interception (e.g. "it shows day 1 here", "it's still day 1") ──────────
+    // ── Unified Pending Multi-Action Resolution Interception ───────────────
+    if (_pendingAiItems.isNotEmpty) {
+      final remainderText = LunaAiOrchestrator.extractFollowUpRemainder(
+        userReply: text,
+        pendingItems: _pendingAiItems,
+      );
+      final pendingReport = await _orchestrator.resolvePendingItems(
+        pendingItems: _pendingAiItems,
+        userReply: text,
+        executor: executor,
+      );
+      final didCancel = PeriodDateExtractor.isCancellation(text);
+      final didResolve = didCancel ||
+          pendingReport.verifiedItems.isNotEmpty ||
+          pendingReport.items
+              .any((i) => i.executionStatus == AiExecutionStatus.cancelled);
+      if (didResolve) {
+        AiExecutionReport? extraReport;
+        if (remainderText.isNotEmpty) {
+          final extraPlan = await _orchestrator.planTurn(
+            userText: remainderText,
+            referenceDate: sessionDate,
+            executor: executor,
+          );
+          extraReport = await _orchestrator.executePlan(
+            plan: extraPlan,
+            executor: executor,
+          );
+        }
+        final mergedPending = [
+          ...pendingReport.pendingItems,
+          ...?extraReport?.pendingItems,
+        ];
+        final mergedEffects = [
+          ...pendingReport.appliedEffects,
+          ...?extraReport?.appliedEffects,
+        ];
+        final combinedFeedback = [
+          if (pendingReport.systemFeedback.isNotEmpty) pendingReport.systemFeedback,
+          if (extraReport != null && extraReport.systemFeedback.isNotEmpty)
+            extraReport.systemFeedback,
+        ].join('\n');
+
+        setState(() {
+          _chatHistory.add(
+              _ChatMessage(text: text, isUser: true, time: DateTime.now()));
+          for (int i = 0; i < _chatHistory.length; i++) {
+            if (_chatHistory[i].pendingActions.isNotEmpty &&
+                _chatHistory[i].pendingActionsResolved == null) {
+              _chatHistory[i] = _chatHistory[i].copyWith(
+                pendingActionsResolved: pendingReport.verifiedItems.isNotEmpty,
+              );
+            }
+          }
+          _pendingAiItems = mergedPending;
+          _chatLoading = true;
+        });
+        _scrollToBottom();
+
+        final profile = ref.read(profileProvider);
+        final cycleState = ref.read(cycleStateProvider);
+        final todayEntry = ref.read(todayLogProvider);
+        final allVerifiedSummaries = [
+          ...pendingReport.verifiedItems
+              .map((v) => v.verificationSummary)
+              .whereType<String>(),
+          ...?extraReport?.verifiedItems
+              .map((v) => v.verificationSummary)
+              .whereType<String>(),
+        ];
+        String replyText = (didCancel && extraReport == null)
+            ? 'Got it — I kept your existing records just as they are.'
+            : (allVerifiedSummaries.isNotEmpty
+                ? '${allVerifiedSummaries.join('. ')}.'
+                : (extraReport?.plan.readAnswers.join(' ').isNotEmpty == true
+                    ? extraReport!.plan.readAnswers.join(' ')
+                    : 'Updated your records as requested.'));
+        if (profile != null && cycleState != null) {
+          final hasCycleAnchor = cycleState.isAnchored && cycleState.dayOfCycle > 0;
+          final allSymptoms =
+              {..._selectedSymptoms, ...?todayEntry?.symptoms}.toList();
+          final msgs = _chatHistory
+              .map((m) => {
+                    'role': m.isUser ? 'user' : 'assistant',
+                    'content': m.text,
+                  })
+              .toList();
+          if (combinedFeedback.isNotEmpty) {
+            msgs.add({
+              'role': 'system',
+              'content': combinedFeedback,
+            });
+          }
+          final rawReply = await DeepSeekService.getChatMessage(
+            userName: profile.name,
+            hasCycleAnchor: hasCycleAnchor,
+            phase: cycleState.phase,
+            dayOfCycle: cycleState.dayOfCycle,
+            cycleLength: profile.averageCycleLength,
+            mood: _selectedMood ?? todayEntry?.mood,
+            energyLevel: todayEntry?.energyLevel,
+            symptoms: allSymptoms,
+            patternProfile: ref.read(patternProfileProvider),
+            gapAnalysis: ref.read(cycleGapAnalysisProvider),
+            messages: msgs,
+            isPhaseCalibrating: cycleState.isPhaseCalibrating,
+          );
+          final cleaned =
+              LunaAiOrchestrator.stripControlTagsFromResponse(rawReply);
+          if (cleaned.isNotEmpty &&
+              !cleaned.startsWith('I hear you, and your body is giving you clear signals right now.') &&
+              !cleaned.startsWith("I'm right here with you, always. Even while my cloud connection")) {
+            replyText = cleaned;
+          }
+        }
+        final primaryEffect =
+            mergedEffects.where((e) => !e.isPeriodChange && e.memoryId == null).firstOrNull ??
+                mergedEffects.firstOrNull;
+        final periodEffect = mergedEffects.where((e) => e.isPeriodChange).firstOrNull;
+        final memId = mergedEffects.where((e) => e.memoryId != null).firstOrNull?.memoryId;
+        if (!mounted) return;
+        setState(() {
+          _chatHistory.add(_ChatMessage(
+            text: replyText,
+            isUser: false,
+            time: DateTime.now(),
+            autoLogNote: mergedEffects.isNotEmpty
+                ? mergedEffects.map((e) => e.summary).toSet().join(' · ')
+                : null,
+            autoLogDate: primaryEffect?.date,
+            autoLogPreviousEntry: primaryEffect?.previousEntry,
+            previousPeriodDate: periodEffect?.previousAnchor,
+            memoryId: memId,
+            pendingActions: mergedPending,
+          ));
+          _chatLoading = false;
+        });
+        _persistChatHistory();
+        _scrollToBottom();
+        await _updateDynamicChips();
+        return;
+      }
+    }
+
+    // ── Discrepancy Interception (e.g. "it shows day 1 here", "it's still day 1") ──
     if (PeriodDateExtractor.isDiscrepancyReport(text)) {
-      final userMsgs = _chatHistory.where((m) => m.isUser).map((m) => m.text).toList();
-      // First check if target day is in the current message itself (e.g. "it shows day 1 but today is day 4")
+      final userMsgs =
+          _chatHistory.where((m) => m.isUser).map((m) => m.text).toList();
       int? targetDay = PeriodDateExtractor.extractCycleDay(text);
-      // Otherwise find the most recent cycle day mentioned in conversation
       targetDay ??= PeriodDateExtractor.findRecentCycleDay(userMsgs);
 
       if (targetDay != null) {
         final now = DateTime.now();
-        final targetDate = DateTime(now.year, now.month, now.day).subtract(Duration(days: targetDay - 1));
+        final targetDate =
+            DateTime(now.year, now.month, now.day).addCalendarDays(-(targetDay - 1));
         final previousAnchor = ref.read(profileProvider)?.lastPeriodStart;
-        await ref.read(periodHistoryProvider.notifier).updatePeriodStart(targetDate);
+        await executor.updatePeriodStart(targetDate);
 
         final currentToday = ref.read(todayLogProvider);
         final isToday = targetDate.year == now.year &&
@@ -824,14 +1073,16 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
             targetDate.day == now.day;
         if (!isToday && currentToday?.periodStarted == true) {
           final updatedToday = currentToday!.copyWith(periodStarted: false);
-          await ref.read(logEntriesProvider.notifier).addEntry(updatedToday);
+          await executor.saveLogEntry(updatedToday);
         }
 
         final dateStr = _formatPeriodDate(targetDate);
         setState(() {
-          _chatHistory.add(_ChatMessage(text: text, isUser: true, time: DateTime.now()));
+          _chatHistory.add(
+              _ChatMessage(text: text, isUser: true, time: DateTime.now()));
           _chatHistory.add(_ChatMessage(
-            text: 'I see! I have corrected your cycle anchor to $dateStr right now. Your tracker is now showing Day $targetDay · Menstrual 🌸',
+            text:
+                'I see! I have corrected your cycle anchor to $dateStr right now. Your tracker is now showing Day $targetDay · Menstrual 🌸',
             isUser: false,
             time: DateTime.now(),
             previousPeriodDate: previousAnchor,
@@ -842,11 +1093,12 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
         _scrollToBottom();
         return;
       } else {
-        // Discrepancy reported, but no target day found in message or history
         setState(() {
-          _chatHistory.add(_ChatMessage(text: text, isUser: true, time: DateTime.now()));
+          _chatHistory.add(
+              _ChatMessage(text: text, isUser: true, time: DateTime.now()));
           _chatHistory.add(_ChatMessage(
-            text: 'I understand, let\'s get that fixed right now. What day of your cycle or period are you on today? Just tell me (for example, "Day 4" or "started 3 days ago") and I will set it immediately.',
+            text:
+                'I understand, let\'s get that fixed right now. What day of your cycle or period are you on today? Just tell me (for example, "Day 4" or "started 3 days ago") and I will set it immediately.',
             isUser: false,
             time: DateTime.now(),
           ));
@@ -858,119 +1110,27 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
       }
     }
 
-    final targetResult = PeriodDateExtractor.extractTargetDate(text);
-    DateTime? requestedPeriodDate = PeriodDateExtractor.extractDate(text);
-    final cycleDay = PeriodDateExtractor.extractCycleDay(text);
-    final hasPeriodStop = PeriodDateExtractor.hasPeriodStopIntent(text);
-
-    // VISION Pillar Ten: Passive meta-data capture -- completely silent background write.
-    // Track message length bucket and cycle day so Luna can notice communication
-    // rhythm patterns over time (e.g. brief on Day 2, expressive on Day 7).
-    // Awaited to guarantee write commits to SQLite before any process termination.
+    // VISION Pillar Ten: Passive single-row daily communication telemetry.
+    // Never consumes real companion memory slots.
     await _captureMessageMeta(text);
 
-    final currentAnchor = ref.read(profileProvider)?.lastPeriodStart;
-
-    // VISION Pillar Ten / Bug 1 fix: Self-verify before acting.
-    // If the date the user mentioned is ALREADY the current cycle anchor, there is nothing
-    // to update and NO confirmation card should appear. Suppress entirely.
-    if (requestedPeriodDate != null && currentAnchor != null) {
-      final isSameAsAnchor =
-          currentAnchor.year == requestedPeriodDate.year &&
-          currentAnchor.month == requestedPeriodDate.month &&
-          currentAnchor.day == requestedPeriodDate.day;
-      if (isSameAsAnchor) {
-        requestedPeriodDate = null; // nothing to change, no card needed
-      }
-    }
-
-    // Historical anchor detection (Bug 1 fix):
-    // If the date is >= 14 days before currentAnchor, it's a PRIOR cycle in history,
-    // NOT an edit or replacement of the current active cycle.
-    final isPriorHistoricalCycle = requestedPeriodDate != null &&
-        currentAnchor != null &&
-        currentAnchor.difference(requestedPeriodDate).inDays >= 14;
-
-    final hasOverlappingAnchor = requestedPeriodDate != null &&
-        currentAnchor != null &&
-        !isPriorHistoricalCycle &&
-        (currentAnchor.difference(requestedPeriodDate).inDays.abs() < 14) &&
-        (currentAnchor.year != requestedPeriodDate.year ||
-         currentAnchor.month != requestedPeriodDate.month ||
-         currentAnchor.day != requestedPeriodDate.day);
-
-    // isDirectCommand fires ONLY when the user explicitly issued a correction command,
-    // OR this is first-time setup (no existing anchor at all).
-    // CRITICAL: !hasOverlappingAnchor was removed -- it allowed AI-hallucinated dates in
-    // [LOG:...] tags to silently update the anchor even when the user said nothing about dates.
-    final isDirectCommand = requestedPeriodDate != null &&
-        !isPriorHistoricalCycle &&
-        (PeriodDateExtractor.isDirectCorrectionCommand(text) || currentAnchor == null);
-
-    DateTime? previousAnchorForCommand;
-    if (isPriorHistoricalCycle) {
-      // Historical cycle: record in history without overwriting active cycle anchor
-      await ref.read(periodHistoryProvider.notifier).addPeriodStart(requestedPeriodDate, source: 'ai');
-      _pendingPeriodDate = null;
-    } else if (isDirectCommand) {
-      previousAnchorForCommand = currentAnchor;
-      // Direct explicit user command or no conflicting anchor: apply update immediately
-      await ref.read(periodHistoryProvider.notifier).updatePeriodStart(requestedPeriodDate);
-
-
-      final currentToday = ref.read(todayLogProvider);
-      final now = sessionDate;
-      final isToday = requestedPeriodDate.year == now.year &&
-          requestedPeriodDate.month == now.month &&
-          requestedPeriodDate.day == now.day;
-      if (!isToday && currentToday?.periodStarted == true) {
-        final updatedToday = currentToday!.copyWith(periodStarted: false);
-        await ref.read(logEntriesProvider.notifier).addEntry(updatedToday);
-      }
-      _pendingPeriodDate = null;
-    }
-
-
-    if (targetResult.isFuture) {
-      // Save expectation in companion memory so Luna can check in tomorrow!
-      await StorageService.saveMemory(
-        LunaMemoryEntry(
-          id: LunaMemoryEntry.newId(),
-          category: 'body_pattern',
-          content: 'Expected to experience: ${text.trim()}',
-          createdAt: sessionDate,
-        ),
-      );
-      // Immediately sync explicit memories to cloud (user's data, not meta)
-      unawaited(CloudGroundTruthService.syncAll());
-    }
-
-    if (hasPeriodStop) {
-      final stopDate = targetResult.date;
-      final allEntries = ref.read(logEntriesProvider);
-      final stopEntry = allEntries.where((e) =>
-          e.date.year == stopDate.year &&
-          e.date.month == stopDate.month &&
-          e.date.day == stopDate.day).firstOrNull;
-
-      final hadHeavyOrMediumFlow = stopEntry?.flow == FlowLevel.heavy || stopEntry?.flow == FlowLevel.medium;
-      if (hadHeavyOrMediumFlow && !PeriodDateExtractor.isConfirmation(text)) {
-        _pendingStopDate = stopDate;
-      } else {
-        if (stopEntry != null) {
-          final updated = stopEntry.copyWith(flow: null, periodStarted: false);
-          await ref.read(logEntriesProvider.notifier).addEntry(updated);
-        }
-        await ref.read(periodHistoryProvider.notifier).recordPeriodStop(stopDate);
-      }
-    }
-
     setState(() {
-      _chatHistory.add(
-          _ChatMessage(text: text, isUser: true, time: DateTime.now()));
+      _chatHistory
+          .add(_ChatMessage(text: text, isUser: true, time: DateTime.now()));
       _chatLoading = true;
     });
     _scrollToBottom();
+
+    // Stage A: Deterministic multi-intent, multi-date planning & verified execution.
+    final prePlan = await _orchestrator.planTurn(
+      userText: text,
+      referenceDate: sessionDate,
+      executor: executor,
+    );
+    final preReport = await _orchestrator.executePlan(
+      plan: prePlan,
+      executor: executor,
+    );
 
     final profile = ref.read(profileProvider);
     final cycleState = ref.read(cycleStateProvider);
@@ -978,12 +1138,11 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     final patternProfile = ref.read(patternProfileProvider);
     final gapAnalysis = ref.read(cycleGapAnalysisProvider);
     if (profile == null || cycleState == null) {
-      setState(() => _chatLoading = false);
+      if (mounted) setState(() => _chatLoading = false);
       return;
     }
 
-    final hasCycleAnchor =
-        profile.lastPeriodStart != null && cycleState.dayOfCycle > 0;
+    final hasCycleAnchor = cycleState.isAnchored && cycleState.dayOfCycle > 0;
     final allSymptoms =
         {..._selectedSymptoms, ...?todayEntry?.symptoms}.toList();
 
@@ -994,65 +1153,11 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
             })
         .toList();
 
-    if (isPriorHistoricalCycle) {
-      final dateStr = _formatPeriodDate(requestedPeriodDate);
-      final currStr = _formatPeriodDate(currentAnchor);
+    if (preReport.systemFeedback.isNotEmpty) {
       conversationMessages.add({
         'role': 'system',
-        'content':
-            'SYSTEM INSTRUCTION: The user mentioned a prior period date ($dateStr). This is a historical cycle anchor preceding her current cycle which started on $currStr (Day ${cycleState.dayOfCycle}). Her current cycle remains anchored on Day ${cycleState.dayOfCycle} ($currStr). Reassure her that her previous cycle start on $dateStr is recorded in her history, and confirm her current cycle is still on Day ${cycleState.dayOfCycle}. DO NOT claim she is on Day 42 or off-cycle!',
+        'content': preReport.systemFeedback,
       });
-    } else if (isDirectCommand) {
-      final dateStr = _formatPeriodDate(requestedPeriodDate);
-      conversationMessages.add({
-        'role': 'system',
-        'content':
-            'SYSTEM CONFIRMATION: The app has already directly updated her cycle start date to $dateStr. Her cycle is now aligned to Day ${cycleState.dayOfCycle} · Menstrual. The app UI currently displays Day ${cycleState.dayOfCycle}. Acknowledge this with sisterly warmth and reassure her that her cycle is aligned.',
-      });
-    } else if (hasOverlappingAnchor) {
-      final dateStr = _formatPeriodDate(requestedPeriodDate);
-      final currStr = _formatPeriodDate(currentAnchor);
-      conversationMessages.add({
-        'role': 'system',
-        'content':
-            'SYSTEM INSTRUCTION: The user mentioned her period started on $dateStr${cycleDay != null ? ' (Day $cycleDay)' : ''}, which shifts her cycle start from $currStr (Day ${cycleState.dayOfCycle}) to $dateStr. To ensure no data is lost or overwritten by mistake, warmly invite her to confirm the update using the interactive confirmation card below. DO NOT claim that you have already updated her start date!',
-      });
-    }
-
-    if (targetResult.isFuture) {
-      conversationMessages.add({
-        'role': 'system',
-        'content':
-            'SYSTEM INSTRUCTION: The user mentioned a future date (${targetResult.futureSummary ?? 'in the future'}). Luna strictly cannot log future dates. Playfully, warmly and gently explain that you can\'t see the future yet, but reassure her you have remembered her prediction so you can check in on her then! DO NOT output any [LOG:...] tag.',
-      });
-    }
-
-    if (hasPeriodStop) {
-      final stopDate = targetResult.date;
-      final allEntries = ref.read(logEntriesProvider);
-      final stopEntry = allEntries.where((e) =>
-          e.date.year == stopDate.year &&
-          e.date.month == stopDate.month &&
-          e.date.day == stopDate.day).firstOrNull;
-      final hadHeavyOrMediumFlow = stopEntry?.flow == FlowLevel.heavy || stopEntry?.flow == FlowLevel.medium;
-      if (hadHeavyOrMediumFlow && !PeriodDateExtractor.isConfirmation(text)) {
-        conversationMessages.add({
-          'role': 'system',
-          'content':
-              'CONTEXT NOTE: She previously logged ${stopEntry!.flow!.name} flow for today. She is now saying her period has stopped. You noticed this discrepancy naturally, the way a close friend paying attention would. Ask her warmly and briefly -- just one sentence -- whether her flow has fully stopped now, so you can keep her record accurate. Do NOT frame this as a system alert or a clinical correction. Keep it in the flow of conversation.',
-        });
-      } else {
-        final anchor = CycleEngine.findCycleStart(stopDate, profile, ref.read(periodHistoryProvider));
-        int? durationDays;
-        if (anchor != null) {
-          durationDays = stopDate.calendarDaysDifference(anchor) + 1;
-        }
-        conversationMessages.add({
-          'role': 'system',
-          'content':
-              'SYSTEM CONFIRMATION: The app has recorded that bleeding ended on ${_formatPeriodDate(stopDate)}${durationDays != null ? ' (duration: $durationDays days)' : ''}. ${durationDays != null && durationDays <= 3 ? 'This 3-day bleed is shorter than her typical rhythm. Acknowledge this variation with biological warmth (stress, lower estrogen peak, or lighter cycle).' : 'Acknowledge this with sisterly warmth.'}',
-        });
-      }
     }
 
     final response = await DeepSeekService.getChatMessage(
@@ -1067,128 +1172,97 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
       patternProfile: patternProfile,
       gapAnalysis: gapAnalysis,
       messages: conversationMessages,
+      isPhaseCalibrating: cycleState.isPhaseCalibrating,
     );
 
-    // Extract [LOG:... if present in chat response
-    String cleanResponse = response;
-    String? rawLog;
-    final logStartIdx = response.indexOf('[LOG:');
-    if (logStartIdx != -1) {
-      cleanResponse = response.substring(0, logStartIdx).trim();
-      rawLog = response.substring(logStartIdx + 5).trim();
-    }
-
-    // Process auto-log with multi-layer parsing (JSON + regex + userText heuristics)
-    final autoLogResult = await _processAutoLog(
-      rawAiLog: rawLog,
+    // Stage B: Safely corroborate & apply non-conflicting LLM-only supplements (e.g. Hinglish).
+    final llmActions = LunaAiOrchestrator.parseStructuredLlmTag(response);
+    var cleanResponse =
+        LunaAiOrchestrator.stripControlTagsFromResponse(response);
+    final postReport = await _orchestrator.mergeAndExecuteLlmSupplement(
       userText: text,
-      hasSpecificDateRequest: requestedPeriodDate != null,
-      sessionDate: sessionDate,
+      referenceDate: sessionDate,
+      llmActions: llmActions,
+      priorReport: preReport,
+      executor: executor,
     );
 
-    // Also check if DeepSeek provided periodStartDate or cycleDay in its structured output
-    if (requestedPeriodDate == null && rawLog != null) {
-      try {
-        final logEnd = rawLog.indexOf(']');
-        final jsonStr = logEnd != -1 ? rawLog.substring(0, logEnd) : rawLog;
-        final map = jsonDecode(jsonStr) as Map<String, dynamic>?;
-        if (map != null) {
-          if (map['periodStartDate'] != null) {
-            final parsed = DateTime.tryParse(map['periodStartDate'] as String);
-            if (parsed != null) {
-              requestedPeriodDate = parsed;
-            }
-          } else if (map['cycleDay'] != null) {
-            final cd = map['cycleDay'] as int?;
-            if (cd != null && cd >= 1 && cd <= 60) {
-              final now = sessionDate;
-              requestedPeriodDate = DateTime(now.year, now.month, now.day).subtract(Duration(days: cd - 1));
-            }
-          }
-        }
-      } catch (_) {}
-    }
+    final allEffects = <AiAppliedLogEffect>[
+      ...preReport.appliedEffects,
+      ...?postReport?.appliedEffects,
+    ];
+    final allPending = <AiActionItem>[
+      ...preReport.pendingItems,
+      ...?postReport?.pendingItems,
+    ];
 
-    // Safety clean: strip any dangling [LOG:... or trailing brackets from text.
-    // Use dotAll + non-greedy to handle multi-line or nested-bracket LOG tags (Bug 4 fix).
-    cleanResponse = cleanResponse.replaceAll(
-        RegExp(r'\s*\[LOG:.*?(?:\]|$)', dotAll: true), '').trim();
-    cleanResponse = cleanResponse.replaceAll(RegExp(r'\]+$'), '').trim();
-
-    // Anchor equality guard on AI-extracted period date (same as manual message guard above)
-    if (requestedPeriodDate != null && currentAnchor != null) {
-      final isSameAsAnchor =
-          currentAnchor.year == requestedPeriodDate.year &&
-          currentAnchor.month == requestedPeriodDate.month &&
-          currentAnchor.day == requestedPeriodDate.day;
-      if (isSameAsAnchor) {
-        requestedPeriodDate = null;
+    final isGenericFallback = cleanResponse.isEmpty ||
+        cleanResponse.startsWith('I hear you, and your body is giving you clear signals right now.') ||
+        cleanResponse.startsWith("I'm right here with you, always. Even while my cloud connection");
+    if (isGenericFallback &&
+        (prePlan.readAnswers.isNotEmpty ||
+            allEffects.isNotEmpty ||
+            allPending.isNotEmpty ||
+            preReport.rejectedItems.isNotEmpty)) {
+      final parts = <String>[
+        if (prePlan.readAnswers.isNotEmpty) prePlan.readAnswers.join(' '),
+        if (allEffects.isNotEmpty)
+          'Got it — I saved: ${allEffects.map((e) => e.summary).toSet().join('; ')}.',
+        if (preReport.rejectedItems.isNotEmpty)
+          preReport.rejectedItems
+              .map((r) => r.failureReason)
+              .whereType<String>()
+              .join(' '),
+      ];
+      if (parts.isNotEmpty) {
+        cleanResponse = parts.join('\n\n').trim();
       }
     }
-
-    // Historical cycle detection (Bug 1 fix):
-    // If the date is >= 14 days before currentAnchor, it's a PRIOR cycle in history,
-    // NOT an edit or replacement of the current active cycle.
-    final isAiDatePrior = requestedPeriodDate != null &&
-        currentAnchor != null &&
-        currentAnchor.difference(requestedPeriodDate).inDays >= 14;
-    final isPrior = isPriorHistoricalCycle || isAiDatePrior;
-
-    if (isPrior && requestedPeriodDate != null) {
-      await ref.read(periodHistoryProvider.notifier).addPeriodStart(requestedPeriodDate, source: 'ai');
-      _pendingPeriodDate = null;
-      requestedPeriodDate = null; // Do not show confirmation card for prior cycles!
+    if (allPending.isNotEmpty && !cleanResponse.contains('?') &&
+        prePlan.clarificationPrompts.isNotEmpty) {
+      cleanResponse =
+          '$cleanResponse\n\n${prePlan.clarificationPrompts.join(' ')}'.trim();
     }
 
-    if (requestedPeriodDate != null) {
-      final dateStr = _formatPeriodDate(requestedPeriodDate);
-      if (isDirectCommand) {
-        // Clear any older pending confirmation cards
-        for (int i = 0; i < _chatHistory.length; i++) {
-          if (_chatHistory[i].pendingPeriodDate != null &&
-              _chatHistory[i].periodDateConfirmed == null) {
-            _chatHistory[i] =
-                _chatHistory[i].copyWith(periodDateConfirmed: false);
-          }
-        }
-        _pendingPeriodDate = null;
-      } else {
-        // Supersede any older pending confirmation cards in history
-        for (int i = 0; i < _chatHistory.length; i++) {
-          if (_chatHistory[i].pendingPeriodDate != null &&
-              _chatHistory[i].periodDateConfirmed == null) {
-            _chatHistory[i] =
-                _chatHistory[i].copyWith(periodDateConfirmed: false);
-          }
-        }
-        _pendingPeriodDate = requestedPeriodDate;
-        final lower = cleanResponse.toLowerCase();
-        if (!lower.contains('?') && !lower.contains(dateStr.toLowerCase())) {
-          cleanResponse += cycleDay != null
-              ? '\n\nIf today is your day $cycleDay, that places your period start at $dateStr. Please confirm below if you would like me to update your cycle anchor to $dateStr.'
-              : '\n\nPlease confirm below if you would like me to update your period start date to $dateStr.';
+    if (allPending.isNotEmpty) {
+      for (int i = 0; i < _chatHistory.length; i++) {
+        if (_chatHistory[i].pendingActions.isNotEmpty &&
+            _chatHistory[i].pendingActionsResolved == null) {
+          _chatHistory[i] =
+              _chatHistory[i].copyWith(pendingActionsResolved: false);
         }
       }
+      _pendingAiItems = allPending;
     }
 
+    final primaryLogEffect =
+        allEffects.where((e) => !e.isPeriodChange && e.memoryId == null).firstOrNull ??
+            allEffects.firstOrNull;
+    final memId =
+        allEffects.where((e) => e.memoryId != null).firstOrNull?.memoryId;
+    final periodEffect =
+        allEffects.where((e) => e.isPeriodChange).firstOrNull;
+    final noteSummary = allEffects.isEmpty
+        ? null
+        : allEffects.map((e) => e.summary).toSet().join(' · ');
+
+    if (!mounted) return;
     setState(() {
       _chatHistory.add(
         _ChatMessage(
           text: cleanResponse,
           isUser: false,
           time: DateTime.now(),
-          autoLogNote: autoLogResult?.summary,
-          autoLogDate: autoLogResult?.date,
-          autoLogPreviousEntry: autoLogResult?.previousEntry,
-          pendingPeriodDate: requestedPeriodDate,
-          periodDateConfirmed: isDirectCommand ? true : null,
-          previousPeriodDate: isDirectCommand ? previousAnchorForCommand : null,
-          memoryId: autoLogResult?.memoryId,
+          autoLogNote: noteSummary,
+          autoLogDate: primaryLogEffect?.date,
+          autoLogPreviousEntry: primaryLogEffect?.previousEntry,
+          previousPeriodDate: periodEffect?.previousAnchor,
+          memoryId: memId,
+          pendingActions: allPending,
         ),
       );
       _chatLoading = false;
     });
-    // Persist after each new Luna response
     _persistChatHistory();
     _scrollToBottom();
     await _updateDynamicChips();
@@ -1259,28 +1333,8 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     return null;
   }
 
-  /// Returns true if the user explicitly attributes symptoms to a specific past date.
-  /// e.g. "on that day I had cramps", "back then I was feeling nauseous", "on August 20 I felt terrible".
-  /// This is used by the Ghost Symptom Guard to prevent copying today's biomarkers onto historical anchor dates.
-  bool _hasExplicitSymptomAttributionForDate(String text) {
-    final lower = text.toLowerCase();
-    // Explicit "on that day" / "back then" / "at that time" patterns
-    if (lower.contains('on that day') ||
-        lower.contains('that day i') ||
-        lower.contains('back then i') ||
-        lower.contains('at that time i') ||
-        lower.contains('on that date')) {
-      return true;
-    }
-    // Patterns like "on August 20 I had/felt/was"
-    if (RegExp(
-      r'\b(on|back)\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w*\s+\d+\s+(i\s+had|i\s+was|i\s+felt|i\s+got|i\s+experienced)',
-      caseSensitive: false,
-    ).hasMatch(lower)) {
-      return true;
-    }
-    return false;
-  }
+  bool _hasExplicitSymptomAttributionForDate(String text) =>
+      PeriodDateExtractor.hasExplicitSymptomAttributionForDate(text);
 
   bool _isSymptomCorroborated(String symptom, String lowerText) {
     final sLower = symptom.toLowerCase().trim();
@@ -1344,6 +1398,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     List<String>? fallbackSymptoms,
     bool hasSpecificDateRequest = false,
     DateTime? sessionDate,
+    bool suppressPeriodStartWrite = false,
   }) async {
     // AI-emitted provenance (language-agnostic, from DeepSeek structured output)
     bool? aiEmittedPeriodStarted;
@@ -1622,15 +1677,25 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     // 3. Intelligent Heuristic Scanner on userText (English-only -- for corroboration only)
     // Results go into heuristic* variables. Corroboration guard ONLY nullifies heuristic values.
     // AI-emitted values are NEVER nullified here.
-    if (userText.trim().isNotEmpty) {
-      final lower = userText.toLowerCase();
+    if (userText.trim().isNotEmpty &&
+        !LunaAiOrchestrator.shouldSuppressDirectPeriodMutation(userText)) {
+      final lower = userText
+          .toLowerCase()
+          .replaceAll(
+            RegExp(
+              r'\b(?:no|without|don\x27?t\s+have|not\s+having|not\s+feeling)\s+(?:any\s+|more\s+)?(?:cramps?|cramping|bleeding|flow|spotting|headaches?|migraines?|nausea|bloating|fatigue|tired|exhausted|anxious|irritable|backache|dizziness|acne|insomnia)\b',
+            ),
+            ' ',
+          );
 
-      // Flow scanner (heuristic)
+      // Flow scanner (heuristic) -- map spotting (e.g. "light spotting", "spotting") cleanly before light flow
       if (RegExp(r'\b(high\s+flow|heavy\s+flow|heavy\s+bleeding)\b').hasMatch(lower)) {
         heuristicFlow = FlowLevel.heavy;
       } else if (RegExp(r'\b(medium\s+flow|moderate\s+flow)\b').hasMatch(lower)) {
         heuristicFlow = FlowLevel.medium;
-      } else if (RegExp(r'\b(light\s+flow|spotting)\b').hasMatch(lower)) {
+      } else if (RegExp(r'\bspotting\b').hasMatch(lower)) {
+        heuristicFlow = FlowLevel.spotting;
+      } else if (RegExp(r'\b(light\s+flow)\b').hasMatch(lower)) {
         heuristicFlow = FlowLevel.light;
       }
 
@@ -1748,7 +1813,10 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     }
 
     // Resolve target date from text or AI output
-    final targetResult = PeriodDateExtractor.extractTargetDate(userText);
+    final targetResult = PeriodDateExtractor.extractTargetDate(
+      userText,
+      referenceDate: sessionDate,
+    );
     if (targetResult.isFuture) {
       // Future dates are stored in companion memory, NEVER logged to database.
       return null;
@@ -1828,27 +1896,29 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     }
 
     // If the log is for a past date, or user specified a specific period date,
-    // do NOT anchor period start to TODAY.
+    // or check-in held a conflicting shift for confirmation, NEVER auto-anchor periodStarted!
     bool? resolvedPeriodStarted = detectedPeriodStarted;
     FlowLevel? resolvedFlow = detectedFlow;
+    if (suppressPeriodStartWrite) {
+      resolvedPeriodStarted = false;
+    } else if (resolvedPeriodStarted == true) {
+      final history = ref.read(periodHistoryProvider);
+      final alreadyStart = history.any(
+        (p) => p.startDate.calendarDaysDifference(targetDate) == 0,
+      );
+      if (!alreadyStart &&
+          CycleEngine.inspectStartCandidate(targetDate, history).hasConflict) {
+        resolvedPeriodStarted = false;
+      }
+    }
     if (!isToday || hasSpecificDateRequest) {
       if (isToday) {
         resolvedPeriodStarted = false;
         resolvedFlow = null;
       }
-    } else if (resolvedFlow != null) {
-      // Menstrual flow strictly implies period has started (for today only)
-      resolvedPeriodStarted = true;
     }
 
-    // 5. Execute period start anchor if detected
-    if (resolvedPeriodStarted == true && !hasSpecificDateRequest) {
-      if (isToday) {
-        await ref.read(periodHistoryProvider.notifier).addPeriodStart(now, source: 'ai');
-      } else {
-        await ref.read(periodHistoryProvider.notifier).updatePeriodStart(targetDate);
-      }
-    }
+    // The dated log and its explicit start are committed together by addEntry.
 
     // 6. Persist memory if captured
     String? savedMemoryId;
@@ -2143,9 +2213,13 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
                             ),
                             const SizedBox(height: 6),
                             Text(
-                              (cycleState != null && profile?.lastPeriodStart != null && cycleState.dayOfCycle > 0)
-                                  ? 'Day ${cycleState.dayOfCycle} · ${cycleState.phaseInfo.name} · ${cycleState.phaseInfo.tagline}'
-                                  : 'Cycle Blueprint Active · ${profile?.averageCycleLength ?? 28}-day model',
+                              (cycleState != null && cycleState.isAnchored && cycleState.dayOfCycle > 0)
+                                  ? (cycleState.isPhaseCalibrating
+                                      ? 'Day ${cycleState.dayOfCycle} · Calibrating Rhythm · Learning your baseline'
+                                      : 'Day ${cycleState.dayOfCycle} · ${cycleState.phaseInfo.name} · ${cycleState.phaseInfo.tagline}')
+                                  : (StorageService.isCycleLengthUnknown()
+                                      ? 'Cycle Blueprint Pending · Log your period start to begin'
+                                      : 'Cycle Blueprint Active · ${profile?.averageCycleLength ?? 28}-day model'),
                               textAlign: TextAlign.center,
                               style: GoogleFonts.dmSans(
                                   fontSize: 13, color: colors.onSurface.withValues(alpha: 0.5), height: 1.5),
@@ -2167,12 +2241,16 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
                                   children: [
                                     const Text('🧠', style: TextStyle(fontSize: 12)),
                                     const SizedBox(width: 6),
-                                    Text(
-                                      'Neural Memory Active · ${patternProfile.totalLogsAnalyzed} check-ins',
-                                      style: GoogleFonts.dmSans(
-                                        fontSize: 11,
-                                        fontWeight: FontWeight.w600,
-                                        color: colors.accent,
+                                    Flexible(
+                                      child: Text(
+                                        'Neural Memory Active · ${patternProfile.totalLogsAnalyzed} check-ins',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: GoogleFonts.dmSans(
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w600,
+                                          color: colors.accent,
+                                        ),
                                       ),
                                     ),
                                   ],
@@ -2225,16 +2303,20 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
                                       crossAxisAlignment: CrossAxisAlignment.start,
                                       children: [
                                         Row(
-                                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
                                           children: [
-                                            Text(
-                                              'Previous conversation',
-                                              style: GoogleFonts.dmSans(
-                                                fontSize: 12,
-                                                fontWeight: FontWeight.w600,
-                                                color: colors.accent,
+                                            Expanded(
+                                              child: Text(
+                                                'Previous conversation',
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: GoogleFonts.dmSans(
+                                                  fontSize: 12,
+                                                  fontWeight: FontWeight.w600,
+                                                  color: colors.accent,
+                                                ),
                                               ),
                                             ),
+                                            const SizedBox(width: 8),
                                             Text(
                                               'Jump back in ->',
                                               style: GoogleFonts.dmSans(
@@ -2572,9 +2654,13 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
                                 Row(children: [
                                   Icon(Icons.science_outlined, size: 16, color: colors.accent),
                                   const SizedBox(width: 10),
-                                  Text('What\'s happening in your body',
-                                      style: GoogleFonts.dmSans(fontSize: 13, fontWeight: FontWeight.w600, color: colors.accent)),
-                                  const Spacer(),
+                                  Expanded(
+                                    child: Text('What\'s happening in your body',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: GoogleFonts.dmSans(fontSize: 13, fontWeight: FontWeight.w600, color: colors.accent)),
+                                  ),
+                                  const SizedBox(width: 8),
                                   Icon(_showScienceCard ? Icons.keyboard_arrow_up : Icons.keyboard_arrow_down,
                                       color: colors.onSurface.withValues(alpha: 0.3), size: 18),
                                 ]),
@@ -2596,8 +2682,12 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
                               Row(children: [
                                 Icon(Icons.favorite_outline, size: 14, color: colors.accent),
                                 const SizedBox(width: 8),
-                                Text('What can actually help right now',
-                                    style: GoogleFonts.dmSans(fontSize: 13, fontWeight: FontWeight.w600, color: colors.accent)),
+                                Expanded(
+                                  child: Text('What can actually help right now',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: GoogleFonts.dmSans(fontSize: 13, fontWeight: FontWeight.w600, color: colors.accent)),
+                                ),
                               ]),
                               const SizedBox(height: 14),
                               ..._response!.actions.map((action) => Padding(
@@ -2655,9 +2745,13 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
                                     child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
                                       const Text('💬', style: TextStyle(fontSize: 16)),
                                       const SizedBox(width: 8),
-                                      Text('Keep talking',
-                                          style: GoogleFonts.dmSans(
-                                              fontSize: 13, fontWeight: FontWeight.w600, color: Colors.white)),
+                                      Flexible(
+                                        child: Text('Keep talking',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: GoogleFonts.dmSans(
+                                                fontSize: 13, fontWeight: FontWeight.w600, color: Colors.white)),
+                                      ),
                                     ]),
                                   ),
                                 ),
@@ -2686,9 +2780,13 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
                                     child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
                                       const Text('🔄', style: TextStyle(fontSize: 14)),
                                       const SizedBox(width: 8),
-                                      Text('Check in again',
-                                          style: GoogleFonts.dmSans(
-                                              fontSize: 13, color: colors.onSurface.withValues(alpha: 0.55))),
+                                      Flexible(
+                                        child: Text('Check in again',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: GoogleFonts.dmSans(
+                                                fontSize: 13, color: colors.onSurface.withValues(alpha: 0.55))),
+                                      ),
                                     ]),
                                   ),
                                 ),
@@ -2771,28 +2869,45 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
                         },
                       ),
                       const SizedBox(width: 12),
-                      Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                        Text('Luna',
-                            style: GoogleFonts.cormorantGaramond(
-                                fontSize: 20, fontWeight: FontWeight.w700, color: colors.onSurface)),
-                        Text(
-                          (cycleState != null && profile?.lastPeriodStart != null && cycleState.dayOfCycle > 0)
-                              ? 'Day ${cycleState.dayOfCycle} · ${cycleState.phaseInfo.name}'
-                              : 'Active Blueprint · Your companion',
-                          style: GoogleFonts.dmSans(
-                              fontSize: 11, color: colors.onSurface.withValues(alpha: 0.4), letterSpacing: 0.4),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Luna',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: GoogleFonts.cormorantGaramond(
+                                  fontSize: 20, fontWeight: FontWeight.w700, color: colors.onSurface),
+                            ),
+                            Text(
+                              (cycleState != null && cycleState.isAnchored && cycleState.dayOfCycle > 0)
+                                  ? (cycleState.isPhaseCalibrating
+                                      ? 'Day ${cycleState.dayOfCycle} · Calibrating Rhythm'
+                                      : 'Day ${cycleState.dayOfCycle} · ${cycleState.phaseInfo.name}')
+                                  : 'Active Blueprint · Your companion',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: GoogleFonts.dmSans(
+                                  fontSize: 11, color: colors.onSurface.withValues(alpha: 0.4), letterSpacing: 0.4),
+                            ),
+                          ],
                         ),
-                      ]),
-                      const Spacer(),
+                      ),
                       IconButton(
                         icon: Icon(Icons.refresh_rounded,
                             color: colors.onSurface.withValues(alpha: 0.45), size: 20),
                         tooltip: 'New conversation',
                         onPressed: () async {
-                          await StorageService.clearLastChatSession();
+                          final hasUserTurn = _chatHistory.any((m) => m.isUser);
+                          await StorageService.clearLastChatSession(
+                            markDirty: hasUserTurn,
+                          );
                           setState(() {
                             _chatHistory = [];
                             _pendingPeriodDate = null;
+                            _pendingStopDate = null;
+                            _pendingAiItems = [];
                             _lastAutoLogSummary = null;
                             _expandedChatLogIndices.clear();
                           });
@@ -2999,6 +3114,9 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
                 ],
                 if (msg.pendingPeriodDate != null) ...[
                   _buildPeriodDateConfirmationCard(msg, messageIndex, colors),
+                ],
+                if (msg.pendingActions.isNotEmpty) ...[
+                  _buildPendingActionsCard(msg, messageIndex, colors),
                 ],
               ],
             ),
@@ -3324,7 +3442,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
                     final now = DateTime.now();
                     final todayMidnight = DateTime(now.year, now.month, now.day);
                     final targetMidnight = DateTime(date.year, date.month, date.day);
-                    final dayNum = todayMidnight.difference(targetMidnight).inDays + 1;
+                    final dayNum = todayMidnight.calendarDaysDifference(targetMidnight) + 1;
                     final dayStr = (dayNum >= 1 && dayNum <= 60) ? ' (Day $dayNum)' : '';
                     return Text(
                       'Update cycle start to $dateStr$dayStr?',
@@ -3367,7 +3485,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
                           final now = DateTime.now();
                           final todayMidnight = DateTime(now.year, now.month, now.day);
                           final targetMidnight = DateTime(date.year, date.month, date.day);
-                          final dayNum = todayMidnight.difference(targetMidnight).inDays + 1;
+                          final dayNum = todayMidnight.calendarDaysDifference(targetMidnight) + 1;
                           final label = (dayNum >= 1 && dayNum <= 60)
                               ? 'Yes, set Day $dayNum'
                               : 'Yes, update';
@@ -3404,6 +3522,147 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
                           fontSize: 12,
                           fontWeight: FontWeight.w600,
                           color: colors.onSurface.withValues(alpha: 0.6),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPendingActionsCard(
+      _ChatMessage msg, int messageIndex, dynamic colors) {
+    final pending = msg.pendingActions;
+    if (pending.isEmpty) return const SizedBox.shrink();
+
+    if (msg.pendingActionsResolved == true) {
+      return Container(
+        margin: const EdgeInsets.only(top: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: colors.primary.withValues(alpha: 0.14),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: colors.primary.withValues(alpha: 0.28)),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.check_circle_rounded, size: 15, color: colors.accent),
+            const SizedBox(width: 6),
+            Flexible(
+              child: Text(
+                'Confirmed & verified updates',
+                style: GoogleFonts.dmSans(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  color: colors.onSurface,
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    if (msg.pendingActionsResolved == false) {
+      return Container(
+        margin: const EdgeInsets.only(top: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: colors.surface.withValues(alpha: 0.4),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: colors.onSurface.withValues(alpha: 0.08)),
+        ),
+        child: Text(
+          'Kept existing records',
+          style: GoogleFonts.dmSans(
+            fontSize: 11,
+            color: colors.onSurface.withValues(alpha: 0.5),
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      margin: const EdgeInsets.only(top: 10),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: colors.surface,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: colors.accent.withValues(alpha: 0.35)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Confirm updates (${pending.length})',
+            style: GoogleFonts.dmSans(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w700,
+              color: colors.onSurface,
+            ),
+          ),
+          const SizedBox(height: 6),
+          for (final item in pending)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 4),
+              child: Text(
+                '• ${item.conflictDescription ?? item.sourceClause}',
+                style: GoogleFonts.dmSans(
+                  fontSize: 11.5,
+                  color: colors.onSurface.withValues(alpha: 0.78),
+                  height: 1.35,
+                ),
+              ),
+            ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: GestureDetector(
+                  onTap: () => _resolvePendingActionCard(messageIndex, accept: true),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(vertical: 9),
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(colors: [colors.primary, colors.secondary]),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Center(
+                      child: Text(
+                        'Apply updates',
+                        style: GoogleFonts.dmSans(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: GestureDetector(
+                  onTap: () => _resolvePendingActionCard(messageIndex, accept: false),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(vertical: 9),
+                    decoration: BoxDecoration(
+                      color: colors.surface.withValues(alpha: 0.8),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: colors.onSurface.withValues(alpha: 0.14)),
+                    ),
+                    child: Center(
+                      child: Text(
+                        'Keep existing',
+                        style: GoogleFonts.dmSans(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: colors.onSurface.withValues(alpha: 0.65),
                         ),
                       ),
                     ),
@@ -3533,34 +3792,44 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
           children: [
             Row(
               children: [
-                const Text('✨', style: TextStyle(fontSize: 12)),
-                const SizedBox(width: 7),
-                Text(
-                  'Noted in your daily log',
-                  style: GoogleFonts.dmSans(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: colors.accent,
-                    letterSpacing: 0.1,
+                Expanded(
+                  child: Row(
+                    children: [
+                      const Text('✨', style: TextStyle(fontSize: 12)),
+                      const SizedBox(width: 7),
+                      Flexible(
+                        child: Text(
+                          'Noted in your daily log',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: GoogleFonts.dmSans(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: colors.accent,
+                            letterSpacing: 0.1,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                        decoration: BoxDecoration(
+                          color: colors.primary.withValues(alpha: 0.15),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(
+                          '${items.length}',
+                          style: GoogleFonts.dmSans(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w700,
+                            color: colors.accent,
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-                const SizedBox(width: 6),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
-                  decoration: BoxDecoration(
-                    color: colors.primary.withValues(alpha: 0.15),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Text(
-                    '${items.length}',
-                    style: GoogleFonts.dmSans(
-                      fontSize: 10,
-                      fontWeight: FontWeight.w700,
-                      color: colors.accent,
-                    ),
-                  ),
-                ),
-                const Spacer(),
+                const SizedBox(width: 8),
                 Text(
                   _isCheckInLogExpanded ? 'Hide' : 'View details',
                   style: GoogleFonts.dmSans(
@@ -3680,6 +3949,8 @@ class _ChatMessage {
   final DateTime? previousPeriodDate;
   final bool periodDateUndone;
   final String? memoryId;
+  final List<AiActionItem> pendingActions;
+  final bool? pendingActionsResolved;
 
   const _ChatMessage({
     required this.text,
@@ -3694,6 +3965,8 @@ class _ChatMessage {
     this.previousPeriodDate,
     this.periodDateUndone = false,
     this.memoryId,
+    this.pendingActions = const [],
+    this.pendingActionsResolved,
   });
 
   _ChatMessage copyWith({
@@ -3709,6 +3982,8 @@ class _ChatMessage {
     DateTime? previousPeriodDate,
     bool? periodDateUndone,
     String? memoryId,
+    List<AiActionItem>? pendingActions,
+    bool? pendingActionsResolved,
     bool clearPendingPeriodDate = false,
   }) {
     return _ChatMessage(
@@ -3726,6 +4001,8 @@ class _ChatMessage {
       previousPeriodDate: previousPeriodDate ?? this.previousPeriodDate,
       periodDateUndone: periodDateUndone ?? this.periodDateUndone,
       memoryId: memoryId ?? this.memoryId,
+      pendingActions: pendingActions ?? this.pendingActions,
+      pendingActionsResolved: pendingActionsResolved ?? this.pendingActionsResolved,
     );
   }
 
@@ -3742,6 +4019,9 @@ class _ChatMessage {
         'previousPeriodDate': previousPeriodDate?.toIso8601String(),
         'periodDateUndone': periodDateUndone,
         'memoryId': memoryId,
+        if (pendingActions.isNotEmpty)
+          'pendingActions': pendingActions.map((a) => a.toMap()).toList(),
+        'pendingActionsResolved': pendingActionsResolved,
       };
 
   factory _ChatMessage.fromMap(Map<String, dynamic> map) => _ChatMessage(
@@ -3765,5 +4045,10 @@ class _ChatMessage {
             : null,
         periodDateUndone: map['periodDateUndone'] as bool? ?? false,
         memoryId: map['memoryId'] as String?,
+        pendingActions: (map['pendingActions'] as List<dynamic>? ?? const [])
+            .whereType<Map>()
+            .map((e) => AiActionItem.fromMap(Map<String, dynamic>.from(e)))
+            .toList(),
+        pendingActionsResolved: map['pendingActionsResolved'] as bool?,
       );
 }

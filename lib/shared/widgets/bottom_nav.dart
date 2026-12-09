@@ -52,54 +52,64 @@ class LunaBottomNav extends ConsumerWidget {
               ),
             ],
           ),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceAround,
-            children: _items.asMap().entries.map((entry) {
-              final i = entry.key;
-              final item = entry.value;
-              final isActive = currentIndex == i;
+            padding: const EdgeInsets.symmetric(horizontal: 4),
+          child: LayoutBuilder(
+            builder: (context, constraints) => FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.center,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(minWidth: constraints.maxWidth),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceAround,
+                  children: _items.asMap().entries.map((entry) {
+                    final i = entry.key;
+                    final item = entry.value;
+                    final isActive = currentIndex == i;
 
-              return GestureDetector(
-                onTap: () {
-                  if (!isActive) context.go(item.route);
-                },
-                behavior: HitTestBehavior.opaque,
-                child: AnimatedContainer(
-                  duration: const Duration(milliseconds: 220),
-                  curve: Curves.easeOutCubic,
-                  padding: EdgeInsets.symmetric(
-                    horizontal: isActive ? 16 : 8,
-                    vertical: 8,
-                  ),
-                  decoration: BoxDecoration(
-                    color: isActive
-                        ? colors.primary.withValues(alpha: 0.22)
-                        : Colors.transparent,
-                    borderRadius: BorderRadius.circular(24),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        item.icon,
-                        style: TextStyle(fontSize: isActive ? 20 : 18),
-                      ),
-                      if (isActive) ...[
-                        const SizedBox(width: 6),
-                        Text(
-                          item.label,
-                          style: GoogleFonts.dmSans(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w700,
-                            color: colors.accent,
-                          ),
+                    return GestureDetector(
+                      onTap: () {
+                        if (!isActive) context.go(item.route);
+                      },
+                      behavior: HitTestBehavior.opaque,
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 220),
+                        curve: Curves.easeOutCubic,
+                        padding: EdgeInsets.symmetric(
+                          horizontal: isActive ? 16 : 8,
+                          vertical: 8,
                         ),
-                      ],
-                    ],
-                  ),
+                        decoration: BoxDecoration(
+                          color: isActive
+                              ? colors.primary.withValues(alpha: 0.22)
+                              : Colors.transparent,
+                          borderRadius: BorderRadius.circular(24),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              item.icon,
+                              style: TextStyle(fontSize: isActive ? 20 : 18),
+                            ),
+                            if (isActive) ...[
+                              const SizedBox(width: 6),
+                              Text(
+                                item.label,
+                                style: GoogleFonts.dmSans(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w700,
+                                  color: colors.accent,
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    );
+                  }).toList(),
                 ),
-              );
-            }).toList(),
+              ),
+            ),
           ),
         ),
       ),

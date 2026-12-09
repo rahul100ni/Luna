@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../core/constants/phase_constants.dart';
 import '../../core/providers/cycle_provider.dart';
 import '../../core/providers/theme_provider.dart';
+import '../../core/services/cycle_engine.dart';
 import '../../core/services/notification_service.dart';
 import '../../core/services/storage_service.dart';
 import '../../core/services/cloud_ground_truth_service.dart';
@@ -19,6 +20,7 @@ import 'luna_memories_screen.dart';
 
 class SettingsScreen extends ConsumerStatefulWidget {
   const SettingsScreen({super.key});
+  static const String _appVersion = 'v1.1.28';
 
   @override
   ConsumerState<SettingsScreen> createState() => _SettingsScreenState();
@@ -26,6 +28,19 @@ class SettingsScreen extends ConsumerStatefulWidget {
 
 class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   int _versionTapCount = 0;
+  bool _isWiping = false;
+  bool _isSyncing = false;
+
+  Future<void> _syncNotificationsFromContainer(ProviderContainer container) async {
+    final cycleState = container.read(cycleStateProvider);
+    try {
+      if (cycleState != null && cycleState.isAnchored) {
+        await NotificationService.schedulePhaseNotifications(cycleState);
+      } else {
+        await NotificationService.cancelAll();
+      }
+    } catch (_) {}
+  }
 
   // ── Secret version footer tap handler ───────────────────────────────────────
   void _onVersionTap(PhaseColors colors) {
@@ -45,77 +60,29 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
   // ── 1. Edit name bottom sheet ────────────────────────────────────────────────
   void _showEditNameSheet(PhaseColors colors, String currentName) {
-    final controller = TextEditingController(text: currentName);
+    final container = ProviderScope.containerOf(context, listen: false);
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (ctx) {
-        return Padding(
-          padding: EdgeInsets.only(
-            bottom: MediaQuery.of(ctx).viewInsets.bottom,
-          ),
-          child: _BottomSheetContainer(
-            colors: colors,
-            child: StatefulBuilder(
-              builder: (ctx, setSheetState) {
-                return Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    _SheetTitle(label: 'Edit Name', colors: colors),
-                    const SizedBox(height: 16),
-                    TextField(
-                      controller: controller,
-                      autofocus: true,
-                      style: GoogleFonts.dmSans(
-                        color: colors.onSurface,
-                        fontSize: 16,
-                      ),
-                      decoration: InputDecoration(
-                        hintText: 'Your name',
-                        hintStyle: GoogleFonts.dmSans(
-                          color: colors.onSurface.withValues(alpha: 0.35),
-                        ),
-                        filled: true,
-                        fillColor: colors.background,
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(14),
-                          borderSide: BorderSide.none,
-                        ),
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 14,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 20),
-                    _SheetSaveButton(
-                      colors: colors,
-                      onTap: () async {
-                        final newName = controller.text.trim();
-                        if (newName.isEmpty) return;
-                        final profile = ref.read(profileProvider);
-                        if (profile != null) {
-                          await ref
-                              .read(profileProvider.notifier)
-                              .saveProfile(profile.copyWith(name: newName));
-                        }
-                        if (ctx.mounted) Navigator.of(ctx).pop();
-                      },
-                    ),
-                  ],
-                );
-              },
-            ),
-          ),
-        );
-      },
+      builder: (ctx) => _EditNameSheet(
+        colors: colors,
+        initialName: currentName,
+        onSave: (newName) async {
+          final profile = container.read(profileProvider);
+          if (profile != null) {
+            await container
+                .read(profileProvider.notifier)
+                .saveProfile(profile.copyWith(name: newName));
+          }
+        },
+      ),
     );
   }
 
   // ── 2. Cycle length bottom sheet ─────────────────────────────────────────────
   void _showCycleLengthSheet(PhaseColors colors, int current) {
+    final container = ProviderScope.containerOf(context, listen: false);
     int selected = current;
     showModalBottomSheet(
       context: context,
@@ -152,9 +119,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   _SheetSaveButton(
                     colors: colors,
                     onTap: () async {
-                      final profile = ref.read(profileProvider);
+                      final profile = container.read(profileProvider);
                       if (profile != null) {
-                        await ref
+                        await StorageService.setCycleLengthCalibrated();
+                        await container
                             .read(profileProvider.notifier)
                             .saveProfile(profile.copyWith(
                               averageCycleLength: selected,
@@ -174,6 +142,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
   // ── 3. Period length bottom sheet ────────────────────────────────────────────
   void _showPeriodLengthSheet(PhaseColors colors, int current) {
+    final container = ProviderScope.containerOf(context, listen: false);
     int selected = current;
     showModalBottomSheet(
       context: context,
@@ -210,9 +179,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   _SheetSaveButton(
                     colors: colors,
                     onTap: () async {
-                      final profile = ref.read(profileProvider);
+                      final profile = container.read(profileProvider);
                       if (profile != null) {
-                        await ref
+                        await StorageService.setPeriodLengthCalibrated();
+                        await container
                             .read(profileProvider.notifier)
                             .saveProfile(profile.copyWith(
                               averagePeriodLength: selected,
@@ -232,8 +202,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
   // ── 4. Log period start date ─────────────────────────────────────────────────
   Future<void> _showLogPeriodDate(PhaseColors colors) async {
-    final profile = ref.read(profileProvider);
-    final existingDate = profile?.lastPeriodStart;
+    final container = ProviderScope.containerOf(context, listen: false);
+    final notifier = container.read(periodHistoryProvider.notifier);
+    await notifier.ready;
+    if (!mounted) return;
+    final profile = container.read(profileProvider);
+    final historyNow = container.read(periodHistoryProvider);
+    final existingDate = historyNow.firstOrNull?.startDate ?? profile?.lastPeriodStart;
     final hasExisting = existingDate != null;
 
     if (hasExisting) {
@@ -326,11 +301,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       );
 
       if (action == 'clear') {
-        final history = ref.read(periodHistoryProvider);
-        if (history.length > 1) {
-          await ref.read(periodHistoryProvider.notifier).removePeriodEntry(history.first.id);
+        await notifier.ready;
+        final entry = container.read(periodHistoryProvider).where(
+            (p) => DateUtils.isSameDay(p.startDate, existingDate)).firstOrNull;
+        if (entry != null) {
+          await notifier.removePeriodEntry(entry.id);
         } else {
-          await ref.read(periodHistoryProvider.notifier).clearAll();
+          await container.read(profileProvider.notifier).syncLastPeriod(null);
         }
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -347,11 +324,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     if (!mounted) return;
 
     final now = DateTime.now();
-    final initialDate = profile?.lastPeriodStart ?? now;
-    final safeInitial = initialDate.isAfter(now) ? now : initialDate;
-    final firstDate = safeInitial.isBefore(now.subtract(const Duration(days: 365)))
+    final todayNorm = DateTime(now.year, now.month, now.day);
+    final initialDate = existingDate ?? todayNorm;
+    final safeInitial = initialDate.isAfter(todayNorm) ? todayNorm : initialDate;
+    final minBound = todayNorm.addCalendarDays(-365);
+    final firstDate = safeInitial.isBefore(minBound)
         ? safeInitial
-        : now.subtract(const Duration(days: 365));
+        : minBound;
 
     final picked = await showDatePicker(
       context: context,
@@ -422,15 +401,33 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     );
 
     if (confirmed == true) {
-      await ref.read(periodHistoryProvider.notifier).updatePeriodStart(
-        picked,
-        oldDate: existingDate,
-      );
+      await notifier.ready;
+      final pickedNorm = picked.toCalendarDate();
+      final history = container.read(periodHistoryProvider);
+      final earlierPeriod = existingDate != null &&
+          history.any(
+            (p) =>
+                p.startDate.calendarDaysDifference(existingDate) != 0 &&
+                pickedNorm.isBefore(p.startDate.toCalendarDate()) &&
+                p.startDate.calendarDaysDifference(pickedNorm) >= 14,
+          );
+      try {
+        if (earlierPeriod) {
+          await notifier.addPeriodStart(pickedNorm, source: 'settings');
+        } else {
+          await notifier.updatePeriodStart(pickedNorm, oldDate: existingDate);
+        }
+      } on StateError catch (error) {
+        if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(error.message)));
+        return;
+      }
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              'Period start date updated to ${picked.day}/${picked.month}/${picked.year} 🌙',
+              earlierPeriod
+                  ? 'Earlier period start added for ${picked.day}/${picked.month}/${picked.year} 🌙'
+                  : 'Period start date updated to ${picked.day}/${picked.month}/${picked.year} 🌙',
               style: GoogleFonts.dmSans(
                 color: Colors.white,
                 fontWeight: FontWeight.w500,
@@ -486,16 +483,26 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 
   Future<void> _triggerManualSync(PhaseColors colors) async {
+    if (_isSyncing) return;
+    _isSyncing = true;
+    final container = ProviderScope.containerOf(context, listen: false);
     final scaffoldMessenger = ScaffoldMessenger.of(context);
-    scaffoldMessenger.showSnackBar(
-      SnackBar(
-        content: Text('Syncing to Cloud Vault...', style: GoogleFonts.dmSans()),
-        duration: const Duration(seconds: 1),
-        backgroundColor: colors.surface,
-      ),
-    );
-    final res = await CloudGroundTruthService.syncAll();
-    if (mounted) {
+    try {
+      scaffoldMessenger.showSnackBar(
+        SnackBar(
+          content: Text('Syncing to Cloud Vault...', style: GoogleFonts.dmSans()),
+          duration: const Duration(seconds: 1),
+          backgroundColor: colors.surface,
+        ),
+      );
+      final res = await CloudGroundTruthService.syncAll();
+      if (res.mergedRemoteChanges) {
+        container.invalidate(profileProvider);
+        await container.read(periodHistoryProvider.notifier).refresh();
+        await container.read(logEntriesProvider.notifier).refresh();
+        await _syncNotificationsFromContainer(container);
+      }
+      if (!mounted) return;
       setState(() {});
       scaffoldMessenger.showSnackBar(
         SnackBar(
@@ -503,164 +510,84 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           backgroundColor: colors.surface,
         ),
       );
+    } finally {
+      if (mounted) _isSyncing = false;
     }
   }
 
-  void _showCloudVaultDialog(PhaseColors colors) {
+  Future<void> _showCloudVaultDialog(PhaseColors colors) async {
+    final container = ProviderScope.containerOf(context, listen: false);
     final current = StorageService.getCloudSyncId() ?? '';
-    final controller = TextEditingController(text: current);
-    showDialog(
+    final result = await showDialog<_CloudVaultActionResult>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: colors.surface,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        title: Text(
-          'Cloud Vault & Sync ID',
-          style: GoogleFonts.cormorantGaramond(
-            fontSize: 22,
-            fontWeight: FontWeight.w700,
-            color: colors.onSurface,
-          ),
-        ),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              'Link your email or a private Sync ID so you never lose your history and can continue seamlessly on any phone.',
-              style: GoogleFonts.dmSans(
-                fontSize: 13,
-                color: colors.onSurface.withValues(alpha: 0.7),
-                height: 1.4,
-              ),
-            ),
-            const SizedBox(height: 16),
-            TextField(
-              controller: controller,
-              style: GoogleFonts.dmSans(color: colors.onSurface),
-              decoration: InputDecoration(
-                hintText: 'e.g. name@email.com or my-luna-id',
-                hintStyle: GoogleFonts.dmSans(
-                  color: colors.onSurface.withValues(alpha: 0.35),
-                ),
-                filled: true,
-                fillColor: colors.background,
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(14),
-                  borderSide: BorderSide.none,
-                ),
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 14,
-                ),
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: Text(
-              'Cancel',
-              style: GoogleFonts.dmSans(
-                color: colors.onSurface.withValues(alpha: 0.5),
-              ),
-            ),
-          ),
-          TextButton(
-            onPressed: () async {
-              final newId = controller.text.trim();
-              if (newId.isNotEmpty) {
-                await StorageService.setCloudSyncId(newId);
-                if (mounted) setState(() {});
-              }
-              if (ctx.mounted) Navigator.pop(ctx);
-            },
-            child: Text(
-              'Save ID',
-              style: GoogleFonts.dmSans(
-                color: colors.onSurface.withValues(alpha: 0.7),
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-          ),
-          TextButton(
-            onPressed: () async {
-              final newId = controller.text.trim();
-              if (newId.isNotEmpty) {
-                await StorageService.setCloudSyncId(newId);
-                await CloudGroundTruthService.syncAll(explicitSyncId: newId);
-                if (mounted) setState(() {});
-              }
-              if (ctx.mounted) Navigator.pop(ctx);
-            },
-            child: Text(
-              'Save & Backup',
-              style: GoogleFonts.dmSans(
-                color: colors.accent,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ),
-        ],
-      ),
+      builder: (ctx) => _CloudVaultDialog(colors: colors, initialId: current),
     );
+    if (result == null) return;
+    await StorageService.setCloudSyncId(result.syncId);
+    if (result.backupNow) {
+      final syncRes = await CloudGroundTruthService.syncAll(explicitSyncId: result.syncId);
+      if (syncRes.mergedRemoteChanges) {
+        container.invalidate(profileProvider);
+        await container.read(periodHistoryProvider.notifier).refresh();
+        await container.read(logEntriesProvider.notifier).refresh();
+        await _syncNotificationsFromContainer(container);
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: colors.surface,
+            content: Text(
+              syncRes.success
+                  ? 'Cloud Vault linked & backed up!'
+                  : 'Sync ID saved locally; backup failed: ${syncRes.message}',
+              style: GoogleFonts.dmSans(
+                color: syncRes.success ? colors.onSurface : const Color(0xFFD94F6E),
+              ),
+            ),
+          ),
+        );
+      }
+    }
+    if (mounted) setState(() {});
   }
 
-  void _showRestoreFromCloudDialog(PhaseColors colors) {
+  Future<void> _showRestoreFromCloudDialog(PhaseColors colors) async {
+    if (_isSyncing) return;
+    final container = ProviderScope.containerOf(context, listen: false);
     final current = StorageService.getCloudSyncId() ?? '';
-    final controller = TextEditingController(text: current);
-    showDialog(
+    final syncKey = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
+      builder: (ctx) => _RestoreCloudDialog(colors: colors, initialId: current),
+    );
+    if (!mounted || syncKey == null || syncKey.isEmpty) return;
+
+    // SAFETY: Show a destructive action confirmation before wiping local data.
+    // Restoring from a new Sync ID completely replaces all local records.
+    final confirmed = await showDialog<bool>(
+      context: context,
+      barrierColor: Colors.black.withValues(alpha: 0.7),
+      builder: (confirmCtx) => AlertDialog(
         backgroundColor: colors.surface,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
         title: Text(
-          'Restore from Cloud Vault',
+          'Replace device data?',
           style: GoogleFonts.cormorantGaramond(
-            fontSize: 22,
+            fontSize: 20,
             fontWeight: FontWeight.w700,
             color: colors.onSurface,
           ),
         ),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              'Enter the email or Sync ID from your other phone to restore all your sacred cycle dates, logs, and companion memories.',
-              style: GoogleFonts.dmSans(
-                fontSize: 13,
-                color: colors.onSurface.withValues(alpha: 0.7),
-                height: 1.4,
-              ),
-            ),
-            const SizedBox(height: 16),
-            TextField(
-              controller: controller,
-              style: GoogleFonts.dmSans(color: colors.onSurface),
-              decoration: InputDecoration(
-                hintText: 'Your email or Sync ID',
-                hintStyle: GoogleFonts.dmSans(
-                  color: colors.onSurface.withValues(alpha: 0.35),
-                ),
-                filled: true,
-                fillColor: colors.background,
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(14),
-                  borderSide: BorderSide.none,
-                ),
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 14,
-                ),
-              ),
-            ),
-          ],
+        content: Text(
+          'Restoring from this Cloud Vault will replace ALL cycle data, logs, and memories on this device. This prevents mixing different accounts and cannot be undone.',
+          style: GoogleFonts.dmSans(
+            fontSize: 13.5,
+            color: colors.onSurface.withValues(alpha: 0.65),
+            height: 1.5,
+          ),
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(ctx),
+            onPressed: () => Navigator.pop(confirmCtx, false),
             child: Text(
               'Cancel',
               style: GoogleFonts.dmSans(
@@ -669,103 +596,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ),
           ),
           TextButton(
-            onPressed: () async {
-              final syncKey = controller.text.trim();
-              if (syncKey.isEmpty) return;
-              Navigator.pop(ctx);
-
-              // SAFETY: Show a destructive action confirmation before wiping local data.
-              // Restoring from a new Sync ID completely replaces all local records.
-              if (!mounted) return;
-              final confirmed = await showDialog<bool>(
-                context: context,
-                barrierColor: Colors.black.withValues(alpha: 0.7),
-                builder: (confirmCtx) => AlertDialog(
-                  backgroundColor: colors.surface,
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-                  title: Text(
-                    'Replace device data?',
-                    style: GoogleFonts.cormorantGaramond(
-                      fontSize: 20,
-                      fontWeight: FontWeight.w700,
-                      color: colors.onSurface,
-                    ),
-                  ),
-                  content: Text(
-                    'Restoring from this Cloud Vault will replace ALL cycle data, logs, and memories on this device. This prevents mixing different accounts and cannot be undone.',
-                    style: GoogleFonts.dmSans(
-                      fontSize: 13.5,
-                      color: colors.onSurface.withValues(alpha: 0.65),
-                      height: 1.5,
-                    ),
-                  ),
-                  actions: [
-                    TextButton(
-                      onPressed: () => Navigator.pop(confirmCtx, false),
-                      child: Text(
-                        'Cancel',
-                        style: GoogleFonts.dmSans(
-                          color: colors.onSurface.withValues(alpha: 0.5),
-                        ),
-                      ),
-                    ),
-                    TextButton(
-                      onPressed: () => Navigator.pop(confirmCtx, true),
-                      child: Text(
-                        'Replace & Restore',
-                        style: GoogleFonts.dmSans(
-                          color: const Color(0xFFD94F6E),
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              );
-              if (confirmed != true) return;
-
-              // Capture context-dependent refs BEFORE any additional async gaps
-              if (!mounted) return;
-              final scaffoldMessenger = ScaffoldMessenger.of(context);
-              scaffoldMessenger.showSnackBar(
-                SnackBar(
-                  content: Text('Restoring data from Cloud Vault...', style: GoogleFonts.dmSans()),
-                  backgroundColor: colors.surface,
-                ),
-              );
-
-              final res = await CloudGroundTruthService.restoreFromCloud(syncKey);
-              if (mounted) {
-                if (res.success) {
-                  if (res.restoredProfile != null) {
-                    await ref.read(profileProvider.notifier).saveProfile(res.restoredProfile!);
-                  }
-                  await ref.read(periodHistoryProvider.notifier).refresh();
-                  await ref.read(logEntriesProvider.notifier).refresh();
-                  setState(() {});
-                  scaffoldMessenger.showSnackBar(
-                    SnackBar(
-                      content: Text(
-                        'Restored ${res.cyclesRestored} cycles, ${res.logsRestored} logs, and ${res.memoriesRestored} companion memories! 🌸',
-                        style: GoogleFonts.dmSans(color: colors.onSurface),
-                      ),
-                      backgroundColor: colors.surface,
-                    ),
-                  );
-                } else {
-                  scaffoldMessenger.showSnackBar(
-                    SnackBar(
-                      content: Text(res.message, style: GoogleFonts.dmSans(color: const Color(0xFFD94F6E))),
-                      backgroundColor: colors.surface,
-                    ),
-                  );
-                }
-              }
-            },
+            onPressed: () => Navigator.pop(confirmCtx, true),
             child: Text(
-              'Restore',
+              'Replace & Restore',
               style: GoogleFonts.dmSans(
-                color: colors.accent,
+                color: const Color(0xFFD94F6E),
                 fontWeight: FontWeight.w700,
               ),
             ),
@@ -773,24 +608,82 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         ],
       ),
     );
+    if (confirmed != true || !mounted) return;
+
+    _isSyncing = true;
+    final scaffoldMessenger = ScaffoldMessenger.of(context);
+    try {
+      scaffoldMessenger.showSnackBar(
+        SnackBar(
+          content: Text('Restoring data from Cloud Vault...', style: GoogleFonts.dmSans()),
+          backgroundColor: colors.surface,
+        ),
+      );
+
+      final res = await CloudGroundTruthService.restoreFromCloud(syncKey);
+      if (res.success) {
+        container.invalidate(profileProvider);
+        await container.read(periodHistoryProvider.notifier).refresh();
+        await container.read(logEntriesProvider.notifier).refresh();
+        await _syncNotificationsFromContainer(container);
+        if (!mounted) return;
+        setState(() {});
+        scaffoldMessenger.showSnackBar(
+          SnackBar(
+            content: Text(
+              'Restored ${res.cyclesRestored} cycles, ${res.logsRestored} logs, and ${res.memoriesRestored} companion memories! 🌸',
+              style: GoogleFonts.dmSans(color: colors.onSurface),
+            ),
+            backgroundColor: colors.surface,
+          ),
+        );
+      } else if (mounted) {
+        scaffoldMessenger.showSnackBar(
+          SnackBar(
+            content: Text(res.message, style: GoogleFonts.dmSans(color: const Color(0xFFD94F6E))),
+            backgroundColor: colors.surface,
+          ),
+        );
+      }
+    } finally {
+      if (mounted) _isSyncing = false;
+    }
   }
 
   // ── 7. Reset All Data ─────────────────────────────────────────────────────────────
   Future<void> _performDeviceWipe({required bool wipeCloud}) async {
-    final syncId = StorageService.getCloudSyncId();
-    if (wipeCloud && syncId != null && syncId.isNotEmpty) {
-      await CloudGroundTruthService.wipeCloudData(syncId);
-    }
+    if (_isWiping) return;
+    _isWiping = true;
+    final container = ProviderScope.containerOf(context, listen: false);
+    final router = GoRouter.maybeOf(context);
+    final messenger = ScaffoldMessenger.maybeOf(context);
     try {
-      await NotificationService.cancelAll();
-    } catch (_) {}
-    await StorageService.clearAllData();
-    await StorageService.clearLastChatSession();
-    ref.read(profileProvider.notifier).clear();
-    await ref.read(periodHistoryProvider.notifier).clearAll();
-    ref.read(logEntriesProvider.notifier).refresh();
-    if (mounted) {
-      context.go('/onboarding');
+      await CloudGroundTruthService.finishPendingUploads();
+      final syncId = StorageService.getCloudSyncId();
+      if (wipeCloud && syncId != null && syncId.isNotEmpty) {
+        if (!await CloudGroundTruthService.wipeCloudData(syncId)) {
+          if (mounted) {
+            messenger?.showSnackBar(
+                const SnackBar(content: Text('Cloud deletion failed. Your local data is still available.')));
+          }
+          return;
+        }
+      }
+      try {
+        await NotificationService.cancelAll();
+      } catch (_) {}
+      await StorageService.clearAllData();
+      await StorageService.clearLastChatSession();
+      container.invalidate(profileProvider);
+      container.invalidate(periodHistoryProvider);
+      container.invalidate(logEntriesProvider);
+      if (mounted) {
+        context.go('/onboarding');
+      } else {
+        router?.go('/onboarding');
+      }
+    } finally {
+      if (mounted) _isWiping = false;
     }
   }
 
@@ -852,7 +745,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                         ),
                       ),
                       Text(
-                        'v1.1.24.61',
+                        SettingsScreen._appVersion,
                         style: GoogleFonts.dmSans(
                           fontSize: 13,
                           fontWeight: FontWeight.w600,
@@ -898,7 +791,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             _buildAboutPillar(
               icon: Icons.cloud_done_outlined,
               title: 'Offline-First & Cloud Vault',
-              desc: 'Works completely offline. Optional encrypted cloud backup allows seamless restoration across devices.',
+              desc: 'Works completely offline on your phone. Optional Cloud Vault sync transfers data over HTTPS so you can restore or switch devices anytime.',
               colors: colors,
             ),
             const SizedBox(height: 24),
@@ -973,6 +866,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   Widget build(BuildContext context) {
     final colors = ref.watch(phaseColorsProvider);
     final profile = ref.watch(profileProvider);
+    final periodHistory = ref.watch(periodHistoryProvider);
+    final trimmedName = profile?.name.trim() ?? '';
+    final avatarInitial = trimmedName.isNotEmpty
+        ? trimmedName.characters.first.toUpperCase()
+        : '🌙';
 
     return Scaffold(
       backgroundColor: colors.background,
@@ -1025,9 +923,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     ),
                     child: Center(
                       child: Text(
-                        profile?.name.isNotEmpty == true
-                            ? profile!.name[0].toUpperCase()
-                            : '🌙',
+                        avatarInitial,
                         style: GoogleFonts.cormorantGaramond(
                           fontSize: 28,
                           fontWeight: FontWeight.w700,
@@ -1093,7 +989,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           ),
           Builder(
             builder: (context) {
-              final pStart = profile?.lastPeriodStart;
+              final pStart =
+                  periodHistory.firstOrNull?.startDate ?? profile?.lastPeriodStart;
               return _SettingsTile(
                 icon: Icons.water_drop_outlined,
                 label: pStart != null
@@ -1181,7 +1078,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           _SettingsTile(
             icon: Icons.favorite_outline,
             label: 'About Luna',
-            sublabel: 'v1.1.24.61 · Philosophy & privacy',
+            sublabel: '${SettingsScreen._appVersion} · Philosophy & privacy',
             colors: colors,
             onTap: () => _showAboutLunaSheet(colors),
           ),
@@ -1195,7 +1092,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               padding: const EdgeInsets.only(bottom: 32),
               child: Column(children: [
                 Text(
-                  'Luna v1.1.24.61',
+                  'Luna ${SettingsScreen._appVersion}',
                   style: GoogleFonts.dmSans(
                     fontSize: 11,
                     color: colors.onSurface.withValues(alpha: 0.18),
@@ -1245,7 +1142,9 @@ class _NotificationSheetState extends ConsumerState<_NotificationSheet> {
   bool _periodSoon = true;
   bool _phaseChange = true;
   bool _pms = true;
+  bool _permissionWarning = false;
   TimeOfDay _dailyTime = const TimeOfDay(hour: 20, minute: 0); // 8:00 PM
+  Future<void> _rescheduleQueue = Future.value();
 
   @override
   void initState() {
@@ -1268,19 +1167,30 @@ class _NotificationSheetState extends ConsumerState<_NotificationSheet> {
   }
 
   Future<void> _setPref(String key, bool value) async {
+    final container = ProviderScope.containerOf(context, listen: false);
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(key, value);
-    await _rescheduleNotifications();
+    if (value) {
+      final granted = await NotificationService.requestPermission();
+      if (mounted) {
+        setState(() => _permissionWarning = !granted);
+      }
+    }
+    await _rescheduleNotifications(container);
   }
 
-  Future<void> _rescheduleNotifications() async {
-    final cycleState = ref.read(cycleStateProvider);
-    if (cycleState != null) {
-      await NotificationService.schedulePhaseNotifications(cycleState);
-    }
+  Future<void> _rescheduleNotifications(ProviderContainer container) {
+    _rescheduleQueue = _rescheduleQueue.then((_) async {
+      final cycleState = container.read(cycleStateProvider);
+      if (cycleState != null) {
+        await NotificationService.schedulePhaseNotifications(cycleState);
+      }
+    }).catchError((Object _) {});
+    return _rescheduleQueue;
   }
 
   Future<void> _pickTime() async {
+    final container = ProviderScope.containerOf(context, listen: false);
     final picked = await showTimePicker(
       context: context,
       initialTime: _dailyTime,
@@ -1295,12 +1205,14 @@ class _NotificationSheetState extends ConsumerState<_NotificationSheet> {
         child: child!,
       ),
     );
-    if (picked != null && mounted) {
-      setState(() => _dailyTime = picked);
+    if (picked != null) {
+      if (mounted) {
+        setState(() => _dailyTime = picked);
+      }
       final prefs = await SharedPreferences.getInstance();
       await prefs.setInt(kNotifDailyHour, picked.hour);
       await prefs.setInt(kNotifDailyMinute, picked.minute);
-      await _rescheduleNotifications();
+      await _rescheduleNotifications(container);
     }
   }
 
@@ -1385,7 +1297,29 @@ class _NotificationSheetState extends ConsumerState<_NotificationSheet> {
             },
           ),
 
-          const SizedBox(height: 16),
+          const SizedBox(height: 12),
+          if (_permissionWarning) ...[
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.only(bottom: 12),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: const Color(0xFFD94F6E).withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: const Color(0xFFD94F6E).withValues(alpha: 0.3),
+                ),
+              ),
+              child: Text(
+                'System notification permission appears disabled. Enable alerts in Android Settings so reminders can ring.',
+                style: GoogleFonts.dmSans(
+                  fontSize: 11.5,
+                  color: colors.onSurface.withValues(alpha: 0.8),
+                  height: 1.35,
+                ),
+              ),
+            ),
+          ],
 
           // Immediate test notification button
           GestureDetector(
@@ -1446,6 +1380,338 @@ class _NotificationSheetState extends ConsumerState<_NotificationSheet> {
   }
 }
 
+class _EditNameSheet extends StatefulWidget {
+  final PhaseColors colors;
+  final String initialName;
+  final Future<void> Function(String name) onSave;
+
+  const _EditNameSheet({
+    required this.colors,
+    required this.initialName,
+    required this.onSave,
+  });
+
+  @override
+  State<_EditNameSheet> createState() => _EditNameSheetState();
+}
+
+class _EditNameSheetState extends State<_EditNameSheet> {
+  late final TextEditingController _controller;
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initialName);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = widget.colors;
+    return Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
+      child: _BottomSheetContainer(
+        colors: colors,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _SheetTitle(label: 'Edit Name', colors: colors),
+            const SizedBox(height: 16),
+            TextField(
+              controller: _controller,
+              autofocus: true,
+              onChanged: (_) {
+                if (_errorText != null) setState(() => _errorText = null);
+              },
+              style: GoogleFonts.dmSans(color: colors.onSurface, fontSize: 16),
+              decoration: InputDecoration(
+                hintText: 'Your name',
+                errorText: _errorText,
+                hintStyle: GoogleFonts.dmSans(
+                  color: colors.onSurface.withValues(alpha: 0.35),
+                ),
+                filled: true,
+                fillColor: colors.background,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: BorderSide.none,
+                ),
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 14,
+                ),
+              ),
+            ),
+            const SizedBox(height: 20),
+            _SheetSaveButton(
+              colors: colors,
+              onTap: () async {
+                final newName = _controller.text.trim();
+                if (newName.isEmpty) {
+                  setState(() => _errorText = 'Please enter your name');
+                  return;
+                }
+                final navigator = Navigator.of(context);
+                await widget.onSave(newName);
+                if (mounted) navigator.pop();
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _CloudVaultActionResult {
+  final String syncId;
+  final bool backupNow;
+  const _CloudVaultActionResult(this.syncId, {required this.backupNow});
+}
+
+class _CloudVaultDialog extends StatefulWidget {
+  final PhaseColors colors;
+  final String initialId;
+
+  const _CloudVaultDialog({required this.colors, required this.initialId});
+
+  @override
+  State<_CloudVaultDialog> createState() => _CloudVaultDialogState();
+}
+
+class _CloudVaultDialogState extends State<_CloudVaultDialog> {
+  late final TextEditingController _controller;
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initialId);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _submit(bool backupNow) {
+    final newId = _controller.text.trim();
+    if (newId.isEmpty) {
+      setState(() => _errorText = 'Please enter your email or Sync ID');
+      return;
+    }
+    Navigator.pop(context, _CloudVaultActionResult(newId, backupNow: backupNow));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = widget.colors;
+    return AlertDialog(
+      scrollable: true,
+      backgroundColor: colors.surface,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      title: Text(
+        'Cloud Vault & Sync ID',
+        style: GoogleFonts.cormorantGaramond(
+          fontSize: 22,
+          fontWeight: FontWeight.w700,
+          color: colors.onSurface,
+        ),
+      ),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Link your email or a private Sync ID so you never lose your history and can continue seamlessly on any phone.',
+            style: GoogleFonts.dmSans(
+              fontSize: 13,
+              color: colors.onSurface.withValues(alpha: 0.7),
+              height: 1.4,
+            ),
+          ),
+          const SizedBox(height: 16),
+          TextField(
+            controller: _controller,
+            onChanged: (_) {
+              if (_errorText != null) setState(() => _errorText = null);
+            },
+            style: GoogleFonts.dmSans(color: colors.onSurface),
+            decoration: InputDecoration(
+              hintText: 'e.g. name@email.com or my-luna-id',
+              errorText: _errorText,
+              hintStyle: GoogleFonts.dmSans(
+                color: colors.onSurface.withValues(alpha: 0.35),
+              ),
+              filled: true,
+              fillColor: colors.background,
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(14),
+                borderSide: BorderSide.none,
+              ),
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 16,
+                vertical: 14,
+              ),
+            ),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: Text(
+            'Cancel',
+            style: GoogleFonts.dmSans(
+              color: colors.onSurface.withValues(alpha: 0.5),
+            ),
+          ),
+        ),
+        TextButton(
+          onPressed: () => _submit(false),
+          child: Text(
+            'Save ID',
+            style: GoogleFonts.dmSans(
+              color: colors.onSurface.withValues(alpha: 0.7),
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+        ),
+        TextButton(
+          onPressed: () => _submit(true),
+          child: Text(
+            'Save & Backup',
+            style: GoogleFonts.dmSans(
+              color: colors.accent,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _RestoreCloudDialog extends StatefulWidget {
+  final PhaseColors colors;
+  final String initialId;
+
+  const _RestoreCloudDialog({required this.colors, required this.initialId});
+
+  @override
+  State<_RestoreCloudDialog> createState() => _RestoreCloudDialogState();
+}
+
+class _RestoreCloudDialogState extends State<_RestoreCloudDialog> {
+  late final TextEditingController _controller;
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initialId);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = widget.colors;
+    return AlertDialog(
+      scrollable: true,
+      backgroundColor: colors.surface,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      title: Text(
+        'Restore from Cloud Vault',
+        style: GoogleFonts.cormorantGaramond(
+          fontSize: 22,
+          fontWeight: FontWeight.w700,
+          color: colors.onSurface,
+        ),
+      ),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Enter the email or Sync ID from your other phone to restore all your sacred cycle dates, logs, and companion memories.',
+            style: GoogleFonts.dmSans(
+              fontSize: 13,
+              color: colors.onSurface.withValues(alpha: 0.7),
+              height: 1.4,
+            ),
+          ),
+          const SizedBox(height: 16),
+          TextField(
+            controller: _controller,
+            onChanged: (_) {
+              if (_errorText != null) setState(() => _errorText = null);
+            },
+            style: GoogleFonts.dmSans(color: colors.onSurface),
+            decoration: InputDecoration(
+              hintText: 'Your email or Sync ID',
+              errorText: _errorText,
+              hintStyle: GoogleFonts.dmSans(
+                color: colors.onSurface.withValues(alpha: 0.35),
+              ),
+              filled: true,
+              fillColor: colors.background,
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(14),
+                borderSide: BorderSide.none,
+              ),
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 16,
+                vertical: 14,
+              ),
+            ),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: Text(
+            'Cancel',
+            style: GoogleFonts.dmSans(
+              color: colors.onSurface.withValues(alpha: 0.5),
+            ),
+          ),
+        ),
+        TextButton(
+          onPressed: () {
+            final syncKey = _controller.text.trim();
+            if (syncKey.isEmpty) {
+              setState(() => _errorText = 'Please enter your email or Sync ID');
+              return;
+            }
+            Navigator.pop(context, syncKey);
+          },
+          child: Text(
+            'Restore',
+            style: GoogleFonts.dmSans(
+              color: colors.accent,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 // ── Shared bottom-sheet container ─────────────────────────────────────────────
 class _BottomSheetContainer extends StatelessWidget {
   final PhaseColors colors;
@@ -1454,14 +1720,16 @@ class _BottomSheetContainer extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final maxHeight = MediaQuery.of(context).size.height * 0.86;
     return Container(
       margin: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+      constraints: BoxConstraints(maxHeight: maxHeight),
       padding: const EdgeInsets.fromLTRB(24, 24, 24, 16),
       decoration: BoxDecoration(
         color: colors.surface,
         borderRadius: BorderRadius.circular(28),
       ),
-      child: child,
+      child: SingleChildScrollView(child: child),
     );
   }
 }

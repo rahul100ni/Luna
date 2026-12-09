@@ -10,6 +10,7 @@ import '../../core/models/log_entry.dart';
 import '../../core/providers/cycle_provider.dart';
 import '../../core/providers/theme_provider.dart';
 import '../../core/services/cycle_engine.dart';
+import '../../core/services/storage_service.dart';
 import '../../shared/widgets/bottom_nav.dart';
 
 class LogScreen extends ConsumerStatefulWidget {
@@ -21,10 +22,9 @@ class LogScreen extends ConsumerStatefulWidget {
 }
 
 class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserver {
-  DateTime get _targetDate {
-    final d = widget.initialDate ?? DateTime.now();
-    return DateTime(d.year, d.month, d.day);
-  }
+  late final DateTime _targetDate;
+  bool _loading = true;
+  bool _loadFailed = false;
 
   bool get _isLoggingToday {
     final now = DateTime.now();
@@ -50,6 +50,7 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
   // Period start state
   bool _periodStarted = false;
   bool _periodAlreadyLoggedToday = false;
+  DateTime? _pendingOverlapStopDate;
 
   // Symptoms
   final List<String> _symptoms = [];
@@ -73,54 +74,37 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      final entries = ref.read(logEntriesProvider);
-      final target = _targetDate;
-      LogEntry? targetEntry;
-      for (final e in entries) {
-        if (e.date.year == target.year &&
-            e.date.month == target.month &&
-            e.date.day == target.day) {
-          targetEntry = e;
-          break;
-        }
-      }
-      final profile = ref.read(profileProvider);
-      final isAnchoredTarget = profile?.lastPeriodStart != null &&
-          profile!.lastPeriodStart!.year == target.year &&
-          profile.lastPeriodStart!.month == target.month &&
-          profile.lastPeriodStart!.day == target.day;
+    final date = widget.initialDate ?? DateTime.now();
+    _targetDate = DateTime(date.year, date.month, date.day);
+    _loadDate();
+  }
 
-      if (targetEntry != null) {
-        final existing = targetEntry;
-        setState(() {
-          _existingEntryId = existing.id;
-          if (existing.mood != null) {
-            _mood = existing.mood!;
-            _moodSelected = true;
-          } else {
-            _moodSelected = false;
-          }
-          _energy = existing.energyLevel;
-          _flow = existing.flow;
-          _cramps = existing.cramps;
-          _sleep = existing.sleepQuality;
-          _symptoms.clear();
-          _symptoms.addAll(existing.symptoms);
-          if (existing.notes != null) {
-            _notesController.text = existing.notes!;
-          }
-          // Strictly true only if this target date is the true anchored cycle start
-          _periodAlreadyLoggedToday = isAnchoredTarget;
-          _periodStarted = _periodAlreadyLoggedToday;
-        });
-      } else if (isAnchoredTarget) {
-        setState(() {
-          _periodAlreadyLoggedToday = true;
-          _periodStarted = true;
-        });
-      }
-    });
+  Future<void> _loadDate() async {
+    try {
+      await ref.read(periodHistoryProvider.notifier).ready;
+      final existing = await StorageService.getLogForDate(_targetDate);
+      if (!mounted) return;
+      final anchored = ref.read(periodHistoryProvider).any(
+          (p) => p.startDate.calendarDaysDifference(_targetDate) == 0);
+      setState(() {
+        _existingEntryId = existing?.id;
+        _mood = existing?.mood ?? MoodLevel.decent;
+        _moodSelected = existing?.mood != null;
+        _energy = existing?.energyLevel;
+        _flow = existing?.flow;
+        _cramps = existing?.cramps;
+        _sleep = existing?.sleepQuality;
+        _symptoms..clear()..addAll(existing?.symptoms ?? []);
+        _notesController.text = existing?.notes ?? '';
+        _periodAlreadyLoggedToday = anchored;
+        _periodStarted = anchored;
+        _pendingOverlapStopDate = null;
+        _loadFailed = false;
+        _loading = false;
+      });
+    } catch (_) {
+      if (mounted) setState(() { _loadFailed = true; _loading = false; });
+    }
   }
 
   @override
@@ -142,6 +126,8 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
   }
 
   bool get _canSave =>
+      _existingEntryId != null ||
+      (_periodAlreadyLoggedToday && !_periodStarted) ||
       _moodSelected ||
       _energy != null ||
       _symptoms.isNotEmpty ||
@@ -172,21 +158,8 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
     setState(() => _isSaving = true);
 
     try {
+      final trimmedNotes = _notesController.text.trim();
       final entryId = _existingEntryId ?? const Uuid().v4();
-      final profile = ref.read(profileProvider);
-      final lastPeriod = profile?.lastPeriodStart;
-      final daysSinceAnchor = lastPeriod != null
-          ? _targetDate.calendarDaysDifference(lastPeriod)
-          : null;
-
-      // An active flow creates a new cycle start ONLY if no active cycle anchor exists
-      // or if the previous period start was >= 14 days ago (brand new cycle).
-      // Consecutive bleeding days (Day 2..13) are ongoing flow, NOT a new cycle start! (VISION Pillar Nine)
-      final isNewCycleStartFromFlow =
-          _flow != null && (daysSinceAnchor == null || daysSinceAnchor >= 14);
-
-      final shouldMarkPeriodStarted = _periodStarted || isNewCycleStartFromFlow;
-
       final entry = LogEntry(
         id: entryId,
         date: _targetDate,
@@ -196,19 +169,30 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
         cramps: _cramps,
         sleepQuality: _sleep,
         symptoms: _symptoms,
-        notes: _notesController.text.isEmpty ? null : _notesController.text,
-        periodStarted: shouldMarkPeriodStarted,
+        notes: trimmedNotes.isEmpty ? null : trimmedNotes,
+        periodStarted: _periodStarted,
       );
-      await ref.read(logEntriesProvider.notifier).addEntry(entry);
-
-      // Update cycle anchor and history ONLY when explicitly marked or a genuine new cycle starts
-      if (shouldMarkPeriodStarted) {
-        await ref.read(periodHistoryProvider.notifier).addPeriodStart(
-          _targetDate,
-          source: 'logged',
-        );
+      if (!entry.hasBiomarkerData && !entry.periodStarted) {
+        if (_existingEntryId != null) {
+          await ref.read(logEntriesProvider.notifier).deleteEntry(_existingEntryId!);
+        } else if (_periodAlreadyLoggedToday) {
+          final anchored = ref.read(periodHistoryProvider).where(
+              (p) => p.startDate.calendarDaysDifference(_targetDate) == 0).firstOrNull;
+          if (anchored != null) {
+            await ref.read(periodHistoryProvider.notifier).removePeriodEntry(anchored.id);
+          }
+        }
+      } else {
+        if (entry.periodStarted && _pendingOverlapStopDate != null) {
+          await ref
+              .read(periodHistoryProvider.notifier)
+              .recordPeriodStop(_pendingOverlapStopDate!);
+          _pendingOverlapStopDate = null;
+        }
+        await ref.read(logEntriesProvider.notifier).addEntry(entry,
+            removeStart: _periodAlreadyLoggedToday && !_periodStarted);
       }
-
+      if (!mounted) return;
       setState(() {
         _saved = true;
       });
@@ -219,6 +203,10 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
         } else {
           context.go('/home');
         }
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not save this log: $e')));
       }
     } finally {
       if (mounted) {
@@ -234,7 +222,7 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
       isScrollControlled: true,
       builder: (_) => StatefulBuilder(
         builder: (ctx, setSheetState) {
-          return Container(
+          return SingleChildScrollView(child: Container(
             padding: EdgeInsets.only(
               bottom: MediaQuery.of(ctx).viewInsets.bottom + 20,
               top: 24,
@@ -491,7 +479,7 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                 ),
               ],
             ),
-          );
+          ));
         },
       ),
     );
@@ -499,22 +487,30 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
 
   @override
   Widget build(BuildContext context) {
+    if (_loading) return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    if (_loadFailed) {
+      return Scaffold(body: Center(child: TextButton(
+          onPressed: _loadDate, child: const Text('Could not load this log. Retry'))));
+    }
     final colors = ref.watch(phaseColorsProvider);
-    final cycleState = ref.watch(cycleStateProvider);
     final profile = ref.watch(profileProvider);
+    final cycleState = profile == null ? null : CycleEngine.calculateForDate(profile, _targetDate,
+        periodHistory: ref.watch(periodHistoryProvider), isCycleLengthUnknown: ref.watch(isCycleLengthUnknownProvider));
     final hasCycleAnchor =
-        profile?.lastPeriodStart != null && (cycleState?.dayOfCycle ?? 0) > 0;
+        ref.watch(hasCycleAnchorProvider) && (cycleState?.dayOfCycle ?? 0) > 0;
 
     // ── Phase & Pattern based energy suggestion (dynamic baseline) ─────────
     final phase = cycleState?.phase;
+    final isPhaseCalibrating = cycleState?.isPhaseCalibrating ?? false;
     final patternProfile = ref.watch(patternProfileProvider);
     final bool isPersonalized = hasCycleAnchor &&
+        !isPhaseCalibrating &&
         phase != null &&
         patternProfile.hasSufficientData &&
         patternProfile.phaseEnergyAverages.containsKey(phase);
 
     final int suggestedEnergy;
-    if (!hasCycleAnchor || phase == null) {
+    if (!hasCycleAnchor || phase == null || isPhaseCalibrating) {
       suggestedEnergy = 3; // neutral middle
     } else if (isPersonalized) {
       final userAvg = patternProfile.phaseEnergyAverages[phase]!;
@@ -532,20 +528,17 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
     // Contextual period started toggle visibility:
     // Hidden only when user is already in the middle of an active period (Day 2..periodLength)
     // and hasn't toggled it today.
-    final lastPeriod = profile?.lastPeriodStart;
+    final lastPeriod = profile == null ? null :
+        CycleEngine.findCycleStart(_targetDate, profile, ref.watch(periodHistoryProvider));
     final now = DateTime.now();
     final isToday = _targetDate.year == now.year &&
         _targetDate.month == now.month &&
         _targetDate.day == now.day;
     final daysSinceAnchor = lastPeriod != null ? _targetDate.calendarDaysDifference(lastPeriod) : null;
-    final isMidCycleDay2To13 = daysSinceAnchor != null &&
-        daysSinceAnchor >= 1 &&
-        daysSinceAnchor < 14;
     final isBleedWindow = daysSinceAnchor != null &&
         daysSinceAnchor >= 0 &&
         daysSinceAnchor <= 10;
     final showFlowOnMainScreen = _periodStarted || isBleedWindow || _flow != null;
-    final showPeriodStartedToggle = !isMidCycleDay2To13;
 
     // Inline detail badge for summary (no duplicate flow if shown on main)
     final List<String> detailSet = [
@@ -618,8 +611,12 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                           ),
                           child: Text(
                             _isLoggingToday
-                                ? 'Day ${cycleState.dayOfCycle} · ${cycleState.phaseInfo.name}'
-                                : '${DateFormat('MMM d').format(_targetDate)} · ${cycleState.phaseInfo.name}',
+                                ? (isPhaseCalibrating
+                                    ? 'Day ${cycleState.dayOfCycle} · Calibrating'
+                                    : 'Day ${cycleState.dayOfCycle} · ${cycleState.phaseInfo.name}')
+                                : (isPhaseCalibrating
+                                    ? '${DateFormat('MMM d').format(_targetDate)} · Calibrating'
+                                    : '${DateFormat('MMM d').format(_targetDate)} · ${cycleState.phaseInfo.name}'),
                             style: GoogleFonts.dmSans(
                               fontSize: 11,
                               fontWeight: FontWeight.w700,
@@ -753,10 +750,160 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                         ),
 
                         // ── Contextual Period Started Toggle (Day 1 / New Cycle) ───
-                        if (showPeriodStartedToggle) ...[
+                        ...[
                           const SizedBox(height: 18),
                           GestureDetector(
-                            onTap: () => setState(() => _periodStarted = !_periodStarted),
+                            onTap: () async {
+                              if (!_periodStarted && !_periodAlreadyLoggedToday) {
+                                final history = ref.read(periodHistoryProvider);
+                                final conflict = CycleEngine.inspectStartCandidate(
+                                  _targetDate,
+                                  history,
+                                );
+                                if (conflict.overlappingPeriod != null) {
+                                  final overlap = conflict.overlappingPeriod!;
+                                  final choice = await showDialog<String>(
+                                    context: context,
+                                    builder: (ctx) => AlertDialog(
+                                      backgroundColor: colors.surface,
+                                      shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(20),
+                                      ),
+                                      title: Text(
+                                        'Overlaps recorded period',
+                                        style: GoogleFonts.cormorantGaramond(
+                                          fontSize: 22,
+                                          fontWeight: FontWeight.w700,
+                                          color: colors.onSurface,
+                                        ),
+                                      ),
+                                      content: Text(
+                                        '${DateFormat('MMM d').format(_targetDate)} falls inside your recorded period (${DateFormat('MMM d').format(overlap.startDate)}–${DateFormat('MMM d').format(overlap.endDate!)}). Log ongoing flow instead?',
+                                        style: GoogleFonts.dmSans(
+                                          fontSize: 13,
+                                          color: colors.onSurface.withValues(alpha: 0.72),
+                                          height: 1.45,
+                                        ),
+                                      ),
+                                      actions: [
+                                        TextButton(
+                                          onPressed: () => Navigator.pop(ctx),
+                                          child: Text('Cancel', style: TextStyle(color: colors.onSurface.withValues(alpha: 0.5))),
+                                        ),
+                                        TextButton(
+                                          onPressed: () => Navigator.pop(ctx, 'flow'),
+                                          child: Text('Ongoing flow', style: TextStyle(color: colors.accent)),
+                                        ),
+                                        TextButton(
+                                          onPressed: () => Navigator.pop(ctx, 'start'),
+                                          child: Text('New cycle start', style: TextStyle(color: colors.primary, fontWeight: FontWeight.w700)),
+                                        ),
+                                      ],
+                                    ),
+                                  );
+                                  if (!mounted || choice == null) return;
+                                  if (choice == 'flow') {
+                                    setState(() => _flow ??= FlowLevel.medium);
+                                    return;
+                                  }
+                                  _pendingOverlapStopDate = _targetDate.addCalendarDays(-1);
+                                } else if (conflict.nearbyLaterPeriod != null &&
+                                    conflict.nearbyEarlierPeriod == null) {
+                                  final nextStart = conflict.nearbyLaterPeriod!;
+                                  final gap = nextStart.startDate
+                                      .calendarDaysDifference(_targetDate.toCalendarDate());
+                                  final choice = await showDialog<String>(
+                                    context: context,
+                                    builder: (ctx) => AlertDialog(
+                                      backgroundColor: colors.surface,
+                                      shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(20),
+                                      ),
+                                      title: Text(
+                                        'Nearby recorded start',
+                                        style: GoogleFonts.cormorantGaramond(
+                                          fontSize: 22,
+                                          fontWeight: FontWeight.w700,
+                                          color: colors.onSurface,
+                                        ),
+                                      ),
+                                      content: Text(
+                                        'You already have a period starting ${DateFormat('MMM d').format(nextStart.startDate)} ($gap days later). Did you mean to add a separate cycle start here?',
+                                        style: GoogleFonts.dmSans(
+                                          fontSize: 13,
+                                          color: colors.onSurface.withValues(alpha: 0.72),
+                                          height: 1.45,
+                                        ),
+                                      ),
+                                      actions: [
+                                        TextButton(
+                                          onPressed: () => Navigator.pop(ctx),
+                                          child: Text('Cancel', style: TextStyle(color: colors.onSurface.withValues(alpha: 0.5))),
+                                        ),
+                                        TextButton(
+                                          onPressed: () => Navigator.pop(ctx, 'start'),
+                                          child: Text('Separate start', style: TextStyle(color: colors.primary, fontWeight: FontWeight.w700)),
+                                        ),
+                                      ],
+                                    ),
+                                  );
+                                  if (!mounted || choice != 'start') return;
+                                } else if (daysSinceAnchor != null &&
+                                    daysSinceAnchor >= 1 &&
+                                    daysSinceAnchor < 14) {
+                                  final choice = await showDialog<String>(
+                                    context: context,
+                                    builder: (ctx) => AlertDialog(
+                                      backgroundColor: colors.surface,
+                                      shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(20),
+                                      ),
+                                      title: Text(
+                                        'New cycle or ongoing flow?',
+                                        style: GoogleFonts.cormorantGaramond(
+                                          fontSize: 22,
+                                          fontWeight: FontWeight.w700,
+                                          color: colors.onSurface,
+                                        ),
+                                      ),
+                                      content: Text(
+                                        'You are on Day ${daysSinceAnchor + 1} of an active cycle. Did your current period just continue, or did a new cycle start here?',
+                                        style: GoogleFonts.dmSans(
+                                          fontSize: 13,
+                                          color: colors.onSurface.withValues(alpha: 0.72),
+                                          height: 1.45,
+                                        ),
+                                      ),
+                                      actions: [
+                                        TextButton(
+                                          onPressed: () => Navigator.pop(ctx),
+                                          child: Text('Cancel', style: TextStyle(color: colors.onSurface.withValues(alpha: 0.5))),
+                                        ),
+                                        TextButton(
+                                          onPressed: () => Navigator.pop(ctx, 'flow'),
+                                          child: Text('Ongoing flow', style: TextStyle(color: colors.accent)),
+                                        ),
+                                        TextButton(
+                                          onPressed: () => Navigator.pop(ctx, 'start'),
+                                          child: Text('New cycle start', style: TextStyle(color: colors.primary, fontWeight: FontWeight.w700)),
+                                        ),
+                                      ],
+                                    ),
+                                  );
+                                  if (!mounted || choice == null) return;
+                                  if (choice == 'flow') {
+                                    setState(() => _flow ??= FlowLevel.medium);
+                                    return;
+                                  }
+                                }
+                              }
+                              setState(() {
+                                _periodStarted = !_periodStarted;
+                                if (!_periodStarted) {
+                                  _pendingOverlapStopDate = null;
+                                }
+                              });
+                            },
                             behavior: HitTestBehavior.opaque,
                             child: AnimatedContainer(
                               duration: const Duration(milliseconds: 200),
@@ -826,25 +973,30 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                             children: [
                               Row(
                                 children: [
-                                  Text(
-                                    'PERIOD FLOW · DAY ${daysSinceAnchor != null ? daysSinceAnchor + 1 : 1}',
-                                    style: GoogleFonts.dmSans(
-                                      fontSize: 10,
-                                      fontWeight: FontWeight.w700,
-                                      color: colors.onSurface.withValues(alpha: 0.35),
-                                      letterSpacing: 1.2,
+                                  Expanded(
+                                    child: Text(
+                                      'PERIOD FLOW · DAY ${daysSinceAnchor != null ? daysSinceAnchor + 1 : 1}',
+                                      overflow: TextOverflow.ellipsis,
+                                      style: GoogleFonts.dmSans(
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w700,
+                                        color: colors.onSurface.withValues(alpha: 0.35),
+                                        letterSpacing: 1.2,
+                                      ),
                                     ),
                                   ),
-                                  const Spacer(),
                                   if (_flow != null)
                                     GestureDetector(
                                       onTap: () => setState(() => _flow = null),
-                                      child: Text(
-                                        'Clear',
-                                        style: GoogleFonts.dmSans(
-                                          fontSize: 11,
-                                          color: colors.onSurface.withValues(alpha: 0.4),
-                                          decoration: TextDecoration.underline,
+                                      child: Padding(
+                                        padding: const EdgeInsets.only(left: 8),
+                                        child: Text(
+                                          'Clear',
+                                          style: GoogleFonts.dmSans(
+                                            fontSize: 11,
+                                            color: colors.onSurface.withValues(alpha: 0.4),
+                                            decoration: TextDecoration.underline,
+                                          ),
                                         ),
                                       ),
                                     ),
@@ -902,7 +1054,7 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
 
                           // Adaptive symptom suggestion set
                           final suggestedLabels = <String>{};
-                          if (hasCycleAnchor && currentPhase != null) {
+                          if (hasCycleAnchor && currentPhase != null && !isPhaseCalibrating) {
                             switch (currentPhase) {
                               case CyclePhase.menstrual:
                                 suggestedLabels.addAll(['Tired', 'Bloating', 'Headache', 'Sad', 'Tender']);
@@ -931,8 +1083,8 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
 
                           // Sort symptoms: selected first, suggested next, remainder last
                           final sortedSymptoms = [..._quickSymptoms]..sort((a, b) {
-                              final keyA = '${a['e']} ${a['l']}';
-                              final keyB = '${b['e']} ${b['l']}';
+                              final keyA = LogEntry.canonicalizeSymptom(a['l']!);
+                              final keyB = LogEntry.canonicalizeSymptom(b['l']!);
                               final selA = _symptoms.contains(keyA);
                               final selB = _symptoms.contains(keyB);
                               if (selA != selB) return selA ? -1 : 1;
@@ -949,23 +1101,29 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                             children: [
                               Row(
                                 children: [
-                                  Text(
-                                    'WHAT\'S GOING ON',
-                                    style: GoogleFonts.dmSans(
-                                      fontSize: 10,
-                                      fontWeight: FontWeight.w700,
-                                      color: colors.onSurface.withValues(alpha: 0.35),
-                                      letterSpacing: 1.2,
+                                  Flexible(
+                                    child: Text(
+                                      'WHAT\'S GOING ON',
+                                      overflow: TextOverflow.ellipsis,
+                                      style: GoogleFonts.dmSans(
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w700,
+                                        color: colors.onSurface.withValues(alpha: 0.35),
+                                        letterSpacing: 1.2,
+                                      ),
                                     ),
                                   ),
                                   if (hasCycleAnchor && suggestedLabels.isNotEmpty) ...[
                                     const SizedBox(width: 8),
-                                    Text(
-                                      '· Adaptive to your rhythm',
-                                      style: GoogleFonts.dmSans(
-                                        fontSize: 10,
-                                        fontWeight: FontWeight.w500,
-                                        color: colors.accent.withValues(alpha: 0.7),
+                                    Expanded(
+                                      child: Text(
+                                        '· Adaptive to your rhythm',
+                                        overflow: TextOverflow.ellipsis,
+                                        style: GoogleFonts.dmSans(
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.w500,
+                                          color: colors.accent.withValues(alpha: 0.7),
+                                        ),
                                       ),
                                     ),
                                   ],
@@ -976,7 +1134,7 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                                 spacing: 8,
                                 runSpacing: 8,
                                 children: sortedSymptoms.map((s) {
-                                  final key = '${s['e']} ${s['l']}';
+                                  final key = LogEntry.canonicalizeSymptom(s['l']!);
                                   final sel = _symptoms.contains(key);
                                   final isSuggested = hasCycleAnchor && suggestedLabels.contains(s['l']);
 
@@ -1145,7 +1303,7 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                                   : Text(
                                       _saved
                                           ? 'Saved ✓'
-                                          : (_canSave ? 'Save today 💜' : 'Record your check-in 💜'),
+                                          : (_canSave ? (isToday ? 'Save today 💜' : 'Save log 💜') : 'Record your check-in 💜'),
                                       style: GoogleFonts.dmSans(
                                         fontSize: 17,
                                         fontWeight: FontWeight.w700,
@@ -1274,89 +1432,98 @@ class _EnergySection extends StatelessWidget {
                     color: colors.onSurface.withValues(alpha: 0.35),
                   ),
                 ),
+                const SizedBox(width: 8),
                 // Pinned right-aligned container with zero lateral drift or floating
-                SizedBox(
-                  height: 24,
-                  child: Stack(
-                    alignment: Alignment.centerRight,
-                    children: [
-                      // Predicted / Baseline readout
-                      AnimatedOpacity(
-                        opacity: hasValue ? 0.0 : 1.0,
-                        duration: const Duration(milliseconds: 180),
-                        curve: Curves.easeOut,
-                        child: IgnorePointer(
-                          ignoring: hasValue,
-                          child: GestureDetector(
-                            onTap: () => onChanged(suggestedEnergy),
-                            behavior: HitTestBehavior.opaque,
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 2),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Container(
-                                    width: 5,
-                                    height: 5,
-                                    decoration: BoxDecoration(
-                                      shape: BoxShape.circle,
-                                      color: colors.accent.withValues(alpha: 0.70),
+                Expanded(
+                  child: SizedBox(
+                    height: 24,
+                    child: Stack(
+                      alignment: Alignment.centerRight,
+                      children: [
+                        // Predicted / Baseline readout
+                        AnimatedOpacity(
+                          opacity: hasValue ? 0.0 : 1.0,
+                          duration: const Duration(milliseconds: 180),
+                          curve: Curves.easeOut,
+                          child: IgnorePointer(
+                            ignoring: hasValue,
+                            child: GestureDetector(
+                              onTap: () => onChanged(suggestedEnergy),
+                              behavior: HitTestBehavior.opaque,
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(vertical: 2),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Container(
+                                      width: 5,
+                                      height: 5,
+                                      decoration: BoxDecoration(
+                                        shape: BoxShape.circle,
+                                        color: colors.accent.withValues(alpha: 0.70),
+                                      ),
                                     ),
-                                  ),
-                                  const SizedBox(width: 6),
-                                  Text(
-                                    isPersonalized
-                                        ? 'Your usual · ${_words[suggestedEnergy - 1]}'
-                                        : 'Predicted · ${_words[suggestedEnergy - 1]}',
-                                    style: GoogleFonts.dmSans(
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w500,
-                                      color: colors.accent.withValues(alpha: 0.72),
+                                    const SizedBox(width: 6),
+                                    Flexible(
+                                      child: Text(
+                                        isPersonalized
+                                            ? 'Your usual · ${_words[suggestedEnergy - 1]}'
+                                            : 'Predicted · ${_words[suggestedEnergy - 1]}',
+                                        overflow: TextOverflow.ellipsis,
+                                        style: GoogleFonts.dmSans(
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w500,
+                                          color: colors.accent.withValues(alpha: 0.72),
+                                        ),
+                                      ),
                                     ),
-                                  ),
-                                ],
+                                  ],
+                                ),
                               ),
                             ),
                           ),
                         ),
-                      ),
 
-                      // Confirmed user readout (pinned to exact same right margin)
-                      AnimatedOpacity(
-                        opacity: hasValue ? 1.0 : 0.0,
-                        duration: const Duration(milliseconds: 180),
-                        curve: Curves.easeOut,
-                        child: IgnorePointer(
-                          ignoring: !hasValue,
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                _words[(energy ?? suggestedEnergy).clamp(1, 5) - 1],
-                                style: GoogleFonts.dmSans(
-                                  fontSize: 14,
-                                  fontWeight: FontWeight.w600,
-                                  color: colors.accent,
-                                ),
-                              ),
-                              const SizedBox(width: 6),
-                              GestureDetector(
-                                onTap: () => onChanged(null),
-                                behavior: HitTestBehavior.opaque,
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-                                  child: Icon(
-                                    Icons.close_rounded,
-                                    size: 13,
-                                    color: colors.onSurface.withValues(alpha: 0.35),
+                        // Confirmed user readout (pinned to exact same right margin)
+                        AnimatedOpacity(
+                          opacity: hasValue ? 1.0 : 0.0,
+                          duration: const Duration(milliseconds: 180),
+                          curve: Curves.easeOut,
+                          child: IgnorePointer(
+                            ignoring: !hasValue,
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    _words[(energy ?? suggestedEnergy).clamp(1, 5) - 1],
+                                    overflow: TextOverflow.ellipsis,
+                                    style: GoogleFonts.dmSans(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w600,
+                                      color: colors.accent,
+                                    ),
                                   ),
                                 ),
-                              ),
-                            ],
+                                const SizedBox(width: 6),
+                                GestureDetector(
+                                  onTap: () => onChanged(null),
+                                  behavior: HitTestBehavior.opaque,
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                                    child: Icon(
+                                      Icons.close_rounded,
+                                      size: 13,
+                                      color: colors.onSurface.withValues(alpha: 0.35),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ],

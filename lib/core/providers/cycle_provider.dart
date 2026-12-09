@@ -1,5 +1,4 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:uuid/uuid.dart';
 import '../models/user_profile.dart';
 import '../models/log_entry.dart';
 import '../models/period_entry.dart';
@@ -10,13 +9,26 @@ import '../services/pattern_analysis_service.dart';
 import '../services/cloud_ground_truth_service.dart';
 import '../constants/phase_constants.dart';
 
+class CycleBaselineDrift {
+  final int currentBaseline;
+  final int suggestedBaseline;
+  final int cyclesAnalyzed;
+
+  const CycleBaselineDrift({
+    required this.currentBaseline,
+    required this.suggestedBaseline,
+    required this.cyclesAnalyzed,
+  });
+}
+
 // -- Profile Provider -----------------------------------------------------------
-final profileProvider = StateNotifierProvider<ProfileNotifier, UserProfile?>((_) {
-  return ProfileNotifier();
+final profileProvider = StateNotifierProvider<ProfileNotifier, UserProfile?>((ref) {
+  return ProfileNotifier(ref);
 });
 
 class ProfileNotifier extends StateNotifier<UserProfile?> {
-  ProfileNotifier() : super(null) {
+  final Ref _ref;
+  ProfileNotifier(this._ref) : super(null) {
     _load();
   }
 
@@ -26,8 +38,15 @@ class ProfileNotifier extends StateNotifier<UserProfile?> {
 
   Future<void> saveProfile(UserProfile profile) async {
     await StorageService.saveProfile(profile);
+    await StorageService.invalidateDailyAiCaches();
+    if (!mounted) return;
     state = profile;
-    final cycleState = CycleEngine.calculate(profile);
+    final history = _ref.read(periodHistoryProvider);
+    final cycleState = CycleEngine.calculate(
+      profile,
+      periodHistory: history,
+      isCycleLengthUnknown: StorageService.isCycleLengthUnknown(),
+    );
     NotificationService.schedulePhaseNotifications(cycleState);
     CloudGroundTruthService.syncAll();
   }
@@ -35,30 +54,48 @@ class ProfileNotifier extends StateNotifier<UserProfile?> {
   /// Syncs profile.lastPeriodStart. Internal use only.
   /// External callers must use PeriodHistoryNotifier.addPeriodStart().
   Future<void> syncLastPeriod(DateTime? date) async {
-    if (state == null) return;
+    if (!mounted || state == null) return;
     final updated = date == null
         ? state!.copyWith(clearLastPeriod: true)
-        : state!.copyWith(lastPeriodStart: date);
+        : state!.copyWith(lastPeriodStart: date.toCalendarDate());
     await StorageService.saveProfile(updated);
+    await StorageService.invalidateDailyAiCaches();
+    if (!mounted) return;
     state = updated;
-    final cycleState = CycleEngine.calculate(updated);
+    final history = _ref.read(periodHistoryProvider);
+    final cycleState = CycleEngine.calculate(
+      updated,
+      periodHistory: history,
+      isCycleLengthUnknown: StorageService.isCycleLengthUnknown(),
+    );
     NotificationService.schedulePhaseNotifications(cycleState);
     CloudGroundTruthService.syncAll();
   }
 
   Future<void> updateCycleLengths({int? cycleLength, int? periodLength}) async {
-    if (state == null) return;
+    if (!mounted || state == null) return;
     final updated = state!.copyWith(
       averageCycleLength: cycleLength,
       averagePeriodLength: periodLength,
     );
     await StorageService.saveProfile(updated);
+    await StorageService.invalidateDailyAiCaches();
+    if (!mounted) return;
     state = updated;
+    final history = _ref.read(periodHistoryProvider);
+    final cycleState = CycleEngine.calculate(
+      updated,
+      periodHistory: history,
+      isCycleLengthUnknown: StorageService.isCycleLengthUnknown(),
+    );
+    NotificationService.schedulePhaseNotifications(cycleState);
     CloudGroundTruthService.syncAll();
   }
 
   Future<void> clear() async {
     await StorageService.clearProfile();
+    await StorageService.invalidateDailyAiCaches();
+    await NotificationService.cancelAll();
     state = null;
   }
 }
@@ -73,302 +110,155 @@ class PeriodHistoryNotifier extends StateNotifier<List<PeriodEntry>> {
   final Ref _ref;
   bool _isLoaded = false;
   Future<void>? _loadFuture;
-  bool _isAdding = false;
+  Future<void> get ready => _loadFuture ?? Future.value();
 
   PeriodHistoryNotifier(this._ref) : super([]) {
     _loadFuture = _load();
   }
 
   Future<void> _load() async {
-    await StorageService.migrateLegacyPeriodStarts();
-    state = await StorageService.getPeriodHistory();
+    final loaded = await StorageService.getPeriodHistory();
+    if (!mounted) return;
+    state = loaded;
     _isLoaded = true;
+    await _syncAnchorWithProfile();
+  }
 
-    // Ensure profile anchor matches the most recent period start in history
+  /// Keeps [UserProfile.lastPeriodStart] aligned with the newest period start in [state].
+  Future<void> _syncAnchorWithProfile() async {
+    if (!mounted) return;
     final profile = _ref.read(profileProvider);
     if (state.isNotEmpty) {
-      final mostRecent = state.first.startDate;
-      if (profile != null && profile.lastPeriodStart != mostRecent) {
+      final mostRecent = state.first.startDate.toCalendarDate();
+      final currentAnchor = profile?.lastPeriodStart?.toCalendarDate();
+      if (profile != null &&
+          (currentAnchor == null || currentAnchor.calendarDaysDifference(mostRecent) != 0)) {
         await _ref.read(profileProvider.notifier).syncLastPeriod(mostRecent);
       }
     } else if (profile?.lastPeriodStart != null) {
-      // Migrate existing profile anchor into period_history if history was empty
-      await addPeriodStart(profile!.lastPeriodStart!, source: 'profile');
+      await _ref.read(profileProvider.notifier).syncLastPeriod(null);
     }
   }
 
   /// The single correct entry point for recording a period start anywhere in the app.
   /// Idempotent: safe to call multiple times for the same date.
   Future<void> addPeriodStart(DateTime date, {String source = 'logged'}) async {
-    // Normalise to midnight to eliminate time-of-day drift in gap calculations
-    final normDate = DateTime(date.year, date.month, date.day);
+    final normDate = date.toCalendarDate();
 
     if (!_isLoaded && _loadFuture != null) {
       await _loadFuture;
     }
 
-    // Fast idempotency check: skip if we already have this exact date
-    final alreadyExists = state.any((p) =>
-        p.startDate.year == normDate.year &&
-        p.startDate.month == normDate.month &&
-        p.startDate.day == normDate.day);
+    if (state.any((p) => p.startDate.calendarDaysDifference(normDate) == 0)) return;
+    await StorageService.savePeriodEntry(
+        PeriodEntry(id: PeriodEntry.newId(), startDate: normDate, source: source),
+        markStart: true, addOnly: true);
+    await _refreshAfterAnchorChange();
+  }
 
-    if (alreadyExists) {
-      final mostRecent = state.isNotEmpty ? state.first.startDate : normDate;
-      await _ref.read(profileProvider.notifier).syncLastPeriod(mostRecent);
-      return;
-    }
-
-    // Check if there is an existing entry within 14 days
-    // Biological human cycles cannot be < 14 days.
-    final nearby = state.where((p) {
-      final pNorm = DateTime(p.startDate.year, p.startDate.month, p.startDate.day);
-      return (pNorm.difference(normDate).inDays.abs()) < 14;
-    }).firstOrNull;
-
-    if (nearby != null) {
-      final pNorm = DateTime(nearby.startDate.year, nearby.startDate.month, nearby.startDate.day);
-      final isExplicitCorrection = source == 'correction' ||
-          source == 'ai_correction' ||
-          source == 'settings';
-
-      if (isExplicitCorrection) {
-        await editPeriodEntry(nearby.id, normDate);
-        return;
-      }
-
-      // If user marks an earlier date (e.g. correcting start date backwards from 21st to 20th)
-      if (normDate.isBefore(pNorm)) {
-        await editPeriodEntry(nearby.id, normDate);
-        return;
-      }
-
-      // If normDate is after an existing period start within 14 days, it is consecutive bleeding / Day 2+
-      // It must NEVER overwrite or push forward Day 1 of the period! (VISION Pillar Nine)
-      return;
-    }
-
-    if (_isAdding) {
-      await Future.delayed(const Duration(milliseconds: 100));
-      if (state.any((p) =>
-          p.startDate.year == normDate.year &&
-          p.startDate.month == normDate.month &&
-          p.startDate.day == normDate.day)) {
-        return;
-      }
-    }
-
-    _isAdding = true;
-    try {
-      final entry = PeriodEntry(
-        id: PeriodEntry.newId(),
-        startDate: normDate,
-        source: source,
+  Future<void> _refreshAfterAnchorChange() async {
+    final loaded = await StorageService.getPeriodHistory();
+    if (!mounted) return;
+    state = loaded;
+    await _ref.read(logEntriesProvider.notifier).refresh();
+    if (!mounted) return;
+    await _ref.read(profileProvider.notifier).syncLastPeriod(state.firstOrNull?.startDate);
+    if (!mounted) return;
+    await _recomputeCycleLength();
+    await StorageService.invalidateDailyAiCaches();
+    final profile = _ref.read(profileProvider);
+    if (profile != null) {
+      final cycleState = CycleEngine.calculate(
+        profile,
+        periodHistory: state,
+        isCycleLengthUnknown: StorageService.isCycleLengthUnknown(),
       );
-      await StorageService.savePeriodEntry(entry);
-      // Reload fresh list to guarantee perfect deduplication from DB
-      state = await StorageService.getPeriodHistory();
-
-      // Sync profile anchor to the most recent known period start
-      final mostRecent = state.isNotEmpty ? state.first.startDate : normDate;
-      await _ref.read(profileProvider.notifier).syncLastPeriod(mostRecent);
-
-      // Ensure LogEntry for this date has periodStarted = true without cascading
-      await _ref.read(logEntriesProvider.notifier).setPeriodStartedForDate(normDate, true);
-
-      // If there is an immediately preceding cycle anchor, calculate and lock its actualCycleLength
-      final sortedBefore = state.where((p) => p.startDate.isBefore(normDate)).toList()
-        ..sort((a, b) => b.startDate.compareTo(a.startDate));
-      if (sortedBefore.isNotEmpty) {
-        final prev = sortedBefore.first;
-        final gap = normDate.difference(DateTime(prev.startDate.year, prev.startDate.month, prev.startDate.day)).inDays;
-        if (gap > 0 && prev.actualCycleLength != gap) {
-          final updatedPrev = prev.copyWith(actualCycleLength: gap);
-          await StorageService.savePeriodEntry(updatedPrev);
-          state = await StorageService.getPeriodHistory();
-        }
-      }
-
-      // Recompute average cycle length from actual gap history
-      _recomputeCycleLength();
-
-      // Background Ground-Truth Cloud Sync (non-blocking)
-      CloudGroundTruthService.syncAll();
-    } finally {
-      _isAdding = false;
+      NotificationService.schedulePhaseNotifications(cycleState);
     }
   }
 
-  /// Updates a specific period entry by ID to a new date.
-  /// Works for ANY entry in history (current or past) without deleting adjacent cycles.
   Future<void> editPeriodEntry(String id, DateTime newDate) async {
-    final normNew = DateTime(newDate.year, newDate.month, newDate.day);
-
-    if (!_isLoaded && _loadFuture != null) {
-      await _loadFuture;
-    }
-
+    await ready;
     final entry = state.where((e) => e.id == id).firstOrNull;
-    if (entry == null) return;
-
-    final oldNorm = DateTime(entry.startDate.year, entry.startDate.month, entry.startDate.day);
-
-    // If date didn't change, do nothing
-    if (oldNorm.year == normNew.year &&
-        oldNorm.month == normNew.month &&
-        oldNorm.day == normNew.day) {
-      return;
+    if (entry == null) throw StateError('This period is no longer in history.');
+    final date = newDate.toCalendarDate();
+    if (entry.startDate.calendarDaysDifference(date) == 0) return;
+    if (state.any((e) => e.id != id && e.startDate.calendarDaysDifference(date) == 0)) {
+      throw StateError('A period already starts on this date.');
     }
-
-    // 1. Remove any other entry that already exists on normNew to avoid duplicates
-    final duplicates = state.where((p) =>
-        p.id != id &&
-        p.startDate.year == normNew.year &&
-        p.startDate.month == normNew.month &&
-        p.startDate.day == normNew.day).toList();
-    for (final d in duplicates) {
-      await StorageService.deletePeriodEntry(d.id);
+    final end = entry.endDate?.toCalendarDate();
+    if (end != null && end.isBefore(date)) {
+      throw StateError('The start must be on or before the recorded end.');
     }
-
-    // 2. Update the entry with new date in storage
-    final updated = PeriodEntry(
-      id: id,
-      startDate: normNew,
-      source: entry.source,
-    );
-    await StorageService.savePeriodEntry(updated);
-
-    // 3. Unmark old LogEntry if no flow was logged (using non-cascading method)
-    await _ref.read(logEntriesProvider.notifier).setPeriodStartedForDate(oldNorm, false);
-
-    // 4. Ensure LogEntry for normNew has periodStarted = true (using non-cascading method)
-    await _ref.read(logEntriesProvider.notifier).setPeriodStartedForDate(normNew, true);
-
-    // 5. Reload fresh history from DB
-    state = await StorageService.getPeriodHistory();
-
-    // 6. Sync profile anchor to the most recent period start in history
-    final mostRecent = state.isNotEmpty ? state.first.startDate : null;
-    await _ref.read(profileProvider.notifier).syncLastPeriod(mostRecent);
-
-    // 7. Recompute cycle length
-    _recomputeCycleLength();
-    CloudGroundTruthService.syncAll();
+    final otherAsc = state.where((e) => e.id != id).toList()
+      ..sort((a, b) => a.startDate.toCalendarDate().compareTo(b.startDate.toCalendarDate()));
+    for (final other in otherAsc) {
+      final oStart = other.startDate.toCalendarDate();
+      final oEnd = other.endDate?.toCalendarDate();
+      if (oStart.isBefore(date) && oEnd != null && !date.isAfter(oEnd)) {
+        throw StateError('This date overlaps with your previous recorded period.');
+      }
+      if (end != null && oStart.isAfter(date) && !oStart.isAfter(end)) {
+        throw StateError('This period end overlaps with the following recorded cycle.');
+      }
+    }
+    final updated = entry.copyWith(startDate: date,
+        bleedDurationDays: end == null ? null : end.calendarDaysDifference(date) + 1,
+        clearBleedDuration: end == null, clearActualCycleLength: true);
+    await StorageService.savePeriodEntry(updated, markStart: true, previousStart: entry.startDate);
+    await _refreshAfterAnchorChange();
   }
 
-  /// Explicitly updates or corrects the cycle period start date (e.g. from Settings or Calendar).
-  /// - If history is empty: inserts new entry for newDate and syncs profile.
-  /// - If newDate is a subsequent cycle (>= 14 days after latest anchor):
-  ///   appends new cycle entry, preserving previous history.
-  /// - Otherwise (correction of existing anchor):
-  ///   updates the anchor without wiping older history.
   Future<void> updatePeriodStart(DateTime newDate, {DateTime? oldDate}) async {
-    final normNew = DateTime(newDate.year, newDate.month, newDate.day);
-    DateTime? normOld = oldDate != null ? DateTime(oldDate.year, oldDate.month, oldDate.day) : null;
-
-    if (!_isLoaded && _loadFuture != null) {
-      await _loadFuture;
-    }
-
-    // Always fetch fresh state from SQLite
-    state = await StorageService.getPeriodHistory();
-
+    await ready;
     if (state.isEmpty) {
-      await addPeriodStart(normNew, source: 'settings');
+      await addPeriodStart(newDate, source: 'settings');
       return;
     }
-
-    normOld ??= state.first.startDate;
-
-    final latestDate = DateTime(state.first.startDate.year, state.first.startDate.month, state.first.startDate.day);
-
-    // If newDate is >= 14 days AFTER the latest date in history, it's a subsequent cycle
-    if (normNew.difference(latestDate).inDays >= 14) {
-      await addPeriodStart(normNew, source: 'settings');
-      return;
-    }
-
-    // If oldDate was NOT explicitly provided, check if normNew is >= 14 days away from ALL existing entries.
-    // If it is, this is a separate historical cycle (e.g. August 20 when latest is Sep 30), NOT an edit of the current cycle!
     if (oldDate == null) {
-      final nearby = state.where((p) {
-        final pNorm = DateTime(p.startDate.year, p.startDate.month, p.startDate.day);
-        return (pNorm.difference(normNew).inDays.abs()) < 14;
-      }).firstOrNull;
+      final nearby = state
+          .where((p) => newDate.calendarDaysDifference(p.startDate).abs() < 14)
+          .firstOrNull;
       if (nearby == null) {
-        await addPeriodStart(normNew, source: 'historical');
+        await addPeriodStart(newDate, source: 'ai');
         return;
       }
+      await editPeriodEntry(nearby.id, newDate);
+      return;
     }
-
-    // Find the target entry to correct
-    final target = state.where((p) =>
-        p.startDate.year == normOld!.year &&
-        p.startDate.month == normOld.month &&
-        p.startDate.day == normOld.day).firstOrNull ??
-        state.where((p) {
-          final pNorm = DateTime(p.startDate.year, p.startDate.month, p.startDate.day);
-          return (pNorm.difference(normNew).inDays.abs()) < 14;
-        }).firstOrNull ??
-        state.first;
-
-    // Clean up any accidental entries strictly AFTER normNew in the same cycle (< 14 days)
-    if (target.id == state.first.id) {
-      final phantomLater = state.where((p) {
-        final pNorm = DateTime(p.startDate.year, p.startDate.month, p.startDate.day);
-        return p.id != target.id && pNorm.isAfter(normNew) && pNorm.difference(normNew).inDays < 14;
-      }).toList();
-      for (final p in phantomLater) {
-        await StorageService.deletePeriodEntry(p.id);
-      }
-    }
-
-    final previousNormOld = normOld; // capture before editPeriodEntry
-    await editPeriodEntry(target.id, normNew);
-
-    // Orphaned-flag cleanup (Bug 3 fix):
-    // The old anchor day may have a log_entry with periodStarted:true.
-    // If the anchor moved to a different day, clear that flag so the
-    // calendar doesn't show a ghost period marker on the wrong date.
-    if (previousNormOld.year != normNew.year ||
-        previousNormOld.month != normNew.month ||
-        previousNormOld.day != normNew.day) {
-      final allLogs = await StorageService.getLogEntries(limit: 1825);
-      final orphanEntry = allLogs.where((e) =>
-          e.date.year == previousNormOld.year &&
-          e.date.month == previousNormOld.month &&
-          e.date.day == previousNormOld.day &&
-          e.periodStarted).firstOrNull;
-      if (orphanEntry != null) {
-        final cleaned = orphanEntry.copyWith(periodStarted: false);
-        await StorageService.saveLogEntry(cleaned);
-      }
-    }
+    final target = state
+        .where((e) => e.startDate.calendarDaysDifference(oldDate) == 0)
+        .firstOrNull;
+    if (target == null) throw StateError('The original period could not be found.');
+    await editPeriodEntry(target.id, newDate);
   }
 
-  /// Recomputes average cycle length only when sufficient completed cycles exist.
-  /// Clinically guarded: Requires at least 2 completed physiological cycle gaps (21 to 38 days)
-  /// so that single-cycle anomalies or outlier gaps never overwrite baseline.
-  void _recomputeCycleLength() {
-    if (state.length < 3) return; // At least 3 anchors needed for 2 completed cycles
-    final sorted = [...state]..sort((a, b) => a.startDate.compareTo(b.startDate));
+  /// Auto-calibrates cycle length ONLY when the user marked their baseline as unknown.
+  /// Explicitly configured user settings are never silently overwritten; sustained
+  /// multi-cycle shifts are surfaced via [cycleBaselineDriftProvider] instead.
+  Future<void> _recomputeCycleLength() async {
+    if (!StorageService.isCycleLengthUnknown()) return;
+    if (state.length < 4) return; // Need at least 3 completed physiological cycles
+    final sorted = [...state]
+      ..sort((a, b) => a.startDate.toCalendarDate().compareTo(b.startDate.toCalendarDate()));
     final validGaps = <int>[];
     for (int i = 1; i < sorted.length; i++) {
-      final a = DateTime.utc(sorted[i].startDate.year, sorted[i].startDate.month, sorted[i].startDate.day);
-      final b = DateTime.utc(sorted[i - 1].startDate.year, sorted[i - 1].startDate.month, sorted[i - 1].startDate.day);
-      final gap = a.difference(b).inDays;
-      // Normal physiological cycle window: 21 to 38 days (ACOG / FIGO standard)
-      if (gap >= 21 && gap <= 38) {
+      final gap = sorted[i].startDate.calendarDaysDifference(sorted[i - 1].startDate);
+      if (gap >= 21 && gap <= 45) {
         validGaps.add(gap);
       }
     }
-    if (validGaps.length < 2) return;
-    final recent = validGaps.length > 3 ? validGaps.sublist(validGaps.length - 3) : validGaps;
+    if (validGaps.length < 3) return;
+    final recent = validGaps.sublist(validGaps.length - 3);
     final avgCycle = (recent.reduce((a, b) => a + b) / recent.length).round();
     final profile = _ref.read(profileProvider);
-    if (profile != null && avgCycle != profile.averageCycleLength) {
-      _ref.read(profileProvider.notifier).updateCycleLengths(cycleLength: avgCycle);
-      StorageService.setCycleLengthCalibrated();
+    if (profile != null) {
+      final wasUnknown = StorageService.isCycleLengthUnknown();
+      await StorageService.setCycleLengthCalibrated();
+      await _ref.read(profileProvider.notifier).updateCycleLengths(cycleLength: avgCycle);
+      if (wasUnknown && mounted) {
+        _ref.read(_calibrationRevisionProvider.notifier).state++;
+      }
     }
   }
 
@@ -378,28 +268,30 @@ class PeriodHistoryNotifier extends StateNotifier<List<PeriodEntry>> {
     if (!_isLoaded && _loadFuture != null) {
       await _loadFuture;
     }
-    await updatePeriodStart(normPrev);
+    await updatePeriodStart(normPrev, oldDate: state.firstOrNull?.startDate);
   }
 
   /// Records the end of bleeding for the active cycle, locking its bleed duration
   /// so that future settings changes never alter this cycle's bleeding days.
   Future<void> recordPeriodStop(DateTime stopDate) async {
-    final normStop = DateTime(stopDate.year, stopDate.month, stopDate.day);
+    final normStop = stopDate.toCalendarDate();
     if (!_isLoaded && _loadFuture != null) {
       await _loadFuture;
     }
     state = await StorageService.getPeriodHistory();
     if (state.isEmpty) return;
 
-    // Find the cycle entry that started on or before normStop, newest first
-    final sorted = [...state]..sort((a, b) => b.startDate.compareTo(a.startDate));
-    final candidates = sorted.where((p) => !p.startDate.isAfter(normStop)).toList();
+    // Find the cycle entry whose calendar start date is on or before normStop, newest first
+    final sorted = [...state]
+      ..sort((a, b) => b.startDate.toCalendarDate().compareTo(a.startDate.toCalendarDate()));
+    final candidates = sorted
+        .where((p) => normStop.calendarDaysDifference(p.startDate.toCalendarDate()) >= 0)
+        .toList();
     if (candidates.isEmpty) return;
     final anchor = candidates.first;
 
-    final anchorDate = DateTime(anchor.startDate.year, anchor.startDate.month, anchor.startDate.day);
-    final days = normStop.difference(anchorDate).inDays + 1;
-    final bleedDays = days.clamp(1, 14);
+    final anchorDate = anchor.startDate.toCalendarDate();
+    final bleedDays = normStop.calendarDaysDifference(anchorDate) + 1;
 
     final updated = anchor.copyWith(
       endDate: normStop,
@@ -408,22 +300,37 @@ class PeriodHistoryNotifier extends StateNotifier<List<PeriodEntry>> {
     );
 
     await StorageService.savePeriodEntry(updated);
+    await StorageService.invalidateDailyAiCaches();
     state = await StorageService.getPeriodHistory();
+    await _ref.read(logEntriesProvider.notifier).recomputePeriodLength();
+    if (!mounted) return;
+    final profile = _ref.read(profileProvider);
+    if (profile != null) {
+      final cycleState = CycleEngine.calculate(
+        profile,
+        periodHistory: state,
+        isCycleLengthUnknown: StorageService.isCycleLengthUnknown(),
+      );
+      NotificationService.schedulePhaseNotifications(cycleState);
+    }
     CloudGroundTruthService.syncAll();
   }
 
   /// Clears the user-specified period stop date for the cycle containing [date],
   /// reverting to natural baseline or dynamically logged flow continuity.
   Future<void> clearPeriodStop(DateTime date) async {
-    final normDate = DateTime(date.year, date.month, date.day);
+    final normDate = date.toCalendarDate();
     if (!_isLoaded && _loadFuture != null) {
       await _loadFuture;
     }
     state = await StorageService.getPeriodHistory();
     if (state.isEmpty) return;
 
-    final sorted = [...state]..sort((a, b) => b.startDate.compareTo(a.startDate));
-    final candidates = sorted.where((p) => !p.startDate.isAfter(normDate)).toList();
+    final sorted = [...state]
+      ..sort((a, b) => b.startDate.toCalendarDate().compareTo(a.startDate.toCalendarDate()));
+    final candidates = sorted
+        .where((p) => normDate.calendarDaysDifference(p.startDate.toCalendarDate()) >= 0)
+        .toList();
     if (candidates.isEmpty) return;
     final anchor = candidates.first;
 
@@ -434,35 +341,32 @@ class PeriodHistoryNotifier extends StateNotifier<List<PeriodEntry>> {
     );
 
     await StorageService.savePeriodEntry(updated);
+    await StorageService.invalidateDailyAiCaches();
     state = await StorageService.getPeriodHistory();
     await _ref.read(logEntriesProvider.notifier).syncActiveCycleBleedDuration(anchor.startDate);
+    final profile = _ref.read(profileProvider);
+    if (profile != null) {
+      final cycleState = CycleEngine.calculate(
+        profile,
+        periodHistory: state,
+        isCycleLengthUnknown: StorageService.isCycleLengthUnknown(),
+      );
+      NotificationService.schedulePhaseNotifications(cycleState);
+    }
     CloudGroundTruthService.syncAll();
   }
 
   Future<void> removePeriodEntry(String id) async {
-    final entry = state.where((e) => e.id == id).firstOrNull;
     await StorageService.deletePeriodEntry(id);
-    state = state.where((e) => e.id != id).toList();
-    final mostRecent = state.isNotEmpty ? state.first.startDate : null;
-    await _ref.read(profileProvider.notifier).syncLastPeriod(mostRecent);
-
-    if (entry != null) {
-      final normDate = DateTime(entry.startDate.year, entry.startDate.month, entry.startDate.day);
-      await _ref.read(logEntriesProvider.notifier).setPeriodStartedForDate(normDate, false);
-    }
-
-    _recomputeCycleLength();
-    CloudGroundTruthService.syncAll();
-  }
-
-  Future<void> clearAll() async {
-    await StorageService.clearPeriodHistory();
-    state = [];
-    await _ref.read(profileProvider.notifier).syncLastPeriod(null);
+    await _refreshAfterAnchorChange();
   }
 
   Future<void> refresh() async {
-    state = await StorageService.getPeriodHistory();
+    final loaded = await StorageService.getPeriodHistory();
+    if (!mounted) return;
+    state = loaded;
+    _isLoaded = true;
+    await _syncAnchorWithProfile();
   }
 }
 
@@ -470,33 +374,29 @@ class PeriodHistoryNotifier extends StateNotifier<List<PeriodEntry>> {
 final cycleStateProvider = Provider<CycleState?>((ref) {
   final profile = ref.watch(profileProvider);
   final history = ref.watch(periodHistoryProvider);
+  final isUnknown = ref.watch(isCycleLengthUnknownProvider);
   if (profile == null) return null;
-  return CycleEngine.calculate(profile, periodHistory: history);
+  return CycleEngine.calculate(
+    profile,
+    periodHistory: history,
+    isCycleLengthUnknown: isUnknown,
+  );
 });
 
 // -- Cycle Anchor Presence Provider ---------------------------------------------
 final hasCycleAnchorProvider = Provider<bool>((ref) {
   final profile = ref.watch(profileProvider);
-  return profile?.lastPeriodStart != null;
+  final history = ref.watch(periodHistoryProvider);
+  return profile?.lastPeriodStart != null || history.isNotEmpty;
 });
+
+final _calibrationRevisionProvider = StateProvider<int>((ref) => 0);
 
 // -- Unknown Cycle Length State Provider ----------------------------------------
 final isCycleLengthUnknownProvider = Provider<bool>((ref) {
-  final history = ref.watch(periodHistoryProvider);
-  if (history.length >= 2) {
-    final sorted = [...history]..sort((a, b) => a.startDate.compareTo(b.startDate));
-    bool hasValidGap = false;
-    for (int i = 1; i < sorted.length; i++) {
-      final a = DateTime.utc(sorted[i].startDate.year, sorted[i].startDate.month, sorted[i].startDate.day);
-      final b = DateTime.utc(sorted[i - 1].startDate.year, sorted[i - 1].startDate.month, sorted[i - 1].startDate.day);
-      final gap = a.difference(b).inDays;
-      if (gap >= 14 && gap <= 60) {
-        hasValidGap = true;
-        break;
-      }
-    }
-    if (hasValidGap) return false;
-  }
+  ref.watch(profileProvider);
+  ref.watch(periodHistoryProvider);
+  ref.watch(_calibrationRevisionProvider);
   return StorageService.isCycleLengthUnknown();
 });
 
@@ -516,8 +416,37 @@ final cycleGapAnalysisProvider = Provider<CycleGapAnalysis>((ref) {
   return CycleEngine.analyzeGaps(profile, history, isCycleLengthUnknown: StorageService.isCycleLengthUnknown());
 });
 
+// -- Baseline Drift Suggestion Provider (non-destructive) ----------------------
+final cycleBaselineDriftProvider = Provider<CycleBaselineDrift?>((ref) {
+  final profile = ref.watch(profileProvider);
+  final history = ref.watch(periodHistoryProvider);
+  final isUnknown = ref.watch(isCycleLengthUnknownProvider);
+  if (profile == null || isUnknown || history.length < 4) return null;
+
+  final sorted = [...history]
+    ..sort((a, b) => a.startDate.toCalendarDate().compareTo(b.startDate.toCalendarDate()));
+  final validGaps = <int>[];
+  for (int i = 1; i < sorted.length; i++) {
+    final gap = sorted[i].startDate.calendarDaysDifference(sorted[i - 1].startDate);
+    if (gap >= 21 && gap <= 45) validGaps.add(gap);
+  }
+  if (validGaps.length < 3) return null;
+  final recent = validGaps.length > 5 ? validGaps.sublist(validGaps.length - 5) : validGaps;
+  final avg = (recent.reduce((a, b) => a + b) / recent.length).round();
+  if ((avg - profile.averageCycleLength).abs() < 2) return null;
+  return CycleBaselineDrift(
+    currentBaseline: profile.averageCycleLength,
+    suggestedBaseline: avg,
+    cyclesAnalyzed: recent.length,
+  );
+});
+
 // -- Unknown Period Length State Provider ---------------------------------------
 final isPeriodLengthUnknownProvider = Provider<bool>((ref) {
+  ref.watch(profileProvider);
+  ref.watch(periodHistoryProvider);
+  ref.watch(logEntriesProvider);
+  ref.watch(_calibrationRevisionProvider);
   return StorageService.isPeriodLengthUnknown();
 });
 
@@ -529,270 +458,302 @@ final logEntriesProvider =
 
 class LogEntriesNotifier extends StateNotifier<List<LogEntry>> {
   final Ref _ref;
+  Future<void>? _loadFuture;
+  Future<void> get ready => _loadFuture ?? Future.value();
+
   LogEntriesNotifier(this._ref) : super([]) {
-    _load();
+    _loadFuture = _load();
   }
 
   Future<void> _load() async {
+    await _ref.read(periodHistoryProvider.notifier).ready;
+    if (!mounted) return;
     // Use a generous limit (5 years) to ensure full longitudinal pattern analysis
-    state = await StorageService.getLogEntries(limit: 1825);
-    _recomputePeriodLength();
+    final loaded = await StorageService.getLogEntries(limit: 1825);
+    if (!mounted) return;
+    state = loaded;
+    await _recomputePeriodLength();
   }
 
-  /// Sets periodStarted flag for a given calendar date directly without cascading to PeriodHistoryNotifier.
-  Future<void> setPeriodStartedForDate(DateTime date, bool started) async {
-    final normDate = DateTime(date.year, date.month, date.day);
-    final index = state.indexWhere((e) =>
-        e.date.year == normDate.year &&
-        e.date.month == normDate.month &&
-        e.date.day == normDate.day);
-
-    if (index != -1) {
-      final existing = state[index];
-      if (!started && existing.flow != null) return; // Retain periodStarted if flow is present
-      if (existing.periodStarted != started) {
-        final updated = existing.copyWith(periodStarted: started);
-        await StorageService.saveLogEntry(updated);
-        final updatedList = [...state];
-        updatedList[index] = updated;
-        state = updatedList;
-      }
-    } else if (started) {
-      final newLog = LogEntry(
-        id: const Uuid().v4(),
-        date: normDate,
-        symptoms: [],
-        periodStarted: true,
-      );
-      await StorageService.saveLogEntry(newLog);
-      state = [newLog, ...state];
-    }
-  }
-
-  Future<void> addEntry(LogEntry entry) async {
-    // Biological rule: active menstrual flow strictly implies period started
-    LogEntry finalEntry = entry;
-    if (entry.flow != null && !entry.periodStarted) {
-      finalEntry = entry.copyWith(periodStarted: true);
-    }
-
-    await StorageService.saveLogEntry(finalEntry);
-    state = [finalEntry, ...state.where((e) => e.id != finalEntry.id)];
-
-    if (finalEntry.periodStarted) {
-      final history = _ref.read(periodHistoryProvider);
-      final normDate = DateTime(finalEntry.date.year, finalEntry.date.month, finalEntry.date.day);
-      final alreadyAnchored = history.any((p) =>
-          p.startDate.year == normDate.year &&
-          p.startDate.month == normDate.month &&
-          p.startDate.day == normDate.day);
-      if (!alreadyAnchored) {
-        // If within 1 to 13 days of a recent period start, this is an active bleeding day in the same cycle.
-        // It must NOT move or create a new cycle anchor.
-        final sameCycle = history.where((p) {
-          final diff = normDate.difference(p.startDate).inDays;
-          return diff >= 0 && diff < 14;
-        }).firstOrNull;
-
-        if (sameCycle == null) {
-          await _ref.read(periodHistoryProvider.notifier).addPeriodStart(
-            normDate,
-            source: 'log_entry',
-          );
-        }
-      }
+  Future<void> addEntry(LogEntry entry, {bool removeStart = false}) async {
+    await ready;
+    await _ref.read(periodHistoryProvider.notifier).ready;
+    if (!mounted) return;
+    final periods = _ref.read(periodHistoryProvider);
+    final anchor = periods.where((p) => p.startDate.calendarDaysDifference(entry.date) == 0).firstOrNull;
+    await StorageService.saveLogEntry(entry, reconcileStart: true, removeStart: removeStart);
+    if (!mounted) return;
+    if ((entry.periodStarted && anchor == null) || (removeStart && anchor != null)) {
+      await _ref.read(periodHistoryProvider.notifier)._refreshAfterAnchorChange();
     } else {
-      final history = _ref.read(periodHistoryProvider);
-      final normDate = DateTime(finalEntry.date.year, finalEntry.date.month, finalEntry.date.day);
-      final existingAnchor = history.where((p) =>
-          p.startDate.year == normDate.year &&
-          p.startDate.month == normDate.month &&
-          p.startDate.day == normDate.day).firstOrNull;
-      if (existingAnchor != null && finalEntry.flow == null) {
-        await _ref.read(periodHistoryProvider.notifier).removePeriodEntry(existingAnchor.id);
-      }
+      await refresh();
     }
-
-    await syncActiveCycleBleedDuration(finalEntry.date);
-    _recomputePeriodLength();
+    if (!mounted) return;
+    await syncActiveCycleBleedDuration(entry.date);
+    if (!mounted) return;
+    await _recomputePeriodLength();
+    await StorageService.invalidateDailyAiCaches();
+    final profile = _ref.read(profileProvider);
+    if (profile != null) {
+      final cycleState = CycleEngine.calculate(
+        profile,
+        periodHistory: _ref.read(periodHistoryProvider),
+        isCycleLengthUnknown: StorageService.isCycleLengthUnknown(),
+      );
+      NotificationService.schedulePhaseNotifications(cycleState);
+    }
     CloudGroundTruthService.syncAll();
   }
 
   Future<void> deleteEntry(String id) async {
-    final entry = state.where((e) => e.id == id).firstOrNull;
+    await ready;
+    await _ref.read(periodHistoryProvider.notifier).ready;
+    if (!mounted) return;
+    final entry =
+        state.where((e) => e.id == id).firstOrNull ?? await StorageService.getLogById(id);
+    if (!mounted) return;
     await StorageService.deleteLogEntry(id);
+    if (!mounted) return;
     state = state.where((e) => e.id != id).toList();
-    if (entry != null && entry.periodStarted && entry.flow == null) {
+    if (entry != null) {
       final history = _ref.read(periodHistoryProvider);
-      final normDate = DateTime(entry.date.year, entry.date.month, entry.date.day);
-      final anchor = history.where((p) =>
-          p.startDate.year == normDate.year &&
-          p.startDate.month == normDate.month &&
-          p.startDate.day == normDate.day).firstOrNull;
+      final normDate = entry.date.toCalendarDate();
+      final anchor = history
+          .where((p) => p.startDate.calendarDaysDifference(normDate) == 0)
+          .firstOrNull;
       if (anchor != null) {
         await _ref.read(periodHistoryProvider.notifier).removePeriodEntry(anchor.id);
       }
-    }
-    if (entry != null) {
+      if (!mounted) return;
       await syncActiveCycleBleedDuration(entry.date);
     }
-    _recomputePeriodLength();
+    if (!mounted) return;
+    await _recomputePeriodLength();
+    await StorageService.invalidateDailyAiCaches();
+    final profile = _ref.read(profileProvider);
+    if (profile != null) {
+      final cycleState = CycleEngine.calculate(
+        profile,
+        periodHistory: _ref.read(periodHistoryProvider),
+        isCycleLengthUnknown: StorageService.isCycleLengthUnknown(),
+      );
+      NotificationService.schedulePhaseNotifications(cycleState);
+    }
     CloudGroundTruthService.syncAll();
   }
 
   Future<void> deleteTodayEntry() async {
-    final today = DateTime.now();
-    final toRemove = state
-        .where((e) =>
-            e.date.year == today.year &&
-            e.date.month == today.month &&
-            e.date.day == today.day)
-        .toList();
-    for (final entry in toRemove) {
-      await StorageService.deleteLogEntry(entry.id);
-    }
-    state = state
-        .where((e) => !(e.date.year == today.year &&
-            e.date.month == today.month &&
-            e.date.day == today.day))
-        .toList();
-
+    await ready;
+    await _ref.read(periodHistoryProvider.notifier).ready;
+    if (!mounted) return;
+    final todayNorm = DateTime.now().toCalendarDate();
     final history = _ref.read(periodHistoryProvider);
-    final anchor = history.where((p) =>
-        p.startDate.year == today.year &&
-        p.startDate.month == today.month &&
-        p.startDate.day == today.day).firstOrNull;
-    if (anchor != null) {
-      await _ref.read(periodHistoryProvider.notifier).removePeriodEntry(anchor.id);
+    final anchorToday = history
+        .where((p) => p.startDate.calendarDaysDifference(todayNorm) == 0)
+        .firstOrNull;
+    final toRemove = state
+        .where((e) => e.date.calendarDaysDifference(todayNorm) == 0)
+        .toList();
+
+    if (anchorToday != null) {
+      // Preserve the confirmed period start anchor while clearing today's check-in observations.
+      final keptId = toRemove.isNotEmpty ? toRemove.first.id : PeriodEntry.newId();
+      final bareAnchor = LogEntry(
+        id: keptId,
+        date: todayNorm,
+        symptoms: const [],
+        periodStarted: true,
+      );
+      await StorageService.saveLogEntry(bareAnchor, reconcileStart: true);
+      state = [
+        bareAnchor,
+        ...state.where((e) => e.date.calendarDaysDifference(todayNorm) != 0),
+      ];
+    } else {
+      for (final entry in toRemove) {
+        await StorageService.deleteLogEntry(entry.id);
+      }
+      state = state
+          .where((e) => e.date.calendarDaysDifference(todayNorm) != 0)
+          .toList();
     }
 
-    await syncActiveCycleBleedDuration(today);
-    _recomputePeriodLength();
+    await syncActiveCycleBleedDuration(todayNorm);
+    await _recomputePeriodLength();
+    await StorageService.invalidateDailyAiCaches();
     CloudGroundTruthService.syncAll();
   }
 
-  /// Restores a previous snapshot of LogEntry for a specific date (Universal Undo).
+  /// Restores a previous snapshot of LogEntry for a specific date (Universal Undo)
+  /// without ever erasing a confirmed period start anchor.
   Future<void> restoreSnapshot(DateTime date, LogEntry? previousEntry) async {
-    final normDate = DateTime(date.year, date.month, date.day);
-    final index = state.indexWhere((e) =>
-        e.date.year == normDate.year &&
-        e.date.month == normDate.month &&
-        e.date.day == normDate.day);
+    await ready;
+    await _ref.read(periodHistoryProvider.notifier).ready;
+    if (!mounted) return;
+    final normDate = date.toCalendarDate();
+    final history = _ref.read(periodHistoryProvider);
+    final anchor = history
+        .where((p) => p.startDate.calendarDaysDifference(normDate) == 0)
+        .firstOrNull;
+    final index = state.indexWhere((e) => e.date.calendarDaysDifference(normDate) == 0);
 
     if (previousEntry == null) {
-      if (index != -1) {
+      if (anchor != null) {
+        final keptId = index != -1 ? state[index].id : PeriodEntry.newId();
+        final bareAnchor = LogEntry(
+          id: keptId,
+          date: normDate,
+          symptoms: const [],
+          periodStarted: true,
+        );
+        await StorageService.saveLogEntry(bareAnchor, reconcileStart: true);
+      } else if (index != -1) {
         final existingId = state[index].id;
         await StorageService.deleteLogEntry(existingId);
-        final updatedList = [...state]..removeAt(index);
-        state = updatedList;
       }
     } else {
-      await StorageService.saveLogEntry(previousEntry);
-      if (index != -1) {
-        final updatedList = [...state];
-        updatedList[index] = previousEntry;
-        state = updatedList;
-      } else {
-        state = [previousEntry, ...state];
-      }
+      final safePrev = LogEntry(
+        id: previousEntry.id,
+        date: normDate,
+        mood: previousEntry.mood,
+        energyLevel: previousEntry.energyLevel,
+        sleepQuality: previousEntry.sleepQuality,
+        flow: previousEntry.flow,
+        cramps: previousEntry.cramps,
+        symptoms: previousEntry.symptoms,
+        notes: previousEntry.notes,
+        periodStarted: anchor != null ? true : previousEntry.periodStarted,
+      );
+      await StorageService.saveLogEntry(safePrev, reconcileStart: true);
     }
+    await refresh();
+    if (!mounted) return;
     await syncActiveCycleBleedDuration(normDate);
-    _recomputePeriodLength();
+    if (!mounted) return;
+    await _recomputePeriodLength();
+    await StorageService.invalidateDailyAiCaches();
+    final profile = _ref.read(profileProvider);
+    if (profile != null) {
+      final cycleState = CycleEngine.calculate(
+        profile,
+        periodHistory: _ref.read(periodHistoryProvider),
+        isCycleLengthUnknown: StorageService.isCycleLengthUnknown(),
+      );
+      NotificationService.schedulePhaseNotifications(cycleState);
+    }
     CloudGroundTruthService.syncAll();
   }
 
-  /// Dynamically synchronizes active cycle bleed duration when flow is logged on extended days.
-  /// If user logs flow on Day 6 (when baseline is 5), the cycle bleed duration extends to Day 6.
-  /// If flow is subsequently removed, it safely resets so the cycle ends naturally at baseline.
+  static bool _isActiveBleedFlow(FlowLevel? flow) =>
+      flow != null && flow != FlowLevel.spotting;
+
+  /// Dynamically synchronizes cycle bleed duration when active flow (light/medium/heavy)
+  /// is logged after an end date or on extended bleed days, while guarding against
+  /// spotting, closed historical cycles, and unrelated logs overwriting a corrected stop date.
   Future<void> syncActiveCycleBleedDuration(DateTime date) async {
-    final normDate = DateTime(date.year, date.month, date.day);
+    await _ref.read(periodHistoryProvider.notifier).ready;
+    if (!mounted) return;
+    final normDate = date.toCalendarDate();
     final history = _ref.read(periodHistoryProvider);
-    final cycle = history.where((p) {
-      final pNorm = DateTime(p.startDate.year, p.startDate.month, p.startDate.day);
-      final diff = normDate.difference(pNorm).inDays;
-      return diff >= 0 && diff < 14;
-    }).firstOrNull;
+    if (history.isEmpty) return;
+
+    final sortedAsc = [...history]
+      ..sort((a, b) => a.startDate.toCalendarDate().compareTo(b.startDate.toCalendarDate()));
+
+    PeriodEntry? cycle;
+    DateTime? nextStart;
+    for (var i = 0; i < sortedAsc.length; i++) {
+      final candidate = sortedAsc[i];
+      final candidateStart = candidate.startDate.toCalendarDate();
+      final candidateNext = i + 1 < sortedAsc.length
+          ? sortedAsc[i + 1].startDate.toCalendarDate()
+          : null;
+      final diff = normDate.calendarDaysDifference(candidateStart);
+      if (diff >= 0 &&
+          diff < 14 &&
+          (candidateNext == null || normDate.isBefore(candidateNext))) {
+        cycle = candidate;
+        nextStart = candidateNext;
+        break;
+      }
+    }
     if (cycle == null) return;
 
-    final cycleStart = DateTime(cycle.startDate.year, cycle.startDate.month, cycle.startDate.day);
+    final cycleStart = cycle.startDate.toCalendarDate();
     final profile = _ref.read(profileProvider);
     final baselinePeriod = profile?.averagePeriodLength ?? 5;
+    final savedDayLog = state
+        .where((e) => e.date.calendarDaysDifference(normDate) == 0)
+        .firstOrNull;
 
-    // If an explicit end date was already recorded, but user now logged flow strictly AFTER it,
-    // extend the end date and duration to match her ground-truth reality.
-    if (cycle.endDate != null) {
-      final endNorm = DateTime(cycle.endDate!.year, cycle.endDate!.month, cycle.endDate!.day);
-      if (normDate.isAfter(endNorm) && state.any((e) {
-        final eNorm = DateTime(e.date.year, e.date.month, e.date.day);
-        return eNorm == normDate && e.flow != null;
-      })) {
-        final newDuration = normDate.difference(cycleStart).inDays + 1;
-        final updated = cycle.copyWith(
-          endDate: normDate,
-          bleedDurationDays: newDuration,
-          isUserSpecifiedDuration: true,
-        );
-        await StorageService.savePeriodEntry(updated);
-        await _ref.read(periodHistoryProvider.notifier).refresh();
-      }
+    final bool shouldReopenActiveStop;
+    if (cycle.endDate != null && nextStart == null && savedDayLog != null && _isActiveBleedFlow(savedDayLog.flow)) {
+      final endNorm = cycle.endDate!.toCalendarDate();
+      final diffFromStart = normDate.calendarDaysDifference(cycleStart);
+      final daysAfterStop = normDate.calendarDaysDifference(endNorm);
+      shouldReopenActiveStop =
+          diffFromStart >= 0 && diffFromStart < 14 && daysAfterStop > 0 && daysAfterStop <= 4;
+    } else {
+      shouldReopenActiveStop = false;
+    }
+
+    if (cycle.endDate != null && !shouldReopenActiveStop) {
       return;
     }
 
-    // Collect all dates with active flow within this cycle 14-day window
+    // Collect all dates with active bleed flow within this cycle's 14-day bleed window
     final flowDays = state.where((e) {
-      final eNorm = DateTime(e.date.year, e.date.month, e.date.day);
-      final diff = eNorm.difference(cycleStart).inDays;
-      return diff >= 0 && diff < 14 && e.flow != null;
-    }).map((e) {
-      final eNorm = DateTime(e.date.year, e.date.month, e.date.day);
-      return eNorm.difference(cycleStart).inDays + 1;
-    }).toList();
+      final eNorm = e.date.toCalendarDate();
+      final diff = eNorm.calendarDaysDifference(cycleStart);
+      return diff >= 0 &&
+          diff < 14 &&
+          (nextStart == null || eNorm.isBefore(nextStart)) &&
+          _isActiveBleedFlow(e.flow);
+    }).map((e) => e.date.toCalendarDate().calendarDaysDifference(cycleStart) + 1).toList();
 
     final maxFlowDay = flowDays.isNotEmpty ? flowDays.reduce((a, b) => a > b ? a : b) : null;
 
-    if (maxFlowDay != null && maxFlowDay > baselinePeriod) {
-      if (cycle.bleedDurationDays != maxFlowDay) {
+    if (shouldReopenActiveStop) {
+      final reopenedDays = maxFlowDay ?? (normDate.calendarDaysDifference(cycleStart) + 1);
+      final updated = cycle.copyWith(
+        clearEndDate: true,
+        bleedDurationDays: reopenedDays,
+        isUserSpecifiedDuration: true,
+      );
+      await StorageService.savePeriodEntry(updated);
+      await StorageService.invalidateDailyAiCaches();
+      await _ref.read(periodHistoryProvider.notifier).refresh();
+    } else if (maxFlowDay != null &&
+        (maxFlowDay > baselinePeriod ||
+            (cycle.isUserSpecifiedDuration && maxFlowDay > (cycle.bleedDurationDays ?? 0)))) {
+      if (cycle.bleedDurationDays != maxFlowDay || cycle.endDate != null) {
         final updated = cycle.copyWith(
+          clearEndDate: true,
           bleedDurationDays: maxFlowDay,
           isUserSpecifiedDuration: true,
         );
         await StorageService.savePeriodEntry(updated);
+        await StorageService.invalidateDailyAiCaches();
         await _ref.read(periodHistoryProvider.notifier).refresh();
       }
-    } else if (cycle.isUserSpecifiedDuration && cycle.endDate == null) {
+    } else if (cycle.endDate == null &&
+        cycle.isUserSpecifiedDuration &&
+        (cycle.bleedDurationDays ?? 0) > baselinePeriod) {
       final updated = cycle.copyWith(
+        clearEndDate: true,
         clearBleedDuration: true,
         isUserSpecifiedDuration: false,
       );
       await StorageService.savePeriodEntry(updated);
+      await StorageService.invalidateDailyAiCaches();
       await _ref.read(periodHistoryProvider.notifier).refresh();
     }
   }
 
-  /// Clears any menstrual flow or periodStarted flags on dates strictly after [afterDate]
-  /// up to 14 days, in a single clean pass without duplicate database sync calls.
-  Future<void> clearFlowAfterDate(DateTime afterDate) async {
-    final normAfter = DateTime(afterDate.year, afterDate.month, afterDate.day);
-    bool modified = false;
-    final updatedList = <LogEntry>[];
-    for (final e in state) {
-      final eNorm = DateTime(e.date.year, e.date.month, e.date.day);
-      if (eNorm.isAfter(normAfter) && eNorm.difference(normAfter).inDays < 14) {
-        if (e.flow != null || e.periodStarted) {
-          final updated = e.copyWith(flow: null, periodStarted: false);
-          await StorageService.saveLogEntry(updated);
-          updatedList.add(updated);
-          modified = true;
-          continue;
-        }
-      }
-      updatedList.add(e);
-    }
-    if (modified) {
-      state = updatedList;
-      _recomputePeriodLength();
-      CloudGroundTruthService.syncAll();
-    }
+  /// Re-evaluates period length calibration against completed Start+End periods and flow logs.
+  Future<void> recomputePeriodLength() async {
+    await ready;
+    await _recomputePeriodLength();
   }
 
   /// Clinically guarded period length calibration:
@@ -800,53 +761,82 @@ class LogEntriesNotifier extends StateNotifier<List<LogEntry>> {
   /// 2. Requires at least 2 completed historical cycles before calibrating baseline.
   /// 3. Treats single 1-2 day or 9+ day bleeds as individual anomalies, protecting baseline rhythm.
   /// 4. Floor is strictly 3 days (normal physiological lower bound).
-  void _recomputePeriodLength() {
-    final history = _ref.read(periodHistoryProvider);
-    final latestAnchor = history.isNotEmpty ? history.first.startDate : null;
+  Future<void> _recomputePeriodLength() async {
+    await _ref.read(periodHistoryProvider.notifier).ready;
+    if (!StorageService.isPeriodLengthUnknown()) return;
+    final history = [..._ref.read(periodHistoryProvider)]
+      ..sort((a, b) => b.startDate.toCalendarDate().compareTo(a.startDate.toCalendarDate()));
+    final latestAnchor = history.isNotEmpty ? history.first.startDate.toCalendarDate() : null;
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
 
+    // Completed historical cycles with explicit end dates (excluding active cycle)
+    final explicitStopRuns = <int>[];
+    final explicitStopCycles = <PeriodEntry>[];
+    for (final p in history) {
+      final pStart = p.startDate.toCalendarDate();
+      final pEnd = p.endDate?.toCalendarDate();
+      final isCompletedExplicitly =
+          pEnd != null && today.calendarDaysDifference(pEnd) >= 14;
+      if (!isCompletedExplicitly &&
+          latestAnchor != null &&
+          pStart.calendarDaysDifference(latestAnchor) == 0) {
+        continue;
+      }
+      if (isCompletedExplicitly) {
+        final dur = pEnd.calendarDaysDifference(pStart) + 1;
+        explicitStopRuns.add(dur);
+        explicitStopCycles.add(p);
+      }
+    }
+
     final completedBleedingDays = state.where((e) {
-      final isBleed = e.flow != null || e.periodStarted || e.symptoms.contains('Period');
+      final isBleed = _isActiveBleedFlow(e.flow) || e.periodStarted || e.symptoms.contains('Period');
       if (!isBleed) return false;
 
-      final d = DateTime(e.date.year, e.date.month, e.date.day);
+      final d = e.date.toCalendarDate();
       if (latestAnchor != null) {
-        final diffFromAnchor = d.difference(latestAnchor).inDays;
+        final diffFromAnchor = d.calendarDaysDifference(latestAnchor);
         if (diffFromAnchor >= 0 && diffFromAnchor < 14) {
           // Belongs to the active ongoing cycle - bleed is not finished!
           return false;
         }
       }
-      if (today.difference(d).inDays < 14) {
+      if (today.calendarDaysDifference(d) < 14) {
         // Within current 14-day window: in progress!
         return false;
+      }
+      // Avoid double-counting cycles already measured via explicit endDate
+      for (final closed in explicitStopCycles) {
+        final cStart = closed.startDate.toCalendarDate();
+        final cEnd = closed.endDate!.toCalendarDate();
+        if (!d.isBefore(cStart) && !d.isAfter(cEnd)) {
+          return false;
+        }
       }
       return true;
     }).toList();
 
-    if (completedBleedingDays.isEmpty) return;
-
     final sortedDates = completedBleedingDays
-        .map((e) => DateTime(e.date.year, e.date.month, e.date.day))
+        .map((e) => e.date.toCalendarDate())
         .toSet()
         .toList()
       ..sort();
 
-    if (sortedDates.isEmpty) return;
-
-    final runs = <int>[];
-    int currentRunLength = 1;
-    for (int i = 1; i < sortedDates.length; i++) {
-      final diff = sortedDates[i].difference(sortedDates[i - 1]).inDays;
-      if (diff <= 2) {
-        currentRunLength += 1;
-      } else {
-        runs.add(currentRunLength);
-        currentRunLength = 1;
+    final runs = <int>[...explicitStopRuns];
+    if (sortedDates.isNotEmpty) {
+      int currentRunLength = 1;
+      for (int i = 1; i < sortedDates.length; i++) {
+        final diff = sortedDates[i].calendarDaysDifference(sortedDates[i - 1]);
+        if (diff <= 2) {
+          currentRunLength += 1;
+        } else {
+          runs.add(currentRunLength);
+          currentRunLength = 1;
+        }
       }
+      runs.add(currentRunLength);
     }
-    runs.add(currentRunLength);
 
     // Require at least 2 completed cycles to calibrate baseline
     if (runs.length < 2) return;
@@ -858,15 +848,21 @@ class LogEntriesNotifier extends StateNotifier<List<LogEntry>> {
     final avgPeriod = (physiologicalRuns.reduce((a, b) => a + b) / physiologicalRuns.length).round().clamp(3, 8);
     final profile = _ref.read(profileProvider);
     if (profile != null) {
+      final wasUnknown = StorageService.isPeriodLengthUnknown();
+      await StorageService.setPeriodLengthCalibrated();
       if (profile.averagePeriodLength != avgPeriod) {
-        _ref.read(profileProvider.notifier).updateCycleLengths(periodLength: avgPeriod);
+        await _ref.read(profileProvider.notifier).updateCycleLengths(periodLength: avgPeriod);
       }
-      StorageService.setPeriodLengthCalibrated();
+      if (wasUnknown && mounted) {
+        _ref.read(_calibrationRevisionProvider.notifier).state++;
+      }
     }
   }
 
   Future<void> refresh() async {
-    state = await StorageService.getLogEntries(limit: 1825);
+    final loaded = await StorageService.getLogEntries(limit: 1825);
+    if (!mounted) return;
+    state = loaded;
   }
 
   LogEntry? get todayEntry {

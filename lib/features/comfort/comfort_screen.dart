@@ -22,6 +22,7 @@ class _ComfortScreenState extends ConsumerState<ComfortScreen>
   bool _spinning = false;
   bool _hasResult = false;
   int _resultIndex = 0;
+  late String _affirmation;
 
   static const List<Map<String, dynamic>> _slots = [
     {
@@ -101,6 +102,8 @@ class _ComfortScreenState extends ConsumerState<ComfortScreen>
         vsync: this, duration: const Duration(milliseconds: 1500))
       ..repeat(reverse: true);
     _resultIndex = Random().nextInt(_slots.length);
+    _affirmation = PhaseConstants.comfortMessages[
+        Random().nextInt(PhaseConstants.comfortMessages.length)];
   }
 
   @override
@@ -120,7 +123,12 @@ class _ComfortScreenState extends ConsumerState<ComfortScreen>
     _resultIndex = Random().nextInt(_slots.length);
     await Future.delayed(const Duration(milliseconds: 300));
     if (mounted) {
-      setState(() { _spinning = false; _hasResult = true; });
+      setState(() {
+        _spinning = false;
+        _hasResult = true;
+        _affirmation = PhaseConstants.comfortMessages[
+            Random().nextInt(PhaseConstants.comfortMessages.length)];
+      });
       _resultController.reset();
       _resultController.forward();
     }
@@ -129,8 +137,7 @@ class _ComfortScreenState extends ConsumerState<ComfortScreen>
   @override
   Widget build(BuildContext context) {
     final colors = ref.watch(phaseColorsProvider);
-    const affirmations = PhaseConstants.comfortMessages;
-    final affirmation = affirmations[Random().nextInt(affirmations.length)];
+    final affirmation = _affirmation;
 
     return Scaffold(
       backgroundColor: colors.background,
@@ -177,13 +184,16 @@ class _ComfortScreenState extends ConsumerState<ComfortScreen>
                           }
                         },
                       ),
-                      const Spacer(),
-                      Text(
-                        'Comfort Mode 🎰',
-                        style: GoogleFonts.cormorantGaramond(
-                          fontSize: 22, fontWeight: FontWeight.w700, color: colors.onSurface),
+                      Expanded(
+                        child: Text(
+                          'Comfort Mode 🎰',
+                          textAlign: TextAlign.center,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: GoogleFonts.cormorantGaramond(
+                            fontSize: 22, fontWeight: FontWeight.w700, color: colors.onSurface),
+                        ),
                       ),
-                      const Spacer(),
                       const SizedBox(width: 48),
                     ],
                   ),

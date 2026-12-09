@@ -20,6 +20,8 @@ class HomeScreen extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final profile = ref.watch(profileProvider);
     final cycleState = ref.watch(cycleStateProvider);
+    final hasCycleAnchor = ref.watch(hasCycleAnchorProvider);
+    final isCycleLengthUnknown = ref.watch(isCycleLengthUnknownProvider);
     final colors = ref.watch(phaseColorsProvider);
     final isComfort = ref.watch(isComfortModeProvider);
 
@@ -31,7 +33,8 @@ class HomeScreen extends ConsumerWidget {
                   color: Color(0xFF9B84D4))));
     }
 
-    final bool dataIsAssumed = profile.lastPeriodStart == null || cycleState.dayOfCycle <= 0;
+    final bool dataIsAssumed =
+        !hasCycleAnchor || !cycleState.isAnchored || cycleState.dayOfCycle <= 0;
     final phaseInfo = cycleState.phaseInfo;
     final greeting = _getGreeting();
 
@@ -129,6 +132,7 @@ class HomeScreen extends ConsumerWidget {
                         cycleState: cycleState,
                         colors: colors,
                         isComfort: isComfort,
+                        isCycleLengthUnknown: isCycleLengthUnknown,
                       ).animate().fadeIn(duration: 500.ms).slideY(begin: 0.06, curve: Curves.easeOutCubic),
 
                     const SizedBox(height: 16),
@@ -147,20 +151,32 @@ class HomeScreen extends ConsumerWidget {
                     const SizedBox(height: 16),
 
                     // ── Resume Conversation Banner (if active chat exists) ──
-                    if (StorageService.getLastChatSession().isNotEmpty) ...[
-                      _ResumeChatCard(colors: colors)
-                          .animate().fadeIn(delay: 160.ms, duration: 400.ms),
-                      const SizedBox(height: 16),
-                    ],
+                    ValueListenableBuilder<int>(
+                      valueListenable: StorageService.chatSessionVersion,
+                      builder: (context, _, __) {
+                        if (StorageService.getLastChatSession().isEmpty) {
+                          return const SizedBox.shrink();
+                        }
+                        return _ResumeChatCard(colors: colors)
+                            .animate()
+                            .fadeIn(delay: 160.ms, duration: 400.ms);
+                      },
+                    ),
 
                     if (!dataIsAssumed) ...[
                       // ── What's Happening in Your Body ─────────────────────
-                      _ScienceTeaser(phaseInfo: phaseInfo, colors: colors)
-                          .animate().fadeIn(delay: 180.ms, duration: 400.ms),
+                      _ScienceTeaser(
+                        phaseInfo: phaseInfo,
+                        colors: colors,
+                        isCalibrating: cycleState.isPhaseCalibrating,
+                      ).animate().fadeIn(delay: 180.ms, duration: 400.ms),
                       const SizedBox(height: 16),
                       // ── Today's Playbook ───────────────────────────────────
-                      _TodayPlaybook(phaseInfo: phaseInfo, colors: colors)
-                          .animate().fadeIn(delay: 200.ms, duration: 400.ms),
+                      _TodayPlaybook(
+                        phaseInfo: phaseInfo,
+                        colors: colors,
+                        isCalibrating: cycleState.isPhaseCalibrating,
+                      ).animate().fadeIn(delay: 200.ms, duration: 400.ms),
                       const SizedBox(height: 18),
                     ],
 
@@ -340,12 +356,17 @@ class _NoCycleHeroCard extends StatelessWidget {
                 children: [
                   const Text('🩸', style: TextStyle(fontSize: 16)),
                   const SizedBox(width: 8),
-                  Text(
-                    'Log when period starts',
-                    style: GoogleFonts.dmSans(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w700,
-                      color: Colors.white,
+                  Flexible(
+                    child: Text(
+                      'Log when period starts',
+                      textAlign: TextAlign.center,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: GoogleFonts.dmSans(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w700,
+                        color: Colors.white,
+                      ),
                     ),
                   ),
                 ],
@@ -363,15 +384,21 @@ class _HeroPhaseCard extends StatelessWidget {
   final CycleState cycleState;
   final PhaseColors colors;
   final bool isComfort;
+  final bool isCycleLengthUnknown;
   const _HeroPhaseCard({
     required this.cycleState,
     required this.colors,
     required this.isComfort,
+    required this.isCycleLengthUnknown,
   });
 
   @override
   Widget build(BuildContext context) {
     final phaseInfo = cycleState.phaseInfo;
+    final isCalibrating = cycleState.isPhaseCalibrating;
+    final moodChips = isCalibrating
+        ? const ['observing', 'calibrating', 'logging']
+        : phaseInfo.moodWords;
     return Container(
       padding: const EdgeInsets.all(24),
       decoration: BoxDecoration(
@@ -412,15 +439,22 @@ class _HeroPhaseCard extends StatelessWidget {
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Text(phaseInfo.emoji, style: const TextStyle(fontSize: 12)),
+                          Text(isCalibrating ? '🌙' : phaseInfo.emoji,
+                              style: const TextStyle(fontSize: 12)),
                           const SizedBox(width: 5),
-                          Text(
-                            phaseInfo.name.toUpperCase(),
-                            style: GoogleFonts.dmSans(
-                              fontSize: 10,
-                              fontWeight: FontWeight.w700,
-                              color: colors.accent,
-                              letterSpacing: 1,
+                          Flexible(
+                            child: Text(
+                              isCalibrating
+                                  ? 'CALIBRATING RHYTHM'
+                                  : phaseInfo.name.toUpperCase(),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: GoogleFonts.dmSans(
+                                fontSize: 10,
+                                fontWeight: FontWeight.w700,
+                                color: colors.accent,
+                                letterSpacing: 1,
+                              ),
                             ),
                           ),
                         ],
@@ -438,11 +472,13 @@ class _HeroPhaseCard extends StatelessWidget {
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      cycleState.daysUntilNextPeriod > 0
-                          ? '${cycleState.daysUntilNextPeriod} days until next period'
-                          : cycleState.daysUntilNextPeriod == 0
-                              ? 'Period expected today'
-                              : 'Period ${-cycleState.daysUntilNextPeriod}d late',
+                      isCycleLengthUnknown || cycleState.nextPeriodDate == null
+                          ? 'Baseline calibrating · learning your rhythm'
+                          : cycleState.daysUntilNextPeriod > 0
+                              ? '${cycleState.daysUntilNextPeriod} days until next period'
+                              : cycleState.daysUntilNextPeriod == 0
+                                  ? 'Period expected today'
+                                  : 'Period ${-cycleState.daysUntilNextPeriod}d late',
                       style: GoogleFonts.dmSans(
                         fontSize: 12,
                         color: colors.onSurface.withValues(alpha: 0.45),
@@ -479,7 +515,7 @@ class _HeroPhaseCard extends StatelessWidget {
 
           // Tagline + vibe
           Text(
-            phaseInfo.tagline,
+            isCalibrating ? 'Learning your unique rhythm' : phaseInfo.tagline,
             style: GoogleFonts.cormorantGaramond(
               fontSize: 22,
               fontWeight: FontWeight.w600,
@@ -492,7 +528,7 @@ class _HeroPhaseCard extends StatelessWidget {
           Wrap(
             spacing: 6,
             runSpacing: 5,
-            children: phaseInfo.moodWords.map((w) => Container(
+            children: moodChips.map((w) => Container(
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
               decoration: BoxDecoration(
                 color: colors.primary.withValues(alpha: 0.12),
@@ -513,7 +549,9 @@ class _HeroPhaseCard extends StatelessWidget {
 
           // Greeting prefix text
           Text(
-            phaseInfo.greetingPrefix,
+            isCalibrating
+                ? 'Log your patterns so Luna can map your real cycle'
+                : phaseInfo.greetingPrefix,
             style: GoogleFonts.dmSans(
               fontSize: 13,
               color: colors.onSurface.withValues(alpha: 0.5),
@@ -631,12 +669,16 @@ class _NutritionSyncBanner extends StatelessWidget {
                 children: [
                   Row(
                     children: [
-                      Text(
-                        'What should I eat today?',
-                        style: GoogleFonts.cormorantGaramond(
-                          fontSize: 18,
-                          fontWeight: FontWeight.w700,
-                          color: colors.onSurface,
+                      Flexible(
+                        child: Text(
+                          'What should I eat today?',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: GoogleFonts.cormorantGaramond(
+                            fontSize: 18,
+                            fontWeight: FontWeight.w700,
+                            color: colors.onSurface,
+                          ),
                         ),
                       ),
                       const SizedBox(width: 6),
@@ -689,7 +731,7 @@ class _QuickActionsRow extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final todayLog = ref.watch(todayLogProvider);
-    final isLogged = todayLog != null;
+    final isLogged = todayLog != null && todayLog.hasBiomarkerData;
 
     final actions = [
       _ActionItem(
@@ -826,8 +868,15 @@ class _ResumeChatCard extends StatelessWidget {
     for (int i = raw.length - 1; i >= 0; i--) {
       final msg = raw[i];
       final text = msg['text'] as String?;
-      if (text != null && text.trim().isNotEmpty) {
-        lastSnippet = text.trim();
+      if (text == null) continue;
+      final cleaned = text
+          .replaceAll(RegExp(r'\s*\[ACTIONS:[\s\S]*$', dotAll: true), '')
+          .replaceAll(RegExp(r'\s*\[LOG:[\s\S]*$', dotAll: true), '')
+          .replaceAll(RegExp(r'\[(?:ACTIONS|LOG):.*?\]', dotAll: true), '')
+          .replaceAll(RegExp(r'\]+$'), '')
+          .trim();
+      if (cleaned.isNotEmpty) {
+        lastSnippet = cleaned;
         final timeStr = msg['time'] as String?;
         if (timeStr != null) {
           lastTime = DateTime.tryParse(timeStr);
@@ -838,9 +887,9 @@ class _ResumeChatCard extends StatelessWidget {
 
     if (lastSnippet == null) return const SizedBox.shrink();
 
-    lastSnippet = lastSnippet.replaceAll(RegExp(r'\[LOG:.*?\]', dotAll: true), '').trim();
-    if (lastSnippet.length > 70) {
-      lastSnippet = '${lastSnippet.substring(0, 67)}...';
+    final snippetChars = lastSnippet.characters;
+    if (snippetChars.length > 70) {
+      lastSnippet = '${snippetChars.take(67)}...';
     }
 
     String timeLabel = 'Recent';
@@ -857,9 +906,11 @@ class _ResumeChatCard extends StatelessWidget {
       }
     }
 
-    return GestureDetector(
-      onTap: () => context.push('/luna?resume=true'),
-      child: Container(
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 16),
+      child: GestureDetector(
+        onTap: () => context.push('/luna?resume=true'),
+        child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
         decoration: BoxDecoration(
           color: colors.surface.withValues(alpha: 0.65),
@@ -908,15 +959,19 @@ class _ResumeChatCard extends StatelessWidget {
                 children: [
                   Row(
                     children: [
-                      Text(
-                        'Continue conversation',
-                        style: GoogleFonts.dmSans(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                          color: colors.onSurface,
+                      Expanded(
+                        child: Text(
+                          'Continue conversation',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: GoogleFonts.dmSans(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: colors.onSurface,
+                          ),
                         ),
                       ),
-                      const Spacer(),
+                      const SizedBox(width: 8),
                       Text(
                         timeLabel,
                         style: GoogleFonts.dmSans(
@@ -949,6 +1004,7 @@ class _ResumeChatCard extends StatelessWidget {
             ),
           ],
         ),
+        ),
       ),
     );
   }
@@ -958,7 +1014,12 @@ class _ResumeChatCard extends StatelessWidget {
 class _ScienceTeaser extends StatelessWidget {
   final PhaseInfo phaseInfo;
   final PhaseColors colors;
-  const _ScienceTeaser({required this.phaseInfo, required this.colors});
+  final bool isCalibrating;
+  const _ScienceTeaser({
+    required this.phaseInfo,
+    required this.colors,
+    this.isCalibrating = false,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -978,23 +1039,29 @@ class _ScienceTeaser extends StatelessWidget {
               children: [
                 Icon(Icons.science_outlined, size: 14, color: colors.accent),
                 const SizedBox(width: 8),
-                Text(
-                  'WHAT\'S HAPPENING IN YOUR BODY',
-                  style: GoogleFonts.dmSans(
-                    fontSize: 10,
-                    color: colors.accent,
-                    letterSpacing: 1,
-                    fontWeight: FontWeight.w600,
+                Expanded(
+                  child: Text(
+                    'WHAT\'S HAPPENING IN YOUR BODY',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: GoogleFonts.dmSans(
+                      fontSize: 10,
+                      color: colors.accent,
+                      letterSpacing: 1,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
-                const Spacer(),
+                const SizedBox(width: 8),
                 Icon(Icons.arrow_forward_ios_rounded,
                     size: 11, color: colors.onSurface.withValues(alpha: 0.3)),
               ],
             ),
             const SizedBox(height: 10),
             Text(
-              phaseInfo.scienceTitle,
+              isCalibrating
+                  ? 'Your personal cycle baseline is calibrating'
+                  : phaseInfo.scienceTitle,
               style: GoogleFonts.cormorantGaramond(
                 fontSize: 19,
                 fontWeight: FontWeight.w600,
@@ -1003,7 +1070,9 @@ class _ScienceTeaser extends StatelessWidget {
             ),
             const SizedBox(height: 8),
             Text(
-              phaseInfo.scienceBody,
+              isCalibrating
+                  ? 'Detailed hormone phase curves unlock automatically once Luna observes your cycle length from your next period or history.'
+                  : phaseInfo.scienceBody,
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
               style: GoogleFonts.dmSans(
@@ -1014,7 +1083,7 @@ class _ScienceTeaser extends StatelessWidget {
             ),
             const SizedBox(height: 10),
             Text(
-              'Read the science →',
+              isCalibrating ? 'Explore cycle science →' : 'Read the science →',
               style: GoogleFonts.dmSans(
                 fontSize: 12,
                 color: colors.accent.withValues(alpha: 0.8),
@@ -1032,7 +1101,12 @@ class _ScienceTeaser extends StatelessWidget {
 class _TodayPlaybook extends StatefulWidget {
   final PhaseInfo phaseInfo;
   final PhaseColors colors;
-  const _TodayPlaybook({required this.phaseInfo, required this.colors});
+  final bool isCalibrating;
+  const _TodayPlaybook({
+    required this.phaseInfo,
+    required this.colors,
+    this.isCalibrating = false,
+  });
 
   @override
   State<_TodayPlaybook> createState() => _TodayPlaybookState();
@@ -1050,6 +1124,28 @@ class _TodayPlaybookState extends State<_TodayPlaybook> {
   ];
 
   List<String> get _items {
+    if (widget.isCalibrating) {
+      switch (_tab) {
+        case 0:
+          return const [
+            'Stay hydrated with mineral-rich water',
+            'Track mood, energy, and cervical cues daily',
+            'Prioritize 7-9 hours of consistent sleep',
+          ];
+        case 1:
+          return const [
+            'Guessing ovulation or luteal windows prematurely',
+            'Skipping balanced meals or excess caffeine',
+          ];
+        case 2:
+          return const [
+            'Balanced protein and fiber at meals',
+            'Leafy greens, magnesium-rich seeds, and berries',
+          ];
+        default:
+          return [];
+      }
+    }
     switch (_tab) {
       case 0:
         return widget.phaseInfo.doThis;
@@ -1092,30 +1188,36 @@ class _TodayPlaybookState extends State<_TodayPlaybook> {
             padding: const EdgeInsets.fromLTRB(18, 18, 18, 12),
             child: Row(
               children: [
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'TODAY\'S PLAYBOOK',
-                      style: GoogleFonts.dmSans(
-                        fontSize: 10,
-                        fontWeight: FontWeight.w700,
-                        color: colors.onSurface.withValues(alpha: 0.4),
-                        letterSpacing: 1,
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'TODAY\'S PLAYBOOK',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: GoogleFonts.dmSans(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                          color: colors.onSurface.withValues(alpha: 0.4),
+                          letterSpacing: 1,
+                        ),
                       ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      phaseInfo.name,
-                      style: GoogleFonts.cormorantGaramond(
-                        fontSize: 18,
-                        fontWeight: FontWeight.w700,
-                        color: colors.onSurface,
+                      const SizedBox(height: 2),
+                      Text(
+                        widget.isCalibrating ? 'Baseline Pending' : phaseInfo.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: GoogleFonts.cormorantGaramond(
+                          fontSize: 18,
+                          fontWeight: FontWeight.w700,
+                          color: colors.onSurface,
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
-                const Spacer(),
+                const SizedBox(width: 8),
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                   decoration: BoxDecoration(
@@ -1123,7 +1225,9 @@ class _TodayPlaybookState extends State<_TodayPlaybook> {
                     borderRadius: BorderRadius.circular(20),
                   ),
                   child: Text(
-                    '${phaseInfo.emoji} Day ${_getDayHint(phaseInfo)}',
+                    widget.isCalibrating
+                        ? '🌙 Calibrating'
+                        : '${phaseInfo.emoji} Day ${_getDayHint(phaseInfo)}',
                     style: GoogleFonts.dmSans(
                       fontSize: 11,
                       color: colors.accent,
@@ -1138,14 +1242,15 @@ class _TodayPlaybookState extends State<_TodayPlaybook> {
           // Tab pills
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 18),
-            child: Row(
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 8,
               children: List.generate(3, (i) {
                 final sel = _tab == i;
                 return GestureDetector(
                   onTap: () => setState(() => _tab = i),
                   child: AnimatedContainer(
                     duration: const Duration(milliseconds: 200),
-                    margin: const EdgeInsets.only(right: 8),
                     padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
                     decoration: BoxDecoration(
                       color: sel
