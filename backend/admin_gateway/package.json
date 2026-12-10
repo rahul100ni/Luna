@@ -1,0 +1,13 @@
+{
+  "name": "luna-admin-gateway",
+  "version": "1.0.0",
+  "description": "Centrally enforced cross-device Admin Gateway & AI/Release authorization service for Luna",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test test/gateway.test.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

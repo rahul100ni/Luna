@@ -11,6 +11,7 @@ import 'core/services/notification_service.dart';
 import 'core/services/cycle_engine.dart';
 import 'core/services/deepseek_service.dart';
 import 'core/providers/cycle_provider.dart';
+import 'core/theme/luna_tokens.dart';
 import 'core/providers/theme_provider.dart';
 import 'features/splash/splash_screen.dart';
 import 'features/onboarding/onboarding_screen.dart';
@@ -21,7 +22,9 @@ import 'features/comfort/comfort_screen.dart';
 import 'features/calendar/calendar_screen.dart';
 import 'features/knowledge/knowledge_screen.dart';
 import 'features/insights/insights_screen.dart';
+import 'features/settings/luna_memories_screen.dart';
 import 'features/settings/settings_screen.dart';
+import 'shared/widgets/luna_dialogs.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -103,6 +106,39 @@ Future<void> warmUpBackgroundServices() async {
   }
 }
 
+Page<void> _buildSubpageTransition(
+  BuildContext context,
+  LocalKey key,
+  Widget child,
+) {
+  final duration = LunaMotion.duration(context, LunaMotion.standard);
+  final reverseDuration = LunaMotion.duration(context, LunaMotion.fast);
+  return CustomTransitionPage<void>(
+    key: key,
+    child: child,
+    transitionDuration: duration,
+    reverseTransitionDuration: reverseDuration,
+    transitionsBuilder: (ctx, animation, secondaryAnimation, pageChild) {
+      if (LunaMotion.isReduced(ctx)) return pageChild;
+      final curved = CurvedAnimation(
+        parent: animation,
+        curve: LunaMotion.easeOut,
+        reverseCurve: LunaMotion.easeIn,
+      );
+      return FadeTransition(
+        opacity: curved,
+        child: SlideTransition(
+          position: Tween<Offset>(
+            begin: const Offset(0, 0.03),
+            end: Offset.zero,
+          ).animate(curved),
+          child: pageChild,
+        ),
+      );
+    },
+  );
+}
+
 final _router = GoRouter(
   initialLocation: '/splash',
   routes: [
@@ -112,9 +148,13 @@ final _router = GoRouter(
     ),
     GoRoute(
       path: '/onboarding',
-      pageBuilder: (_, __) => const NoTransitionPage(child: OnboardingScreen()),
+      pageBuilder: (ctx, state) => _buildSubpageTransition(
+        ctx,
+        state.pageKey,
+        const OnboardingScreen(),
+      ),
     ),
-    // Top-level tab destinations
+    // Top-level tab destinations (quick swap; scroll position preserved per tab)
     GoRoute(
       path: '/home',
       pageBuilder: (_, __) => const NoTransitionPage(child: HomeScreen()),
@@ -141,18 +181,38 @@ final _router = GoRouter(
     // Pushable modal / utility screens
     GoRoute(
       path: '/log',
-      pageBuilder: (_, state) {
+      pageBuilder: (ctx, state) {
         final date = state.extra as DateTime?;
-        return NoTransitionPage(child: LogScreen(key: ValueKey(date), initialDate: date));
+        return _buildSubpageTransition(
+          ctx,
+          state.pageKey,
+          LogScreen(key: ValueKey(date), initialDate: date),
+        );
       },
     ),
     GoRoute(
       path: '/comfort',
-      pageBuilder: (_, __) => const MaterialPage(child: ComfortScreen()),
+      pageBuilder: (ctx, state) => _buildSubpageTransition(
+        ctx,
+        state.pageKey,
+        const ComfortScreen(),
+      ),
     ),
     GoRoute(
       path: '/settings',
-      pageBuilder: (_, __) => const MaterialPage(child: SettingsScreen()),
+      pageBuilder: (ctx, state) => _buildSubpageTransition(
+        ctx,
+        state.pageKey,
+        const SettingsScreen(),
+      ),
+    ),
+    GoRoute(
+      path: '/memories',
+      pageBuilder: (ctx, state) => _buildSubpageTransition(
+        ctx,
+        state.pageKey,
+        const LunaMemoriesScreen(),
+      ),
     ),
   ],
 );
@@ -241,6 +301,7 @@ class _LunaAppState extends ConsumerState<LunaApp> with WidgetsBindingObserver {
 
     return MaterialApp.router(
       title: 'Luna',
+      scaffoldMessengerKey: lunaMessengerKey,
       theme: theme,
       darkTheme: theme,
       themeMode: ThemeMode.dark,

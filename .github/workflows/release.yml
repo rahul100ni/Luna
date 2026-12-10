@@ -35,10 +35,10 @@ jobs:
         run: flutter pub get
 
       - name: Build Universal APK
-        run: flutter build apk --release
+        run: flutter build apk --release --dart-define=LUNA_ADMIN_GATEWAY_URL=https://luna-admin-gateway.vercel.app
 
       - name: Build Split per ABI APKs
-        run: flutter build apk --split-per-abi --release
+        run: flutter build apk --split-per-abi --release --dart-define=LUNA_ADMIN_GATEWAY_URL=https://luna-admin-gateway.vercel.app
 
       - name: Prepare Release Assets
         run: |
@@ -57,20 +57,15 @@ jobs:
           files: release-assets/*.apk
           generate_release_notes: false
           body: |
-            ## 🌙 Luna ${{ github.ref_name }}: Official Production Release
+            ## 🌙 Luna ${{ github.ref_name }}
 
-            Welcome to the official **Luna ${{ github.ref_name }}** production release: an offline-first, private cycle intelligence companion certified under package ID `app.vakya.luna`.
+            More reliable cycle predictions, clearer check-ins, and smoother navigation. Luna understands everyday descriptions of symptoms and energy more accurately. Revisit chats by day, find saved memories more easily, and explore new Science topics and meal ideas.
+
+            Certified under package ID `app.vakya.luna` with the permanent signing certificate and existing per-ABI version codes (`2001` ARM64 / `4001` x86_64) for seamless, lossless updates over all prior Luna releases.
 
             ### 📦 Packages Included
-            - **`Luna-${{ github.ref_name }}.apk`** *(Recommended)*: Optimized for all modern 64-bit Android smartphones (~9.1 MB).
-            - **`Luna-arm64-v8a.apk`**: Identical to primary ARM64 package.
-            - **`Luna-universal.apk`**: Compatible with all Android architectures (~26 MB).
-            - **`Luna-armeabi-v7a.apk`**: Compatible with legacy 32-bit Android devices (~8.7 MB).
-            - **`Luna-x86_64.apk`**: Optimized for Android emulators and Chromebooks (~9.3 MB).
-
-            ### ✨ What's New in This Release
-            - **🩸 Multi-Cycle Gap Analysis & Endocrinological Intelligence**: Full multi-cycle historical gap tracking (e.g. Aug 22 to Sep 20 = 29-day cycle). Informs AI and Home screens with root biological causes (follicular/luteal phase dynamics) instead of generic advice.
-            - **🔄 Dynamic Period Length Calibration**: When the user enters an unknown period length during onboarding, Luna intelligently observes consecutive bleeding days and dynamically self-calibrates without nagging or guessing.
-            - **✨ Human-Centered Collapsible Auto-Logging**: Subtle, respectful 34px check-in capsules and 22px micro-badges in chat. Deduplicates symptoms, normalizes formatting, and keeps logging discreet rather than clinical or overwhelming.
-            - **💜 Vision Pillar One Intimate Memory**: Deep companion memory engine stores meaningful personal context and seamlessly surfaces it in both check-in and conversational AI interactions.
-            - **🛡️ Rock-Solid Robustness**: Zero-cycle state protection, null-safe biomarker logging, and permanent cryptographic keystore signature.
+            - **`Luna-${{ github.ref_name }}.apk`** *(Recommended)*: Optimized for 64-bit ARM Android smartphones (`versionCode 2001`).
+            - **`Luna-arm64-v8a.apk`**: Identical to primary ARM64 package (`versionCode 2001`).
+            - **`Luna-universal.apk`**: Compatible with all Android architectures.
+            - **`Luna-armeabi-v7a.apk`**: Compatible with 32-bit ARM Android devices (`versionCode 1001`).
+            - **`Luna-x86_64.apk`**: Optimized for x86_64 Android emulators and Chromebooks (`versionCode 4001`).

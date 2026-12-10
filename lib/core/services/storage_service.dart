@@ -10,6 +10,8 @@ import 'cycle_engine.dart';
 import '../models/log_entry.dart';
 import '../models/period_entry.dart';
 import '../models/luna_memory_entry.dart';
+import 'chat_history_service.dart';
+import 'science_library_service.dart';
 
 class AccountContainerInfo {
   final String scope;
@@ -65,6 +67,7 @@ class StorageService {
     'cycle_length_unknown',
     'period_length_unknown',
     'last_chat_session',
+    'custom_science_tiles',
     'legacy_starts_migrated',
     'sync_meta_v1',
     'cloud_sync_dirty',
@@ -89,7 +92,11 @@ class StorageService {
   static Database? _db;
   static SharedPreferences? _prefs;
   static String _activeScope = guestScope;
+  static List<LunaMemoryEntry> _cachedMemories = const [];
+  static List<LunaMemoryEntry> get cachedMemoriesSync => _cachedMemories;
   static final ValueNotifier<int> chatSessionVersion = ValueNotifier<int>(0);
+  static final ValueNotifier<int> customScienceVersion = ValueNotifier<int>(0);
+  static final ValueNotifier<int> dispatchContextVersion = ValueNotifier<int>(0);
   static final ValueNotifier<String> activeScopeNotifier =
       ValueNotifier<String>(guestScope);
   static bool get isInitialized => _prefs != null && _db != null;
@@ -129,6 +136,7 @@ class StorageService {
   static Future<void> closeForTest() async {
     _lastSyncMicros = 0;
     _activeScope = guestScope;
+    _cachedMemories = const [];
     activeScopeNotifier.value = guestScope;
     final db = _db;
     _db = null;
@@ -252,6 +260,55 @@ class StorageService {
     await _consolidateDuplicatePeriodStarts(_database);
     await _consolidateDuplicateDailyLogs(_database);
     await _updateCycleGaps(_database);
+    await _recoverLegacyOnboardingCompletion();
+    _cachedMemories = await getMemories(limit: 20, includeMeta: false);
+  }
+
+  /// Ensures existing users upgrading from older versions never get bounced back
+  /// to landing/onboarding if local history or profile already exists.
+  static Future<void> _recoverLegacyOnboardingCompletion() async {
+    if (_prefs?.getBool(_k('onboarding_complete')) == true) return;
+    final profile = getProfile();
+    final periodCount = Sqflite.firstIntValue(
+          await _database.rawQuery('SELECT COUNT(*) FROM period_history'),
+        ) ??
+        0;
+    final logCount = Sqflite.firstIntValue(
+          await _database.rawQuery('SELECT COUNT(*) FROM log_entries'),
+        ) ??
+        0;
+    final memoryCount = Sqflite.firstIntValue(
+          await _database.rawQuery('SELECT COUNT(*) FROM luna_memories'),
+        ) ??
+        0;
+    final hasAnyLocalData =
+        profile != null || periodCount > 0 || logCount > 0 || memoryCount > 0;
+    if (!hasAnyLocalData) return;
+
+    if (profile == null) {
+      DateTime? anchor;
+      if (periodCount > 0) {
+        final rows = await _database.query(
+          'period_history',
+          orderBy: 'start_date DESC',
+          limit: 1,
+        );
+        if (rows.isNotEmpty) {
+          anchor = PeriodEntry.fromMap(rows.first).startDate.toCalendarDate();
+        }
+      }
+      await saveProfile(
+        UserProfile(
+          id: LunaMemoryEntry.newId(),
+          name: 'gorgeous',
+          averageCycleLength: 28,
+          averagePeriodLength: 5,
+          lastPeriodStart: anchor,
+          createdAt: DateTime.now(),
+        ),
+      );
+    }
+    await _prefs?.setBool(_k('onboarding_complete'), true);
   }
 
   static Future<void> init({String? scope}) async {
@@ -649,9 +706,11 @@ class StorageService {
       await _activateScope(guestScope);
     } else {
       await _prefs?.remove('slot_spins_$_todayKey');
+      _cachedMemories = const [];
       await invalidateDailyAiCaches();
     }
     chatSessionVersion.value++;
+    customScienceVersion.value++;
   }
 
   static Future<void> _clearScopedPreferencesOnly(String scope) async {
@@ -735,8 +794,10 @@ class StorageService {
       await _alignPendingProfileAnchor(txn);
     });
     await _finishPendingRestore();
+    _cachedMemories = await getMemories(limit: 20, includeMeta: false);
     await invalidateDailyAiCaches();
     chatSessionVersion.value++;
+    customScienceVersion.value++;
   }
 
   static Future<void> _alignPendingProfileAnchor(DatabaseExecutor db) async {
@@ -860,6 +921,8 @@ class StorageService {
 
   static Future<void> setDietPreference(String preference) async {
     await _prefs?.setString(_k('diet_preference'), preference);
+    await invalidateDailyAiCaches();
+    dispatchContextVersion.value++;
     await recordSettingsMutation();
   }
 
@@ -928,10 +991,11 @@ class StorageService {
     List<Map<String, dynamic>> messages, {
     bool markDirty = true,
   }) async {
-    // Keep last 60 messages so users can scroll back through meaningful history
-    final trimmed = messages.length > 60
-        ? messages.sublist(messages.length - 60)
-        : messages;
+    final normalized = ChatHistoryService.migrateAndNormalize(messages);
+    final trimmed = ChatHistoryService.trimPreservingWholeDays(
+      normalized,
+      maxMessages: ChatHistoryService.maxPersistedMessages,
+    );
     await _prefs?.setString(_k('last_chat_session'), jsonEncode(trimmed));
     if (markDirty && trimmed.isNotEmpty) {
       await markCloudSyncDirty();
@@ -944,9 +1008,11 @@ class StorageService {
     if (json == null) return [];
     try {
       final list = jsonDecode(json) as List<dynamic>;
-      return list
-          .map((e) => Map<String, dynamic>.from(e as Map))
+      final raw = list
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
           .toList();
+      return ChatHistoryService.migrateAndNormalize(raw);
     } catch (_) {
       return [];
     }
@@ -960,6 +1026,99 @@ class StorageService {
       await markCloudSyncDirty();
     }
     chatSessionVersion.value++;
+  }
+
+  // ── User-Curated Science Tiles (per-account) ────────────────────────────
+  static List<ScienceTopicCardData> getCustomScienceTiles() {
+    final rawJson = _prefs?.getString(_k('custom_science_tiles'));
+    if (rawJson == null || rawJson.trim().isEmpty) return const [];
+    try {
+      final list = jsonDecode(rawJson) as List<dynamic>;
+      return list
+          .whereType<Map>()
+          .map((e) => ScienceTopicCardData.fromCustomMap(Map<String, dynamic>.from(e)))
+          .where((t) => t.question.trim().isNotEmpty && t.summary.trim().isNotEmpty)
+          .toList();
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  static Future<void> saveCustomScienceTiles(
+    List<ScienceTopicCardData> tiles, {
+    bool markDirty = true,
+  }) async {
+    final encoded = jsonEncode(tiles.map((t) => t.toCustomMap()).toList());
+    await _prefs?.setString(_k('custom_science_tiles'), encoded);
+    if (markDirty) {
+      await markCloudSyncDirty();
+    }
+    customScienceVersion.value++;
+  }
+
+  static Future<bool> addCustomScienceTile(ScienceTopicCardData tile) async {
+    final current = [...getCustomScienceTiles()];
+    final dup = ScienceLibraryService.findDuplicateTopicTitle(
+      tile.question,
+      existingCustom: current,
+    );
+    if (dup != null) return false;
+    current.insert(0, tile);
+    await saveCustomScienceTiles(current);
+    final verified = getCustomScienceTiles().any((t) => t.id == tile.id);
+    if (!verified) {
+      throw StateError('Failed to persist custom Science topic.');
+    }
+    return true;
+  }
+
+  /// Idempotently seeds a Science tab Q&A exchange into persisted chat history
+  /// under today's local thread without duplicating on repeated taps.
+  static Future<bool> seedScienceExchangeInChat({
+    required String turnId,
+    required String question,
+    required String answer,
+    DateTime? at,
+  }) async {
+    final q = question.trim();
+    final a = answer.trim();
+    if (q.isEmpty || a.isEmpty) return false;
+    final current = [...getLastChatSession()];
+    final alreadySeeded = current.any(
+      (m) => m['scienceSeed'] == true && m['turnId']?.toString() == turnId,
+    );
+    if (alreadySeeded) return false;
+
+    final now = at ?? DateTime.now();
+    current.addAll([
+      {
+        'text': q,
+        'isUser': true,
+        'time': now.toIso8601String(),
+        'turnId': turnId,
+        'deliveryState': 'sent',
+        'actionsExecuted': true,
+        'scienceSeed': true,
+      },
+      {
+        'text': a,
+        'isUser': false,
+        'time': now.add(const Duration(milliseconds: 1)).toIso8601String(),
+        'turnId': turnId,
+        'deliveryState': 'sent',
+        'actionsExecuted': true,
+        'scienceSeed': true,
+      },
+    ]);
+    await saveLastChatSession(current, markDirty: true);
+    return true;
+  }
+
+  static Future<void> deleteCustomScienceTile(String id) async {
+    final current = getCustomScienceTiles();
+    final updated = current.where((t) => t.id != id).toList();
+    if (updated.length == current.length) return;
+    await saveCustomScienceTiles(updated);
   }
 
   // ── Period History ────────────────────────────────────────────────────────
@@ -1245,6 +1404,12 @@ class StorageService {
     return _prefs?.getBool(_k('cycle_length_unknown')) ?? false;
   }
 
+  static Future<void> setCycleLengthUnknown(bool unknown) async {
+    final prefs = _prefs ?? await SharedPreferences.getInstance();
+    await prefs.setBool(_k('cycle_length_unknown'), unknown);
+    await recordSettingsMutation();
+  }
+
   static Future<void> setCycleLengthCalibrated() async {
     await _prefs?.setBool(_k('cycle_length_unknown'), false);
     await recordSettingsMutation();
@@ -1252,6 +1417,12 @@ class StorageService {
 
   static bool isPeriodLengthUnknown() {
     return _prefs?.getBool(_k('period_length_unknown')) ?? false;
+  }
+
+  static Future<void> setPeriodLengthUnknown(bool unknown) async {
+    final prefs = _prefs ?? await SharedPreferences.getInstance();
+    await prefs.setBool(_k('period_length_unknown'), unknown);
+    await recordSettingsMutation();
   }
 
   static Future<void> setPeriodLengthCalibrated() async {
@@ -1363,6 +1534,14 @@ class StorageService {
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
     await _recordMemoryMutation(memory.id);
+    if (memory.category != 'communication_meta') {
+      _cachedMemories = [
+        memory,
+        ..._cachedMemories.where((m) => m.id != memory.id),
+      ].take(20).toList();
+      await invalidateDailyAiCaches();
+      dispatchContextVersion.value++;
+    }
   }
 
   /// Saves a user memory while preventing duplicate entries and replacing
@@ -1466,14 +1645,18 @@ class StorageService {
   }
 
   static Future<List<LunaMemoryEntry>> getMemories({
-    int limit = 40,
+    int? limit = 40,
     bool includeMeta = true,
   }) async {
     if (_db == null) return [];
     try {
       final maps = await _db!.query(
         'luna_memories',
-        where: includeMeta ? null : "category != 'communication_meta'",
+        where: includeMeta
+            ? null
+            : "LOWER(TRIM(COALESCE(category, ''))) NOT IN ('communication_meta', 'comm_meta') "
+                "AND LOWER(TRIM(COALESCE(category, ''))) NOT LIKE 'communication_meta%' "
+                "AND TRIM(COALESCE(content, '')) != ''",
         orderBy: 'created_at DESC',
         limit: limit,
       );
@@ -1492,10 +1675,16 @@ class StorageService {
   static Future<void> deleteMemory(String id) async {
     await _database.delete('luna_memories', where: 'id = ?', whereArgs: [id]);
     await _recordMemoryTombstone(id);
+    _cachedMemories = _cachedMemories.where((m) => m.id != id).toList();
+    await invalidateDailyAiCaches();
+    dispatchContextVersion.value++;
   }
 
   static Future<void> clearMemories() async {
     await _database.delete('luna_memories');
+    _cachedMemories = const [];
+    await invalidateDailyAiCaches();
+    dispatchContextVersion.value++;
   }
 
   // ── Cloud Ground-Truth, Revision & Tombstone Sync Metadata ──────────────
@@ -1881,6 +2070,7 @@ class StorageService {
       ),
     );
     chatSessionVersion.value++;
+    customScienceVersion.value++;
   }
 
   /// Non-destructively copies the active container's full dataset into [targetScope]
@@ -1899,6 +2089,7 @@ class StorageService {
     final memories = rows['luna_memories']!.map(LunaMemoryEntry.fromMap).toList();
     final profile = getProfile();
     final chat = getLastChatSession();
+    final customScience = getCustomScienceTiles().map((e) => e.toCustomMap()).toList();
     final syncMeta = getSyncMeta();
     final notif = getNotificationPreferencesMap();
     final refinement = getRefinementPreferencesMap();
@@ -1910,6 +2101,7 @@ class StorageService {
       'legacy_starts_migrated': true,
       'diet_preference': dietPreference,
       'last_chat_session': jsonEncode(chat),
+      'custom_science_tiles': jsonEncode(customScience),
       'sync_meta_v1': jsonEncode(syncMeta),
       'cloud_sync_dirty': hasPendingCloudSync(),
       ...metadataEntriesForNotifications(notif),

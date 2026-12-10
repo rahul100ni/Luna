@@ -362,16 +362,19 @@ void main() {
 
       expect(find.textContaining('Predicted · Steady'), findsNothing);
 
-      // Scroll down to detail trigger so it clears LunaBottomNav cleanly, then open sheet.
-      final detailTrigger = find.text('Add flow, sleep & notes (optional)');
+      // LogScreen is a pushed modal with a sticky Save footer (no inactive bottom nav).
+      expect(find.byType(LunaBottomNav), findsNothing);
+      final detailTrigger = find.text('Add flow, sleep, cramps & notes (optional)');
       await tester.scrollUntilVisible(
         detailTrigger,
         150,
         scrollable: find.byType(Scrollable).first,
       );
       await _settle(tester, steps: 4);
-      final navTop = tester.getTopLeft(find.byType(LunaBottomNav)).dy;
-      expect(tester.getBottomLeft(detailTrigger).dy, lessThan(navTop));
+      final stickyPromptFinder = find.textContaining('Record your check-in');
+      expect(stickyPromptFinder, findsOneWidget);
+      final saveFooterTop = tester.getTopLeft(stickyPromptFinder).dy;
+      expect(tester.getBottomLeft(detailTrigger).dy, lessThan(saveFooterTop));
 
       await tester.tap(detailTrigger);
       await _settle(tester, steps: 4);
@@ -389,7 +392,7 @@ void main() {
       // Selecting Spotting without a period must NOT fabricate 'PERIOD FLOW · DAY 1'.
       expect(find.textContaining('PERIOD FLOW · DAY 1'), findsNothing);
 
-      // Save button at maxScrollExtent must sit clearly above LunaBottomNav.
+      // Sticky Save button stays visible & accessible inside viewport at max scroll.
       final logScroll =
           tester.state<ScrollableState>(find.byType(Scrollable).first);
       logScroll.position.jumpTo(logScroll.position.maxScrollExtent);
@@ -398,7 +401,8 @@ void main() {
       final saveOrToday = saveFinder.evaluate().isNotEmpty
           ? saveFinder
           : find.textContaining('Save today');
-      expect(tester.getBottomLeft(saveOrToday).dy, lessThan(navTop));
+      expect(saveOrToday, findsOneWidget);
+      expect(tester.getBottomLeft(saveOrToday).dy, lessThanOrEqualTo(860.0));
       expect(tester.takeException(), isNull);
     },
   );

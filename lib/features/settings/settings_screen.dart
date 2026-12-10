@@ -14,6 +14,7 @@ import '../../core/services/google_vault_service.dart';
 import '../vault/vault_sheets.dart';
 import 'version_manager_screen.dart';
 import 'luna_memories_screen.dart';
+import '../../core/theme/luna_tokens.dart';
 
 // Notification preference keys: imported from notification_service.dart (single source of truth)
 // kNotifDailyCheckin, kNotifPeriodSoon, kNotifPhaseChange, kNotifPms,
@@ -22,7 +23,7 @@ import 'luna_memories_screen.dart';
 
 class SettingsScreen extends ConsumerStatefulWidget {
   const SettingsScreen({super.key});
-  static const String _appVersion = 'v1.1.28';
+  static const String _appVersion = kLunaAppVersion;
 
   @override
   ConsumerState<SettingsScreen> createState() => _SettingsScreenState();
@@ -360,22 +361,20 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: colors.surface,
-        shape:
-            RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(LunaTokens.radiusCard),
+          side: BorderSide(color: colors.onSurface.withValues(alpha: 0.1)),
+        ),
         title: Text(
-          'Update Cycle Start Date 🌙',
-          style: GoogleFonts.cormorantGaramond(
-            fontSize: 20,
-            fontWeight: FontWeight.w700,
-            color: colors.onSurface,
-          ),
+          'Update Cycle Start Date',
+          style: LunaTypography.cardTitle(colors.onSurface, fontSize: 21),
         ),
         content: Text(
           'This will set your cycle start date to $dateStr. Continue?',
-          style: GoogleFonts.dmSans(
-            fontSize: 14,
-            color: colors.onSurface.withValues(alpha: 0.7),
-            height: 1.6,
+          style: LunaTypography.body(
+            colors.onSurface.withValues(alpha: 0.72),
+            fontSize: 13.5,
+            height: 1.5,
           ),
         ),
         actions: [
@@ -383,8 +382,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             onPressed: () => Navigator.pop(ctx, false),
             child: Text(
               'Cancel',
-              style: GoogleFonts.dmSans(
-                color: colors.onSurface.withValues(alpha: 0.5),
+              style: LunaTypography.label(
+                colors.onSurface.withValues(alpha: 0.62),
+                fontSize: 13,
               ),
             ),
           ),
@@ -392,8 +392,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             onPressed: () => Navigator.pop(ctx, true),
             child: Text(
               'Save',
-              style: GoogleFonts.dmSans(
-                color: colors.primary,
+              style: LunaTypography.label(
+                colors.accent,
+                fontSize: 13,
                 fontWeight: FontWeight.w700,
               ),
             ),
@@ -428,16 +429,20 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           SnackBar(
             content: Text(
               earlierPeriod
-                  ? 'Earlier period start added for ${picked.day}/${picked.month}/${picked.year} 🌙'
-                  : 'Period start date updated to ${picked.day}/${picked.month}/${picked.year} 🌙',
-              style: GoogleFonts.dmSans(
-                color: Colors.white,
+                  ? 'Earlier period start added for ${picked.day}/${picked.month}/${picked.year}'
+                  : 'Period start date updated to ${picked.day}/${picked.month}/${picked.year}',
+              style: LunaTypography.body(
+                colors.onSurface,
+                fontSize: 13,
                 fontWeight: FontWeight.w500,
               ),
             ),
-            backgroundColor: const Color(0xFF2A1F3D),
+            backgroundColor: colors.surface,
             behavior: SnackBarBehavior.floating,
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(14),
+              side: BorderSide(color: colors.onSurface.withValues(alpha: 0.12)),
+            ),
             duration: const Duration(seconds: 2),
           ),
         );
@@ -469,7 +474,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   String _formatLastSyncSubtitle() {
     final lastSync = StorageService.getLastCloudSyncTime();
     if (lastSync == null) {
-      return 'Tap to back up all sacred cycle data';
+      return 'Tap to back up your cycle history';
     }
     final now = DateTime.now();
     final diff = now.difference(lastSync);
@@ -897,7 +902,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     ),
                   ),
                   child: const Center(
-                    child: Text('🌙', style: TextStyle(fontSize: 26)),
+                    child: Icon(
+                      Icons.nightlight_round,
+                      color: Colors.white,
+                      size: 24,
+                    ),
                   ),
                 ),
                 const SizedBox(width: 16),
@@ -907,19 +916,19 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     children: [
                       Text(
                         'Luna',
-                        style: GoogleFonts.cormorantGaramond(
+                        style: LunaTypography.displaySerif(
+                          colors.onSurface,
                           fontSize: 26,
                           fontWeight: FontWeight.w700,
-                          color: colors.onSurface,
+                          height: 1.05,
                         ),
                       ),
                       Text(
                         SettingsScreen._appVersion,
-                        style: GoogleFonts.dmSans(
+                        style: LunaTypography.label(
+                          colors.accent,
                           fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                          color: colors.accent,
-                        ),
+                        ).copyWith(fontFeatures: LunaTypography.liningDigits),
                       ),
                     ],
                   ),
@@ -1030,6 +1039,17 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     );
   }
 
+  String _formatDisplayName(String? raw) {
+    final trimmed = (raw ?? '').trim();
+    if (trimmed.isEmpty) return 'Luna User';
+    return trimmed
+        .split(RegExp(r'\s+'))
+        .map((w) => w.isEmpty
+            ? ''
+            : '${w.characters.first.toUpperCase()}${w.substring(w.characters.first.length)}')
+        .join(' ');
+  }
+
   // ── Build ────────────────────────────────────────────────────────────────────
   @override
   Widget build(BuildContext context) {
@@ -1039,10 +1059,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final hasCycleAnchor = ref.watch(hasCycleAnchorProvider);
     final isCycleUnknown = ref.watch(isCycleLengthUnknownProvider);
     final isPeriodUnknown = ref.watch(isPeriodLengthUnknownProvider);
+    final displayName = _formatDisplayName(profile?.name);
     final trimmedName = profile?.name.trim() ?? '';
     final avatarInitial = trimmedName.isNotEmpty
         ? trimmedName.characters.first.toUpperCase()
-        : '🌙';
+        : null;
+    final gutter = LunaTokens.pageGutter(context);
+    final bottomPad = MediaQuery.paddingOf(context).bottom + 32;
 
     return Scaffold(
       backgroundColor: colors.background,
@@ -1050,8 +1073,12 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         backgroundColor: Colors.transparent,
         elevation: 0,
         leading: IconButton(
-          icon: Icon(Icons.arrow_back_ios,
-              color: colors.onSurface.withValues(alpha: 0.6), size: 20),
+          tooltip: 'Back',
+          icon: Icon(
+            Icons.arrow_back_ios_new_rounded,
+            color: colors.onSurface.withValues(alpha: 0.7),
+            size: 19,
+          ),
           onPressed: () {
             if (context.canPop()) {
               context.pop();
@@ -1062,269 +1089,328 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         ),
         title: Text(
           'Settings',
-          style: GoogleFonts.cormorantGaramond(
-            fontSize: 22,
+          style: LunaTypography.displaySerif(
+            colors.onSurface,
+            fontSize: 24,
             fontWeight: FontWeight.w700,
-            color: colors.onSurface,
           ),
         ),
         centerTitle: true,
       ),
       body: ListView(
-        padding: const EdgeInsets.all(20),
+        padding: EdgeInsets.fromLTRB(gutter, 12, gutter, bottomPad),
         children: [
           // ── Profile card (tap to edit name) ──────────────────────────────
-          GestureDetector(
-            onTap: () => _showEditNameSheet(colors, profile?.name ?? ''),
-            child: Container(
-              padding: const EdgeInsets.all(20),
-              decoration: BoxDecoration(
-                color: colors.surface,
-                borderRadius: BorderRadius.circular(24),
-              ),
-              child: Row(
-                children: [
-                  Container(
-                    width: 60,
-                    height: 60,
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        colors: [colors.primary, colors.secondary],
+          Material(
+            color: colors.surface,
+            borderRadius: BorderRadius.circular(LunaTokens.radiusCard),
+            child: InkWell(
+              onTap: () => _showEditNameSheet(colors, profile?.name ?? ''),
+              borderRadius: BorderRadius.circular(LunaTokens.radiusCard),
+              child: Container(
+                padding: EdgeInsets.all(LunaTokens.cardPadding(context)),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(LunaTokens.radiusCard),
+                  border: Border.all(
+                    color: colors.primary.withValues(alpha: 0.16),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 56,
+                      height: 56,
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          colors: [colors.primary, colors.secondary],
+                        ),
+                        shape: BoxShape.circle,
                       ),
-                      shape: BoxShape.circle,
-                    ),
-                    child: Center(
-                      child: Text(
-                        avatarInitial,
-                        style: GoogleFonts.cormorantGaramond(
-                          fontSize: 28,
-                          fontWeight: FontWeight.w700,
-                          color: Colors.white,
-                        ),
+                      child: Center(
+                        child: avatarInitial != null
+                            ? Text(
+                                avatarInitial,
+                                style: LunaTypography.displaySerif(
+                                  Colors.white,
+                                  fontSize: 27,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              )
+                            : const Icon(
+                                Icons.person_outline_rounded,
+                                color: Colors.white,
+                                size: 26,
+                              ),
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 16),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          profile?.name ?? 'Luna User',
-                          style: GoogleFonts.cormorantGaramond(
-                            fontSize: 22,
-                            fontWeight: FontWeight.w700,
-                            color: colors.onSurface,
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            displayName,
+                            style: LunaTypography.cardTitle(
+                              colors.onSurface,
+                              fontSize: 22,
+                            ),
                           ),
-                        ),
-                        Text(
-                          '${isCycleUnknown ? (hasCycleAnchor ? 'Cycle: Calibrating' : 'Cycle: Not set') : 'Cycle: ${profile?.averageCycleLength ?? 28} days'} · '
-                          '${isPeriodUnknown ? (hasCycleAnchor ? 'Period: Calibrating' : 'Period: Not set') : 'Period: ${profile?.averagePeriodLength ?? 5} days'}',
-                          style: GoogleFonts.dmSans(
-                            fontSize: 13,
-                            color: colors.onSurface.withValues(alpha: 0.5),
+                          const SizedBox(height: 2),
+                          Text(
+                            '${isCycleUnknown ? (hasCycleAnchor ? 'Cycle: Calibrating' : 'Cycle: Not set') : 'Cycle: ${profile?.averageCycleLength ?? 28} days'} · '
+                            '${isPeriodUnknown ? (hasCycleAnchor ? 'Period: Calibrating' : 'Period: Not set') : 'Period: ${profile?.averagePeriodLength ?? 5} days'}',
+                            style: LunaTypography.body(
+                              colors.onSurface.withValues(alpha: 0.62),
+                              fontSize: 13,
+                              height: 1.35,
+                            ).copyWith(fontFeatures: LunaTypography.liningDigits),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
-                  ),
-                  Icon(
-                    Icons.edit_outlined,
-                    color: colors.onSurface.withValues(alpha: 0.3),
-                    size: 16,
-                  ),
-                ],
+                    const SizedBox(width: 8),
+                    Container(
+                      width: 34,
+                      height: 34,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: colors.onSurface.withValues(alpha: 0.06),
+                      ),
+                      child: Icon(
+                        Icons.edit_outlined,
+                        color: colors.onSurface.withValues(alpha: 0.56),
+                        size: 16,
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
-          const SizedBox(height: 24),
+          const SizedBox(height: 22),
 
           // ── Cycle section ─────────────────────────────────────────────────
           _SectionHeader(label: 'Cycle', colors: colors),
-          _SettingsTile(
-            icon: Icons.calendar_today_outlined,
-            label: 'Update cycle length',
+          _SettingsGroup(
             colors: colors,
-            onTap: () => _showCycleLengthSheet(
-              colors,
-              profile?.averageCycleLength ?? 28,
-            ),
-          ),
-          _SettingsTile(
-            icon: Icons.av_timer_outlined,
-            label: 'Update period length',
-            colors: colors,
-            onTap: () => _showPeriodLengthSheet(
-              colors,
-              profile?.averagePeriodLength ?? 5,
-            ),
-          ),
-          Builder(
-            builder: (context) {
-              final pStart =
-                  periodHistory.firstOrNull?.startDate ?? profile?.lastPeriodStart;
-              return _SettingsTile(
-                icon: Icons.water_drop_outlined,
-                label: pStart != null
-                    ? 'Period start: ${pStart.day}/${pStart.month}/${pStart.year}'
-                    : 'Period start date (Not set)',
+            children: [
+              _SettingsTile(
+                icon: Icons.calendar_today_outlined,
+                label: 'Update cycle length',
                 colors: colors,
-                onTap: () => _showLogPeriodDate(colors),
-              );
-            },
+                grouped: true,
+                onTap: () => _showCycleLengthSheet(
+                  colors,
+                  profile?.averageCycleLength ?? 28,
+                ),
+              ),
+              _SettingsTile(
+                icon: Icons.av_timer_outlined,
+                label: 'Update period length',
+                colors: colors,
+                grouped: true,
+                onTap: () => _showPeriodLengthSheet(
+                  colors,
+                  profile?.averagePeriodLength ?? 5,
+                ),
+              ),
+              Builder(
+                builder: (context) {
+                  final pStart =
+                      periodHistory.firstOrNull?.startDate ??
+                      profile?.lastPeriodStart;
+                  return _SettingsTile(
+                    icon: Icons.water_drop_outlined,
+                    label: pStart != null
+                        ? 'Period start: ${pStart.day}/${pStart.month}/${pStart.year}'
+                        : 'Period start date (Not set)',
+                    colors: colors,
+                    grouped: true,
+                    onTap: () => _showLogPeriodDate(colors),
+                  );
+                },
+              ),
+            ],
           ),
           const SizedBox(height: 20),
 
           // ── Notifications section ─────────────────────────────────────────
           _SectionHeader(label: 'Notifications', colors: colors),
-          _SettingsTile(
-            icon: Icons.notifications_outlined,
-            label: 'Notification preferences',
+          _SettingsGroup(
             colors: colors,
-            onTap: () => _showNotificationSheet(colors),
+            children: [
+              _SettingsTile(
+                icon: Icons.notifications_outlined,
+                label: 'Notification preferences',
+                colors: colors,
+                grouped: true,
+                onTap: () => _showNotificationSheet(colors),
+              ),
+            ],
           ),
           const SizedBox(height: 20),
 
-
-
           // -- Luna's Memory section -------------------------------------------
-          _SectionHeader(label: "What Luna Knows", colors: colors),
-          _SettingsTile(
-            icon: Icons.auto_awesome_outlined,
-            label: "Luna's memories",
-            sublabel: 'What she quietly holds for you',
+          _SectionHeader(label: 'What Luna Knows', colors: colors),
+          _SettingsGroup(
             colors: colors,
-            onTap: () {
-              Navigator.of(context).push(MaterialPageRoute(
-                builder: (_) => const LunaMemoriesScreen(),
-              ));
-            },
+            children: [
+              _SettingsTile(
+                icon: Icons.auto_awesome_outlined,
+                label: "Luna's memories",
+                sublabel: 'What she quietly holds for you',
+                colors: colors,
+                grouped: true,
+                onTap: () {
+                  Navigator.of(context).push(MaterialPageRoute(
+                    builder: (_) => const LunaMemoriesScreen(),
+                  ));
+                },
+              ),
+            ],
           ),
           const SizedBox(height: 20),
 
           // -- Data & Privacy section -------------------------------------------
           _SectionHeader(label: 'Data & Privacy', colors: colors),
-          _SettingsTile(
-            icon: Icons.shield_outlined,
-            label: 'Data & Privacy',
-            sublabel: _isSyncing
-                ? 'Syncing Google Vault...'
-                : (StorageService.isGoogleVaultEnabled
-                    ? 'Google Vault · ${StorageService.googleVaultEmail ?? 'Connected'}'
-                    : 'Cloud vault, backup, and reset options'),
+          _SettingsGroup(
             colors: colors,
-            onTap: () {
-              showModalBottomSheet(
-                context: context,
-                isScrollControlled: true,
-                backgroundColor: Colors.transparent,
-                builder: (ctx) => _DataPrivacySheet(
-                  colors: colors,
-                  syncIdSubtitle: _formatSyncIdSubtitle(),
-                  lastSyncSubtitle: _formatLastSyncSubtitle(),
-                  onTapConnectGoogle: () {
-                    Navigator.pop(ctx);
-                    _connectGoogleVault(colors);
-                  },
-                  onTapSyncGoogleNow: () {
-                    Navigator.pop(ctx);
-                    _syncGoogleVaultNow(colors);
-                  },
-                  onTapAccountPortability: () {
-                    Navigator.pop(ctx);
-                    showAccountPortabilitySheet(
-                      context,
+            children: [
+              _SettingsTile(
+                icon: Icons.shield_outlined,
+                label: 'Data & Privacy',
+                sublabel: _isSyncing
+                    ? 'Syncing Google Vault...'
+                    : (StorageService.isGoogleVaultEnabled
+                        ? 'Google Vault · ${StorageService.googleVaultEmail ?? 'Connected'}'
+                        : 'Cloud vault, backup, and reset options'),
+                colors: colors,
+                grouped: true,
+                onTap: () {
+                  showModalBottomSheet(
+                    context: context,
+                    isScrollControlled: true,
+                    backgroundColor: Colors.transparent,
+                    builder: (ctx) => _DataPrivacySheet(
                       colors: colors,
-                      onResetToOnboarding: () {
-                        if (mounted) context.go('/onboarding');
+                      syncIdSubtitle: _formatSyncIdSubtitle(),
+                      lastSyncSubtitle: _formatLastSyncSubtitle(),
+                      onTapConnectGoogle: () {
+                        Navigator.pop(ctx);
+                        _connectGoogleVault(colors);
                       },
-                      onStateChanged: () {
-                        if (mounted) setState(() {});
+                      onTapSyncGoogleNow: () {
+                        Navigator.pop(ctx);
+                        _syncGoogleVaultNow(colors);
                       },
-                    );
-                  },
-                  onTapExportPortable: () {
-                    Navigator.pop(ctx);
-                    showExportPortableBackupSheet(context, colors: colors);
-                  },
-                  onTapImportPortable: () {
-                    Navigator.pop(ctx);
-                    showImportPortableBackupSheet(context, colors: colors);
-                  },
-                  onTapSyncId: () {
-                    Navigator.pop(ctx);
-                    _showCloudVaultDialog(colors);
-                  },
-                  onTapSyncNow: () {
-                    Navigator.pop(ctx);
-                    _triggerManualSync(colors);
-                  },
-                  onTapRestore: () {
-                    Navigator.pop(ctx);
-                    _showRestoreFromCloudDialog(colors);
-                  },
-                  onTapReset: () {
-                    Navigator.pop(ctx);
-                    showModalBottomSheet(
-                      context: context,
-                      isScrollControlled: true,
-                      backgroundColor: Colors.transparent,
-                      builder: (innerCtx) => _ResetDataSheet(colors: colors, onWipe: _performDeviceWipe),
-                    );
-                  },
-                ),
-              );
-            },
+                      onTapAccountPortability: () {
+                        Navigator.pop(ctx);
+                        showAccountPortabilitySheet(
+                          context,
+                          colors: colors,
+                          onResetToOnboarding: () {
+                            if (mounted) context.go('/onboarding');
+                          },
+                          onStateChanged: () {
+                            if (mounted) setState(() {});
+                          },
+                        );
+                      },
+                      onTapExportPortable: () {
+                        Navigator.pop(ctx);
+                        showExportPortableBackupSheet(context, colors: colors);
+                      },
+                      onTapImportPortable: () {
+                        Navigator.pop(ctx);
+                        showImportPortableBackupSheet(context, colors: colors);
+                      },
+                      onTapSyncId: () {
+                        Navigator.pop(ctx);
+                        _showCloudVaultDialog(colors);
+                      },
+                      onTapSyncNow: () {
+                        Navigator.pop(ctx);
+                        _triggerManualSync(colors);
+                      },
+                      onTapRestore: () {
+                        Navigator.pop(ctx);
+                        _showRestoreFromCloudDialog(colors);
+                      },
+                      onTapReset: () {
+                        Navigator.pop(ctx);
+                        showModalBottomSheet(
+                          context: context,
+                          isScrollControlled: true,
+                          backgroundColor: Colors.transparent,
+                          builder: (innerCtx) => _ResetDataSheet(
+                            colors: colors,
+                            onWipe: _performDeviceWipe,
+                          ),
+                        );
+                      },
+                    ),
+                  );
+                },
+              ),
+            ],
           ),
           const SizedBox(height: 20),
 
           // -- About section ---------------------------------------------------
           _SectionHeader(label: 'About', colors: colors),
-          _SettingsTile(
-            icon: Icons.favorite_outline,
-            label: 'About Luna',
-            sublabel: '${SettingsScreen._appVersion} · Philosophy & privacy',
+          _SettingsGroup(
             colors: colors,
-            onTap: () => _showAboutLunaSheet(colors),
+            children: [
+              _SettingsTile(
+                icon: Icons.favorite_outline,
+                label: 'About Luna',
+                sublabel: '${SettingsScreen._appVersion} · Philosophy & privacy',
+                colors: colors,
+                grouped: true,
+                onTap: () => _showAboutLunaSheet(colors),
+              ),
+            ],
           ),
-          const SizedBox(height: 40),
+          const SizedBox(height: 28),
 
           // ── Secret version footer (tap 5× to open version manager) ────────
           GestureDetector(
             onTap: () => _onVersionTap(colors),
             behavior: HitTestBehavior.opaque,
             child: Padding(
-              padding: const EdgeInsets.only(bottom: 32),
-              child: Column(children: [
-                Text(
-                  'Luna ${SettingsScreen._appVersion}',
-                  style: GoogleFonts.dmSans(
-                    fontSize: 11,
-                    color: colors.onSurface.withValues(alpha: 0.18),
-                    letterSpacing: 0.3,
+              padding: const EdgeInsets.symmetric(vertical: 12),
+              child: Column(
+                children: [
+                  Text(
+                    'Luna ${SettingsScreen._appVersion}',
+                    style: LunaTypography.label(
+                      colors.onSurface.withValues(alpha: 0.36),
+                      fontSize: 11.5,
+                      letterSpacing: 0.3,
+                    ).copyWith(fontFeatures: LunaTypography.liningDigits),
                   ),
-                ),
-                if (_versionTapCount > 0) ...[
-                  const SizedBox(height: 6),
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: List.generate(
-                      5,
-                      (i) => Container(
-                        width: 4,
-                        height: 4,
-                        margin: const EdgeInsets.symmetric(horizontal: 2),
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: i < _versionTapCount
-                              ? colors.primary.withValues(alpha: 0.5)
-                              : colors.onSurface.withValues(alpha: 0.1),
+                  if (_versionTapCount > 0) ...[
+                    const SizedBox(height: 6),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: List.generate(
+                        5,
+                        (i) => Container(
+                          width: 4,
+                          height: 4,
+                          margin: const EdgeInsets.symmetric(horizontal: 2),
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: i < _versionTapCount
+                                ? colors.primary.withValues(alpha: 0.65)
+                                : colors.onSurface.withValues(alpha: 0.14),
+                          ),
                         ),
                       ),
                     ),
-                  ),
+                  ],
                 ],
-              ]),
+              ),
             ),
           ),
         ],
@@ -1535,53 +1621,50 @@ class _NotificationSheetState extends ConsumerState<_NotificationSheet> {
           ],
 
           // Immediate test notification button
-          GestureDetector(
-            onTap: () async {
-              final granted = await NotificationService.requestPermission();
-              await NotificationService.showImmediateNotification(
-                title: 'Luna is active 🌙',
-                body: 'Your cycle notifications and daily reminders are working smoothly.',
-              );
-              if (context.mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    backgroundColor: colors.surface,
-                    content: Text(
-                      granted
-                          ? 'Test notification sent to status bar 🌙'
-                          : 'Notification sent (ensure notifications are enabled in Android settings)',
-                      style: GoogleFonts.dmSans(color: colors.onSurface),
-                    ),
-                  ),
+          SizedBox(
+            width: double.infinity,
+            child: OutlinedButton.icon(
+              onPressed: () async {
+                final granted = await NotificationService.requestPermission();
+                await NotificationService.showImmediateNotification(
+                  title: 'Luna is active',
+                  body:
+                      'Your cycle notifications and daily reminders are working smoothly.',
                 );
-              }
-            },
-            child: Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(vertical: 14),
-              decoration: BoxDecoration(
-                color: colors.primary.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(
-                  color: colors.primary.withValues(alpha: 0.3),
-                  width: 1,
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      backgroundColor: colors.surface,
+                      content: Text(
+                        granted
+                            ? 'Test notification sent to status bar'
+                            : 'Notification sent (ensure notifications are enabled in Android settings)',
+                        style: LunaTypography.body(colors.onSurface, fontSize: 13),
+                      ),
+                    ),
+                  );
+                }
+              },
+              icon: Icon(
+                Icons.notifications_active_outlined,
+                size: 18,
+                color: colors.accent,
+              ),
+              label: Text(
+                'Send Test Notification',
+                style: LunaTypography.label(
+                  colors.accent,
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w600,
                 ),
               ),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(Icons.notifications_active_outlined,
-                      size: 18, color: colors.primary),
-                  const SizedBox(width: 8),
-                  Text(
-                    'Send Test Notification',
-                    style: GoogleFonts.dmSans(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                      color: colors.primary,
-                    ),
-                  ),
-                ],
+              style: OutlinedButton.styleFrom(
+                side: BorderSide(color: colors.primary.withValues(alpha: 0.34)),
+                backgroundColor: colors.primary.withValues(alpha: 0.1),
+                padding: const EdgeInsets.symmetric(vertical: 14),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(LunaTokens.radiusButton),
+                ),
               ),
             ),
           ),
@@ -1859,11 +1942,11 @@ class _RestoreCloudDialogState extends State<_RestoreCloudDialog> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            'Enter the email or Sync ID from your other phone to restore all your sacred cycle dates, logs, and companion memories.',
-            style: GoogleFonts.dmSans(
+            'Enter the email or Sync ID from your other phone to restore your cycle dates, logs, and companion memories.',
+            style: LunaTypography.body(
+              colors.onSurface.withValues(alpha: 0.72),
               fontSize: 13,
-              color: colors.onSurface.withValues(alpha: 0.7),
-              height: 1.4,
+              height: 1.45,
             ),
           ),
           const SizedBox(height: 16),
@@ -1933,16 +2016,41 @@ class _BottomSheetContainer extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final maxHeight = MediaQuery.of(context).size.height * 0.86;
+    final maxHeight = MediaQuery.sizeOf(context).height * 0.9;
+    final bottomSafe = MediaQuery.paddingOf(context).bottom;
+    final viewBottom = MediaQuery.viewInsetsOf(context).bottom;
+    final gutter = LunaTokens.pageGutter(context);
     return Container(
-      margin: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+      margin: EdgeInsets.fromLTRB(12, 0, 12, viewBottom > 0 ? 10 : 12),
       constraints: BoxConstraints(maxHeight: maxHeight),
-      padding: const EdgeInsets.fromLTRB(24, 24, 24, 16),
+      padding: EdgeInsets.fromLTRB(
+        gutter,
+        14,
+        gutter,
+        18 + (viewBottom > 0 ? 0 : bottomSafe),
+      ),
       decoration: BoxDecoration(
         color: colors.surface,
-        borderRadius: BorderRadius.circular(28),
+        borderRadius: BorderRadius.circular(LunaTokens.radiusHero),
+        border: Border.all(color: colors.primary.withValues(alpha: 0.18)),
       ),
-      child: SingleChildScrollView(child: child),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Center(
+            child: Container(
+              width: 38,
+              height: 4,
+              decoration: BoxDecoration(
+                color: colors.onSurface.withValues(alpha: 0.2),
+                borderRadius: BorderRadius.circular(LunaTokens.radiusPill),
+              ),
+            ),
+          ),
+          const SizedBox(height: 14),
+          Flexible(child: SingleChildScrollView(child: child)),
+        ],
+      ),
     );
   }
 }
@@ -1957,11 +2065,7 @@ class _SheetTitle extends StatelessWidget {
   Widget build(BuildContext context) {
     return Text(
       label,
-      style: GoogleFonts.cormorantGaramond(
-        fontSize: 22,
-        fontWeight: FontWeight.w700,
-        color: colors.onSurface,
-      ),
+      style: LunaTypography.cardTitle(colors.onSurface, fontSize: 23),
     );
   }
 }
@@ -1974,22 +2078,25 @@ class _SheetSaveButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        width: double.infinity,
-        padding: const EdgeInsets.symmetric(vertical: 16),
-        decoration: BoxDecoration(
-          color: colors.primary,
-          borderRadius: BorderRadius.circular(16),
+    return SizedBox(
+      width: double.infinity,
+      child: ElevatedButton(
+        onPressed: onTap,
+        style: ElevatedButton.styleFrom(
+          backgroundColor: colors.primary,
+          foregroundColor: Colors.white,
+          elevation: 0,
+          padding: const EdgeInsets.symmetric(vertical: 15),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(LunaTokens.radiusButton),
+          ),
         ),
-        alignment: Alignment.center,
         child: Text(
           'Save',
-          style: GoogleFonts.dmSans(
+          style: LunaTypography.body(
+            Colors.white,
             fontSize: 15,
             fontWeight: FontWeight.w700,
-            color: Colors.white,
           ),
         ),
       ),
@@ -2031,18 +2138,18 @@ class _NumberPicker extends StatelessWidget {
           children: [
             Text(
               '$value',
-              style: GoogleFonts.cormorantGaramond(
+              style: LunaTypography.displaySerif(
+                colors.onSurface,
                 fontSize: 48,
                 fontWeight: FontWeight.w700,
-                color: colors.onSurface,
-                height: 1,
-              ),
+                height: 1.0,
+              ).copyWith(fontFeatures: LunaTypography.liningDigits),
             ),
             Text(
               'days',
-              style: GoogleFonts.dmSans(
+              style: LunaTypography.label(
+                colors.onSurface.withValues(alpha: 0.54),
                 fontSize: 13,
-                color: colors.onSurface.withValues(alpha: 0.45),
               ),
             ),
           ],
@@ -2076,23 +2183,24 @@ class _PickerButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: enabled ? onTap : null,
-      child: Container(
-        width: 48,
-        height: 48,
-        decoration: BoxDecoration(
-          color: enabled
-              ? colors.primary.withValues(alpha: 0.14)
-              : colors.onSurface.withValues(alpha: 0.06),
-          shape: BoxShape.circle,
-        ),
-        child: Icon(
-          icon,
-          color: enabled
-              ? colors.primary
-              : colors.onSurface.withValues(alpha: 0.25),
-          size: 22,
+    return Material(
+      color: enabled
+          ? colors.primary.withValues(alpha: 0.16)
+          : colors.onSurface.withValues(alpha: 0.06),
+      shape: const CircleBorder(),
+      child: InkWell(
+        onTap: enabled ? onTap : null,
+        customBorder: const CircleBorder(),
+        child: SizedBox(
+          width: 48,
+          height: 48,
+          child: Icon(
+            icon,
+            color: enabled
+                ? colors.accent
+                : colors.onSurface.withValues(alpha: 0.25),
+            size: 22,
+          ),
         ),
       ),
     );
@@ -2117,29 +2225,75 @@ class _NotifRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final compactStack =
+        trailing != null &&
+        (LunaTokens.isCompactWidth(context) || LunaTokens.isLargeText(context));
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 6),
       child: Row(
         children: [
           Expanded(
-            child: Text(
-              label,
-              style: GoogleFonts.dmSans(
-                fontSize: 14,
-                color: colors.onSurface.withValues(alpha: 0.85),
-              ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  label,
+                  style: LunaTypography.body(
+                    colors.onSurface.withValues(alpha: 0.88),
+                    fontSize: 14,
+                    height: 1.35,
+                  ),
+                ),
+                if (compactStack) ...[
+                  const SizedBox(height: 6),
+                  trailing!,
+                ],
+              ],
             ),
           ),
-          if (trailing != null) ...[
+          if (!compactStack && trailing != null) ...[
             trailing!,
             const SizedBox(width: 10),
           ],
-          Switch(
+          Switch.adaptive(
             value: value,
             onChanged: onChanged,
             activeThumbColor: colors.primary,
-            inactiveTrackColor: colors.onSurface.withValues(alpha: 0.1),
+            activeTrackColor: colors.primary.withValues(alpha: 0.35),
           ),
+        ],
+      ),
+    );
+  }
+}
+
+// ── Grouped Settings Container ────────────────────────────────────────────────
+class _SettingsGroup extends StatelessWidget {
+  final PhaseColors colors;
+  final List<Widget> children;
+
+  const _SettingsGroup({
+    required this.colors,
+    required this.children,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      decoration: LunaTokens.cardSurface(colors, radius: 18),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        children: [
+          for (int i = 0; i < children.length; i++) ...[
+            children[i],
+            if (i < children.length - 1)
+              Divider(
+                height: 1,
+                indent: 50,
+                endIndent: 16,
+                color: colors.onSurface.withValues(alpha: 0.06),
+              ),
+          ],
         ],
       ),
     );
@@ -2158,11 +2312,10 @@ class _SectionHeader extends StatelessWidget {
       padding: const EdgeInsets.only(bottom: 8, left: 4),
       child: Text(
         label.toUpperCase(),
-        style: GoogleFonts.dmSans(
-          fontSize: 11,
-          fontWeight: FontWeight.w700,
-          color: colors.onSurface.withValues(alpha: 0.4),
-          letterSpacing: 1.5,
+        style: LunaTypography.eyebrow(
+          colors.onSurface.withValues(alpha: 0.52),
+          fontSize: 10.5,
+          letterSpacing: 1.2,
         ),
       ),
     );
@@ -2178,6 +2331,7 @@ class _SettingsTile extends StatelessWidget {
   final VoidCallback onTap;
   final bool isDestructive;
   final bool compact;
+  final bool grouped;
 
   const _SettingsTile({
     required this.icon,
@@ -2187,83 +2341,92 @@ class _SettingsTile extends StatelessWidget {
     this.sublabel,
     this.isDestructive = false,
     this.compact = false,
+    this.grouped = false,
   });
 
   @override
   Widget build(BuildContext context) {
-    const dangerColor = Color(0xFFE57373);
+    const dangerColor = Color(0xFFE07D7D);
     final iconColor = isDestructive
         ? dangerColor
-        : colors.onSurface.withValues(alpha: 0.8);
+        : colors.accent.withValues(alpha: 0.9);
     final labelColor = isDestructive
         ? dangerColor
-        : colors.onSurface.withValues(alpha: 0.9);
+        : colors.onSurface.withValues(alpha: 0.92);
 
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        margin: EdgeInsets.only(bottom: compact ? 6 : 8),
-        padding: EdgeInsets.symmetric(
-          horizontal: compact ? 14 : 16,
-          vertical: compact ? 10 : 14,
-        ),
-        decoration: BoxDecoration(
-          color: isDestructive
-              ? dangerColor.withValues(alpha: 0.03)
-              : Colors.transparent,
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(
-            color: isDestructive
-                ? dangerColor.withValues(alpha: compact ? 0.14 : 0.1)
-                : colors.onSurface.withValues(alpha: 0.08),
-            width: 0.5,
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: grouped ? null : BorderRadius.circular(14),
+        child: Container(
+          margin: grouped ? null : EdgeInsets.only(bottom: compact ? 6 : 8),
+          padding: EdgeInsets.symmetric(
+            horizontal: compact ? 13 : 16,
+            vertical: compact ? 11 : 14,
           ),
-        ),
-        child: Row(
-          children: [
-            Icon(icon, color: iconColor, size: compact ? 17 : 18),
-            SizedBox(width: compact ? 12 : 16),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    label,
-                    maxLines: compact ? 1 : null,
-                    overflow: compact ? TextOverflow.ellipsis : null,
-                    style: GoogleFonts.dmSans(
-                      fontSize: compact ? 13.5 : 14,
-                      color: labelColor,
-                      fontWeight: FontWeight.w500,
-                      letterSpacing: -0.2,
-                    ),
+          decoration: grouped
+              ? null
+              : BoxDecoration(
+                  color: isDestructive
+                      ? dangerColor.withValues(alpha: 0.04)
+                      : colors.background.withValues(alpha: 0.35),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: isDestructive
+                        ? dangerColor.withValues(alpha: 0.16)
+                        : colors.onSurface.withValues(alpha: 0.08),
+                    width: 0.8,
                   ),
-                  if (sublabel != null) ...[
-                    SizedBox(height: compact ? 1 : 2),
+                ),
+          child: Row(
+            children: [
+              Icon(icon, color: iconColor, size: compact ? 18 : 19),
+              SizedBox(width: compact ? 12 : 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
                     Text(
-                      sublabel!,
-                      maxLines: compact ? 1 : null,
+                      label,
+                      maxLines: compact ? 2 : null,
                       overflow: compact ? TextOverflow.ellipsis : null,
-                      style: GoogleFonts.dmSans(
-                        fontSize: compact ? 11.5 : 12,
-                        color: isDestructive
-                            ? dangerColor.withValues(alpha: 0.6)
-                            : colors.onSurface.withValues(alpha: 0.4),
-                        height: compact ? 1.25 : 1.3,
-                      ),
+                      style: LunaTypography.body(
+                        labelColor,
+                        fontSize: compact ? 13.5 : 14.5,
+                        fontWeight: FontWeight.w500,
+                        height: 1.3,
+                      ).copyWith(fontFeatures: LunaTypography.liningDigits),
                     ),
+                    if (sublabel != null) ...[
+                      SizedBox(height: compact ? 2 : 3),
+                      Text(
+                        sublabel!,
+                        maxLines: compact ? 2 : null,
+                        overflow: compact ? TextOverflow.ellipsis : null,
+                        style: LunaTypography.body(
+                          isDestructive
+                              ? dangerColor.withValues(alpha: 0.72)
+                              : colors.onSurface.withValues(alpha: 0.56),
+                          fontSize: compact ? 11.5 : 12.5,
+                          height: 1.32,
+                        ).copyWith(fontFeatures: LunaTypography.liningDigits),
+                      ),
+                    ],
                   ],
-                ],
+                ),
               ),
-            ),
-            SizedBox(width: compact ? 6 : 8),
-            Icon(Icons.arrow_forward_ios_rounded,
+              SizedBox(width: compact ? 6 : 8),
+              Icon(
+                Icons.chevron_right_rounded,
                 color: isDestructive
-                    ? dangerColor.withValues(alpha: 0.2)
-                    : colors.onSurface.withValues(alpha: 0.15),
-                size: compact ? 13 : 14),
-          ],
+                    ? dangerColor.withValues(alpha: 0.45)
+                    : colors.onSurface.withValues(alpha: 0.34),
+                size: compact ? 18 : 19,
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -2506,68 +2669,79 @@ class _DataPrivacySheet extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Row(
-                      children: [
-                        Icon(
-                          isGoogleLinked
-                              ? Icons.cloud_done_outlined
-                              : Icons.cloud_queue_outlined,
-                          size: 16,
-                          color: colors.accent,
-                        ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Text(
-                            isGoogleLinked
-                                ? (vaultState.email ??
-                                    StorageService.googleVaultEmail ??
-                                    'Google Cloud Vault')
-                                : 'Google Cloud Vault',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: GoogleFonts.dmSans(
-                              fontSize: 13.5,
-                              fontWeight: FontWeight.w700,
-                              color: colors.onSurface,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 2,
-                          ),
-                          decoration: BoxDecoration(
-                            color: badgeColor.withValues(alpha: 0.15),
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          child: Row(
+                    SizedBox(
+                      width: double.infinity,
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        alignment: WrapAlignment.spaceBetween,
+                        children: [
+                          Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              if (isSyncingNow) ...[
-                                SizedBox(
-                                  width: 10,
-                                  height: 10,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 1.6,
-                                    color: badgeColor,
+                              Icon(
+                                isGoogleLinked
+                                    ? Icons.cloud_done_outlined
+                                    : Icons.cloud_queue_outlined,
+                                size: 16,
+                                color: colors.accent,
+                              ),
+                              const SizedBox(width: 6),
+                              Flexible(
+                                child: Text(
+                                  isGoogleLinked
+                                      ? (vaultState.email ??
+                                          StorageService.googleVaultEmail ??
+                                          'Google Cloud Vault')
+                                      : 'Google Cloud Vault',
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: LunaTypography.label(
+                                    colors.onSurface,
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w700,
                                   ),
-                                ),
-                                const SizedBox(width: 4),
-                              ],
-                              Text(
-                                _statusLabel(vaultState),
-                                style: GoogleFonts.dmSans(
-                                  fontSize: 10,
-                                  fontWeight: FontWeight.w700,
-                                  color: badgeColor,
                                 ),
                               ),
                             ],
                           ),
-                        ),
-                      ],
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: badgeColor.withValues(alpha: 0.15),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (isSyncingNow) ...[
+                                  SizedBox(
+                                    width: 10,
+                                    height: 10,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 1.6,
+                                      color: badgeColor,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 4),
+                                ],
+                                Text(
+                                  _statusLabel(vaultState),
+                                  style: LunaTypography.label(
+                                    badgeColor,
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                     if (showDetailHint) ...[
                       const SizedBox(height: 5),
@@ -2623,7 +2797,8 @@ class _DataPrivacySheet extends StatelessWidget {
                             ),
                             child: Text(
                               'Back Up Now',
-                              style: GoogleFonts.dmSans(
+                              style: LunaTypography.label(
+                                colors.accent,
                                 fontSize: 12,
                                 fontWeight: FontWeight.w700,
                               ),
@@ -2642,41 +2817,49 @@ class _DataPrivacySheet extends StatelessWidget {
                             ),
                             child: Text(
                               'Account & Portability',
-                              style: GoogleFonts.dmSans(
+                              style: LunaTypography.label(
+                                colors.onSurface.withValues(alpha: 0.86),
                                 fontSize: 12,
                                 fontWeight: FontWeight.w600,
-                                color: colors.onSurface.withValues(alpha: 0.85),
                               ),
                             ),
                           ),
                         ],
                       ),
-                    const SizedBox(height: 7),
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
+                    const SizedBox(height: 10),
+                    Row(
                       children: [
-                        _MiniVaultChip(
-                          colors: colors,
-                          icon: Icons.lock_outline_rounded,
-                          label: 'Export .luna',
-                          onTap: onTapExportPortable,
-                        ),
-                        _MiniVaultChip(
-                          colors: colors,
-                          icon: Icons.file_open_outlined,
-                          label: 'Import .luna',
-                          onTap: onTapImportPortable,
-                        ),
-                        if (!isGoogleLinked)
-                          _MiniVaultChip(
+                        Expanded(
+                          child: _MiniVaultChip(
                             colors: colors,
-                            icon: Icons.manage_accounts_outlined,
-                            label: 'Portability',
-                            onTap: onTapAccountPortability,
+                            icon: Icons.lock_outline_rounded,
+                            label: 'Export .luna',
+                            onTap: onTapExportPortable,
                           ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: _MiniVaultChip(
+                            colors: colors,
+                            icon: Icons.file_open_outlined,
+                            label: 'Import .luna',
+                            onTap: onTapImportPortable,
+                          ),
+                        ),
                       ],
                     ),
+                    if (!isGoogleLinked) ...[
+                      const SizedBox(height: 8),
+                      SizedBox(
+                        width: double.infinity,
+                        child: _MiniVaultChip(
+                          colors: colors,
+                          icon: Icons.manage_accounts_outlined,
+                          label: 'Portability',
+                          onTap: onTapAccountPortability,
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               );
@@ -2738,32 +2921,39 @@ class _MiniVaultChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(10),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
-        decoration: BoxDecoration(
-          color: colors.surface.withValues(alpha: 0.75),
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(
-            color: colors.onSurface.withValues(alpha: 0.1),
-          ),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, size: 13, color: colors.accent),
-            const SizedBox(width: 5),
-            Text(
-              label,
-              style: GoogleFonts.dmSans(
-                fontSize: 11.5,
-                fontWeight: FontWeight.w600,
-                color: colors.onSurface.withValues(alpha: 0.8),
-              ),
+    return Material(
+      color: colors.surface.withValues(alpha: 0.85),
+      borderRadius: BorderRadius.circular(11),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(11),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(11),
+            border: Border.all(
+              color: colors.onSurface.withValues(alpha: 0.12),
             ),
-          ],
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(icon, size: 14, color: colors.accent),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: LunaTypography.label(
+                    colors.onSurface.withValues(alpha: 0.86),
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

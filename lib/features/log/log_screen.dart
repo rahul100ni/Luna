@@ -1,7 +1,8 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:google_fonts/google_fonts.dart';
-import 'package:flutter_animate/flutter_animate.dart';
 import 'package:go_router/go_router.dart';
 import 'package:uuid/uuid.dart';
 import 'package:intl/intl.dart' hide TextDirection;
@@ -11,7 +12,8 @@ import '../../core/providers/cycle_provider.dart';
 import '../../core/providers/theme_provider.dart';
 import '../../core/services/cycle_engine.dart';
 import '../../core/services/storage_service.dart';
-import '../../shared/widgets/bottom_nav.dart';
+import '../../core/theme/luna_tokens.dart';
+import '../../shared/widgets/luna_dialogs.dart';
 
 class LogScreen extends ConsumerStatefulWidget {
   final DateTime? initialDate;
@@ -25,6 +27,7 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
   late final DateTime _targetDate;
   bool _loading = true;
   bool _loadFailed = false;
+  bool _hasAnimatedOnce = false;
 
   bool get _isLoggingToday {
     final now = DateTime.now();
@@ -34,7 +37,6 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
   }
   MoodLevel _mood = MoodLevel.decent;
   bool _moodSelected = false;
-  bool _saved = false;
   bool _isSaving = false;
   String? _existingEntryId;
 
@@ -140,21 +142,17 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
   Future<void> _save() async {
     if (_isSaving) return;
     if (!_canSave) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            'Record at least one detail first 💜',
-            style: GoogleFonts.dmSans(color: Colors.white, fontWeight: FontWeight.w500),
-          ),
-          backgroundColor: const Color(0xFF2A1F3D),
-          behavior: SnackBarBehavior.floating,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-          duration: const Duration(seconds: 2),
-        ),
+      showLunaSnackBar(
+        context,
+        colors: ref.read(phaseColorsProvider),
+        message: 'Record at least one detail first',
       );
       return;
     }
 
+    final colors = ref.read(phaseColorsProvider);
+    final messenger = lunaMessengerKey.currentState ?? ScaffoldMessenger.maybeOf(context);
+    final reduceMotion = MediaQuery.disableAnimationsOf(context);
     setState(() => _isSaving = true);
 
     try {
@@ -172,7 +170,10 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
         notes: trimmedNotes.isEmpty ? null : trimmedNotes,
         periodStarted: _periodStarted,
       );
-      if (!entry.hasBiomarkerData && !entry.periodStarted) {
+      final bool isRemoval = !entry.hasBiomarkerData && !entry.periodStarted;
+      final bool isUpdate = !isRemoval && _existingEntryId != null;
+
+      if (isRemoval) {
         if (_existingEntryId != null) {
           await ref.read(logEntriesProvider.notifier).deleteEntry(_existingEntryId!);
         } else if (_periodAlreadyLoggedToday) {
@@ -193,29 +194,53 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
             removeStart: _periodAlreadyLoggedToday && !_periodStarted);
       }
       if (!mounted) return;
-      setState(() {
-        _saved = true;
-      });
-      await Future.delayed(const Duration(milliseconds: 1400));
-      if (mounted) {
-        if (context.canPop()) {
-          context.pop();
-        } else {
-          context.go('/home');
-        }
+      final isToday = _isLoggingToday;
+      final dateLabel = DateFormat('MMM d').format(_targetDate);
+      final confirmationMessage = isRemoval
+          ? (isToday ? 'Today\'s check-in removed' : 'Removed log for $dateLabel')
+          : (isUpdate
+              ? (isToday ? 'Today\'s log updated' : 'Updated log for $dateLabel')
+              : (isToday ? 'Today\'s log saved' : 'Saved log for $dateLabel'));
+
+      if (!reduceMotion) {
+        unawaited(HapticFeedback.lightImpact());
       }
+
+      final router = GoRouter.maybeOf(context);
+      if (router != null && router.canPop()) {
+        router.pop(true);
+      } else if (Navigator.of(context).canPop()) {
+        Navigator.of(context).pop(true);
+      } else if (router != null) {
+        router.go('/home');
+      }
+
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        showLunaLogSavedConfirmation(
+          messenger: messenger,
+          colors: colors,
+          message: confirmationMessage,
+          reduceMotion: reduceMotion,
+        );
+      });
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not save this log: $e')));
-      }
-    } finally {
-      if (mounted) {
         setState(() => _isSaving = false);
+        showLunaSnackBar(
+          context,
+          colors: colors,
+          message: 'Could not save this log: $e',
+          isError: true,
+        );
       }
     }
   }
 
-  void _openDetailSheet(PhaseColors colors, {bool hideFlow = false}) {
+  void _openDetailSheet(
+    PhaseColors colors, {
+    bool hideFlow = false,
+    bool hideCramps = false,
+  }) {
     showModalBottomSheet(
       context: context,
       backgroundColor: Colors.transparent,
@@ -286,7 +311,7 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                             setState(() => _flow = sel ? null : f);
                           },
                           child: AnimatedContainer(
-                            duration: const Duration(milliseconds: 180),
+                            duration: LunaMotion.duration(context, LunaMotion.fast),
                             margin: const EdgeInsets.only(right: 8),
                             padding: const EdgeInsets.symmetric(vertical: 10),
                             decoration: BoxDecoration(
@@ -298,7 +323,7 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                                 color: sel
                                     ? colors.primary
                                     : colors.onSurface.withValues(alpha: 0.1),
-                                width: sel ? 1.5 : 1,
+                                width: 1.25,
                               ),
                             ),
                             child: Center(
@@ -306,10 +331,10 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                                 labels[f.index],
                                 style: GoogleFonts.dmSans(
                                   fontSize: 12,
-                                  fontWeight: sel ? FontWeight.w700 : FontWeight.w400,
+                                  fontWeight: FontWeight.w600,
                                   color: sel
                                       ? colors.accent
-                                      : colors.onSurface.withValues(alpha: 0.55),
+                                      : colors.onSurface.withValues(alpha: 0.58),
                                 ),
                               ),
                             ),
@@ -334,7 +359,7 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                           setState(() => _sleep = sel ? null : s);
                         },
                         child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 180),
+                          duration: LunaMotion.duration(context, LunaMotion.fast),
                           margin: const EdgeInsets.only(right: 8),
                           padding: const EdgeInsets.symmetric(vertical: 10),
                           decoration: BoxDecoration(
@@ -346,7 +371,7 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                               color: sel
                                   ? colors.primary
                                   : colors.onSurface.withValues(alpha: 0.1),
-                              width: sel ? 1.5 : 1,
+                              width: 1.25,
                             ),
                           ),
                           child: Center(
@@ -354,10 +379,10 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                               s.label,
                               style: GoogleFonts.dmSans(
                                 fontSize: 12,
-                                fontWeight: sel ? FontWeight.w700 : FontWeight.w400,
+                                fontWeight: FontWeight.w600,
                                 color: sel
                                     ? colors.accent
-                                    : colors.onSurface.withValues(alpha: 0.55),
+                                    : colors.onSurface.withValues(alpha: 0.58),
                               ),
                             ),
                           ),
@@ -369,60 +394,57 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
 
                 const SizedBox(height: 20),
 
-                // ── Cramps ───────────────────────────────────────────
-                _SheetSectionLabel(label: 'Cramps', colors: colors),
-                const SizedBox(height: 10),
-                Row(
-                  children: CrampLevel.values.map((c) {
-                    final labels = ['None', 'Mild', 'Moderate', 'Severe'];
-                    final emojis = ['😌', '😐', '😣', '😭'];
-                    final sel = _cramps == c;
-                    return Expanded(
-                      child: GestureDetector(
-                        onTap: () {
-                          setSheetState(() => _cramps = sel ? null : c);
-                          setState(() => _cramps = sel ? null : c);
-                        },
-                        child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 180),
-                          margin: const EdgeInsets.only(right: 8),
-                          padding: const EdgeInsets.symmetric(vertical: 10),
-                          decoration: BoxDecoration(
-                            color: sel
-                                ? colors.primary.withValues(alpha: 0.22)
-                                : colors.background.withValues(alpha: 0.6),
-                            borderRadius: BorderRadius.circular(12),
-                            border: Border.all(
+                // ── Cramps (omitted when already shown on main screen) ───
+                if (!hideCramps) ...[
+                  _SheetSectionLabel(label: 'Cramps', colors: colors),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: CrampLevel.values.map((c) {
+                      const labels = ['None', 'Mild', 'Moderate', 'Severe'];
+                      final sel = _cramps == c;
+                      return Expanded(
+                        child: GestureDetector(
+                          onTap: () {
+                            setSheetState(() => _cramps = sel ? null : c);
+                            setState(() => _cramps = sel ? null : c);
+                          },
+                          child: AnimatedContainer(
+                            duration: LunaMotion.duration(context, LunaMotion.fast),
+                            margin: EdgeInsets.only(right: c == CrampLevel.values.last ? 0 : 8),
+                            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
+                            decoration: BoxDecoration(
                               color: sel
-                                  ? colors.primary
-                                  : colors.onSurface.withValues(alpha: 0.1),
-                              width: sel ? 1.5 : 1,
+                                  ? const Color(0xFFD94F6E).withValues(alpha: 0.2)
+                                  : colors.background.withValues(alpha: 0.6),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                color: sel
+                                    ? const Color(0xFFD94F6E)
+                                    : colors.onSurface.withValues(alpha: 0.1),
+                                width: 1.25,
+                              ),
                             ),
-                          ),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(emojis[c.index], style: const TextStyle(fontSize: 16)),
-                              const SizedBox(height: 3),
-                              Text(
+                            child: Center(
+                              child: Text(
                                 labels[c.index],
-                                style: GoogleFonts.dmSans(
-                                  fontSize: 10,
-                                  color: sel
-                                      ? colors.accent
-                                      : colors.onSurface.withValues(alpha: 0.45),
-                                  fontWeight: sel ? FontWeight.w700 : FontWeight.w400,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: LunaTypography.label(
+                                  sel
+                                      ? const Color(0xFFFF8FA3)
+                                      : colors.onSurface.withValues(alpha: 0.62),
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
                                 ),
                               ),
-                            ],
+                            ),
                           ),
                         ),
-                      ),
-                    );
-                  }).toList(),
-                ),
-
-                const SizedBox(height: 20),
+                      );
+                    }).toList(),
+                  ),
+                  const SizedBox(height: 20),
+                ],
 
                 // ── Notes ────────────────────────────────────────────
                 _SheetSectionLabel(label: 'Anything specific?', colors: colors),
@@ -525,55 +547,68 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
       }
     }
 
-    // Contextual period started toggle visibility:
-    // Hidden only when user is already in the middle of an active period (Day 2..periodLength)
-    // and hasn't toggled it today.
-    final lastPeriod = profile == null ? null :
-        CycleEngine.findCycleStart(_targetDate, profile, ref.watch(periodHistoryProvider));
+    // Contextual period / flow visibility respecting recorded period end dates.
+    final periodHistory = ref.watch(periodHistoryProvider);
+    final lastPeriod = profile == null
+        ? null
+        : CycleEngine.findCycleStart(_targetDate, profile, periodHistory);
+    final matchingPeriod = lastPeriod == null
+        ? null
+        : periodHistory.where((p) {
+            final pStart = DateTime(p.startDate.year, p.startDate.month, p.startDate.day);
+            final aNorm = DateTime(lastPeriod.year, lastPeriod.month, lastPeriod.day);
+            return pStart.year == aNorm.year &&
+                pStart.month == aNorm.month &&
+                pStart.day == aNorm.day;
+          }).firstOrNull;
+    final targetNorm = DateTime(_targetDate.year, _targetDate.month, _targetDate.day);
+    final periodAlreadyEnded = matchingPeriod?.endDate != null &&
+        targetNorm.isAfter(DateTime(
+          matchingPeriod!.endDate!.year,
+          matchingPeriod.endDate!.month,
+          matchingPeriod.endDate!.day,
+        ));
     final now = DateTime.now();
     final isToday = _targetDate.year == now.year &&
         _targetDate.month == now.month &&
         _targetDate.day == now.day;
-    final daysSinceAnchor = lastPeriod != null ? _targetDate.calendarDaysDifference(lastPeriod) : null;
+    final expectedBleedDays = (matchingPeriod != null && matchingPeriod.endDate != null)
+        ? (matchingPeriod.bleedDurationDays ?? profile?.averagePeriodLength ?? 5)
+        : ((profile?.averagePeriodLength ?? 5) + 1).clamp(3, 6);
+    final daysSinceAnchor =
+        lastPeriod != null ? _targetDate.calendarDaysDifference(lastPeriod) : null;
     final isBleedWindow = daysSinceAnchor != null &&
         daysSinceAnchor >= 0 &&
-        daysSinceAnchor <= 10;
+        daysSinceAnchor < expectedBleedDays &&
+        !periodAlreadyEnded;
     final showFlowOnMainScreen = _periodStarted ||
         isBleedWindow ||
         (_flow != null && _flow != FlowLevel.spotting);
+    final showCrampsOnMainScreen = _periodStarted ||
+        isBleedWindow ||
+        (_flow != null && _flow != FlowLevel.spotting) ||
+        _cramps != null ||
+        (hasCycleAnchor &&
+            !isPhaseCalibrating &&
+            (cycleState?.phase == CyclePhase.menstrual ||
+                cycleState?.phase == CyclePhase.lateLuteal));
+    final bool playEntrance = !_hasAnimatedOnce && !LunaMotion.isReduced(context);
+    if (playEntrance) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _hasAnimatedOnce = true;
+      });
+    }
 
-    // Inline detail badge for summary (no duplicate flow if shown on main)
+    // Inline detail badge for summary (no duplicates with main controls)
     final List<String> detailSet = [
-      if (!showFlowOnMainScreen && _flow != null) ['Spotting', 'Light', 'Medium', 'Heavy'][_flow!.index],
+      if (!showFlowOnMainScreen && _flow != null)
+        ['Spotting', 'Light', 'Medium', 'Heavy'][_flow!.index],
       if (_sleep != null) _sleep!.label,
-      if (_cramps != null) ['No cramps', 'Mild cramps', 'Moderate cramps', 'Severe cramps'][_cramps!.index],
+      if (!showCrampsOnMainScreen && _cramps != null)
+        ['No cramps', 'Mild cramps', 'Moderate cramps', 'Severe cramps'][_cramps!.index],
     ];
 
-    final mainScaffold = _saved
-        ? Scaffold(
-            backgroundColor: colors.background,
-            body: Center(
-              child: Column(mainAxisSize: MainAxisSize.min, children: [
-                const Text('💜', style: TextStyle(fontSize: 80))
-                    .animate()
-                    .scale(curve: Curves.elasticOut),
-                const SizedBox(height: 20),
-                Text(
-                  'Logged 🌙',
-                  style: GoogleFonts.cormorantGaramond(
-                      fontSize: 30, fontWeight: FontWeight.w700, color: colors.onSurface),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  'You\'re showing up for yourself. That counts.',
-                  textAlign: TextAlign.center,
-                  style: GoogleFonts.dmSans(
-                      fontSize: 14, color: colors.onSurface.withValues(alpha: 0.45)),
-                ),
-              ]),
-            ),
-          )
-        : Scaffold(
+    final mainScaffold = Scaffold(
       backgroundColor: colors.background,
       body: Stack(
         children: [
@@ -663,10 +698,10 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                 Expanded(
                   child: SingleChildScrollView(
                     padding: EdgeInsets.fromLTRB(
-                      22,
-                      16,
-                      22,
-                      140 + MediaQuery.paddingOf(context).bottom,
+                      LunaTokens.pageGutter(context),
+                      14,
+                      LunaTokens.pageGutter(context),
+                      24,
                     ),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -674,76 +709,104 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                         // ── Heading ────────────────────────────────────
                         Text(
                           'How are you\ntoday?',
-                          style: GoogleFonts.cormorantGaramond(
-                            fontSize: 36,
-                            fontWeight: FontWeight.w700,
-                            color: colors.onSurface,
-                            height: 1.1,
+                          style: LunaTypography.displaySerif(
+                            colors.onSurface,
+                            fontSize: LunaTokens.isCompactWidth(context) ? 30 : 34,
+                            height: 1.08,
                           ),
-                        ).animate().fadeIn(),
+                        ).lunaEntrance(context, play: playEntrance),
                         const SizedBox(height: 4),
-                        Text(
-                          _moodSelected
-                              ? '${_mood.emoji}  ${_mood.label}'
-                              : 'Tap one',
-                          style: GoogleFonts.dmSans(
-                            fontSize: 13,
-                            color: _moodSelected
-                                ? colors.accent
-                                : colors.onSurface.withValues(alpha: 0.35),
-                            fontWeight: _moodSelected ? FontWeight.w600 : FontWeight.w400,
-                          ),
-                        ).animate().fadeIn(delay: 50.ms),
-
-                        const SizedBox(height: 18),
-
-                        // ── Mood orbs ─────────────────────────────────
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: MoodLevel.values.map((m) {
-                            final sel = _mood == m && _moodSelected;
-                            return GestureDetector(
-                              onTap: () => setState(() {
-                                if (sel) {
-                                  _moodSelected = false;
-                                } else {
-                                  _mood = m;
-                                  _moodSelected = true;
-                                }
-                              }),
-                              child: AnimatedContainer(
-                                duration: const Duration(milliseconds: 200),
-                                width: sel ? 54 : 48,
-                                height: sel ? 54 : 48,
-                                decoration: BoxDecoration(
-                                  color: sel
-                                      ? colors.primary.withValues(alpha: 0.2)
-                                      : colors.surface.withValues(alpha: 0.6),
-                                  shape: BoxShape.circle,
-                                  border: Border.all(
-                                    color: sel
-                                        ? colors.primary
-                                        : colors.onSurface.withValues(alpha: 0.07),
-                                    width: sel ? 2 : 1,
-                                  ),
-                                  boxShadow: sel
-                                      ? [
-                                          BoxShadow(
-                                            color: colors.primary.withValues(alpha: 0.3),
-                                            blurRadius: 14,
-                                            spreadRadius: 2,
-                                          )
-                                        ]
-                                      : [],
-                                ),
-                                child: Center(
-                                  child: Text(m.emoji,
-                                      style: TextStyle(fontSize: sel ? 26 : 22)),
-                                ),
+                        SizedBox(
+                          height: 24,
+                          child: Align(
+                            alignment: Alignment.centerLeft,
+                            child: Text(
+                              _moodSelected
+                                  ? '${_mood.emoji}  ${_mood.label}'
+                                  : 'Tap one',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: LunaTypography.label(
+                                _moodSelected
+                                    ? colors.accent
+                                    : colors.onSurface.withValues(alpha: 0.48),
+                                fontSize: 13,
+                                fontWeight: FontWeight.w500,
                               ),
+                            ).lunaEntrance(
+                              context,
+                              play: playEntrance,
+                              delay: const Duration(milliseconds: 40),
+                            ),
+                          ),
+                        ),
+
+                        const SizedBox(height: 16),
+
+                        // ── Mood orbs (responsive across 320-480dp) ───
+                        LayoutBuilder(
+                          builder: (context, constraints) {
+                            final cellMax = (constraints.maxWidth - 25) / 6;
+                            final baseOrb = cellMax.clamp(38.0, 48.0);
+                            return Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: MoodLevel.values.map((m) {
+                                final sel = _mood == m && _moodSelected;
+                                return Semantics(
+                                  button: true,
+                                  selected: sel,
+                                  label: '${m.label} mood',
+                                  child: GestureDetector(
+                                    onTap: () => setState(() {
+                                      if (sel) {
+                                        _moodSelected = false;
+                                      } else {
+                                        _mood = m;
+                                        _moodSelected = true;
+                                      }
+                                    }),
+                                    child: AnimatedContainer(
+                                      duration: LunaMotion.duration(context, LunaMotion.fast),
+                                      width: baseOrb,
+                                      height: baseOrb,
+                                      decoration: BoxDecoration(
+                                        color: sel
+                                            ? colors.primary.withValues(alpha: 0.22)
+                                            : colors.surface.withValues(alpha: 0.65),
+                                        shape: BoxShape.circle,
+                                        border: Border.all(
+                                          color: sel
+                                              ? colors.primary
+                                              : colors.onSurface.withValues(alpha: 0.09),
+                                          width: 1.5,
+                                        ),
+                                        boxShadow: sel
+                                            ? [
+                                                BoxShadow(
+                                                  color: colors.primary.withValues(alpha: 0.28),
+                                                  blurRadius: 14,
+                                                  spreadRadius: 1,
+                                                )
+                                              ]
+                                            : [],
+                                      ),
+                                      child: Center(
+                                        child: Text(
+                                          m.emoji,
+                                          style: TextStyle(fontSize: baseOrb * 0.48),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                );
+                              }).toList(),
                             );
-                          }).toList(),
-                        ).animate().fadeIn(delay: 80.ms),
+                          },
+                        ).lunaEntrance(
+                          context,
+                          play: playEntrance,
+                          delay: const Duration(milliseconds: 60),
+                        ),
 
                         const SizedBox(height: 24),
 
@@ -771,44 +834,25 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                                 );
                                 if (conflict.overlappingPeriod != null) {
                                   final overlap = conflict.overlappingPeriod!;
-                                  final choice = await showDialog<String>(
-                                    context: context,
-                                    builder: (ctx) => AlertDialog(
-                                      backgroundColor: colors.surface,
-                                      shape: RoundedRectangleBorder(
-                                        borderRadius: BorderRadius.circular(20),
-                                      ),
-                                      title: Text(
-                                        'Overlaps recorded period',
-                                        style: GoogleFonts.cormorantGaramond(
-                                          fontSize: 22,
-                                          fontWeight: FontWeight.w700,
-                                          color: colors.onSurface,
-                                        ),
-                                      ),
-                                      content: Text(
+                                  final choice = await showLunaChoiceDialog<String>(
+                                    context,
+                                    colors: colors,
+                                    title: 'Overlaps recorded period',
+                                    message:
                                         '${DateFormat('MMM d').format(_targetDate)} falls inside your recorded period (${DateFormat('MMM d').format(overlap.startDate)}–${DateFormat('MMM d').format(overlap.endDate!)}). Log ongoing flow instead?',
-                                        style: GoogleFonts.dmSans(
-                                          fontSize: 13,
-                                          color: colors.onSurface.withValues(alpha: 0.72),
-                                          height: 1.45,
-                                        ),
+                                    actions: const [
+                                      LunaDialogAction(label: 'Cancel', value: null),
+                                      LunaDialogAction(
+                                        label: 'Ongoing flow',
+                                        value: 'flow',
+                                        isSecondaryAccent: true,
                                       ),
-                                      actions: [
-                                        TextButton(
-                                          onPressed: () => Navigator.pop(ctx),
-                                          child: Text('Cancel', style: TextStyle(color: colors.onSurface.withValues(alpha: 0.5))),
-                                        ),
-                                        TextButton(
-                                          onPressed: () => Navigator.pop(ctx, 'flow'),
-                                          child: Text('Ongoing flow', style: TextStyle(color: colors.accent)),
-                                        ),
-                                        TextButton(
-                                          onPressed: () => Navigator.pop(ctx, 'start'),
-                                          child: Text('New cycle start', style: TextStyle(color: colors.primary, fontWeight: FontWeight.w700)),
-                                        ),
-                                      ],
-                                    ),
+                                      LunaDialogAction(
+                                        label: 'New cycle start',
+                                        value: 'start',
+                                        isPrimary: true,
+                                      ),
+                                    ],
                                   );
                                   if (!mounted || choice == null) return;
                                   if (choice == 'flow') {
@@ -821,88 +865,54 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                                   final nextStart = conflict.nearbyLaterPeriod!;
                                   final gap = nextStart.startDate
                                       .calendarDaysDifference(_targetDate.toCalendarDate());
-                                  final choice = await showDialog<String>(
-                                    context: context,
-                                    builder: (ctx) => AlertDialog(
-                                      backgroundColor: colors.surface,
-                                      shape: RoundedRectangleBorder(
-                                        borderRadius: BorderRadius.circular(20),
-                                      ),
-                                      title: Text(
-                                        'Nearby recorded start',
-                                        style: GoogleFonts.cormorantGaramond(
-                                          fontSize: 22,
-                                          fontWeight: FontWeight.w700,
-                                          color: colors.onSurface,
-                                        ),
-                                      ),
-                                      content: Text(
+                                  final choice = await showLunaChoiceDialog<String>(
+                                    context,
+                                    colors: colors,
+                                    title: 'Nearby recorded start',
+                                    message:
                                         'You already have a period starting ${DateFormat('MMM d').format(nextStart.startDate)} ($gap days later). Did you mean to add a separate cycle start here?',
-                                        style: GoogleFonts.dmSans(
-                                          fontSize: 13,
-                                          color: colors.onSurface.withValues(alpha: 0.72),
-                                          height: 1.45,
-                                        ),
+                                    actions: const [
+                                      LunaDialogAction(label: 'Cancel', value: null),
+                                      LunaDialogAction(
+                                        label: 'Separate start',
+                                        value: 'start',
+                                        isPrimary: true,
                                       ),
-                                      actions: [
-                                        TextButton(
-                                          onPressed: () => Navigator.pop(ctx),
-                                          child: Text('Cancel', style: TextStyle(color: colors.onSurface.withValues(alpha: 0.5))),
-                                        ),
-                                        TextButton(
-                                          onPressed: () => Navigator.pop(ctx, 'start'),
-                                          child: Text('Separate start', style: TextStyle(color: colors.primary, fontWeight: FontWeight.w700)),
-                                        ),
-                                      ],
-                                    ),
+                                    ],
                                   );
                                   if (!mounted || choice != 'start') return;
                                 } else if (daysSinceAnchor != null &&
                                     daysSinceAnchor >= 1 &&
                                     daysSinceAnchor < 14) {
-                                  final choice = await showDialog<String>(
-                                    context: context,
-                                    builder: (ctx) => AlertDialog(
-                                      backgroundColor: colors.surface,
-                                      shape: RoundedRectangleBorder(
-                                        borderRadius: BorderRadius.circular(20),
-                                      ),
-                                      title: Text(
-                                        'New cycle or ongoing flow?',
-                                        style: GoogleFonts.cormorantGaramond(
-                                          fontSize: 22,
-                                          fontWeight: FontWeight.w700,
-                                          color: colors.onSurface,
-                                        ),
-                                      ),
-                                      content: Text(
+                                  final choice = await showLunaChoiceDialog<String>(
+                                    context,
+                                    colors: colors,
+                                    title: 'New cycle or ongoing flow?',
+                                    message:
                                         'You are on Day ${daysSinceAnchor + 1} of an active cycle. Did your current period just continue, or did a new cycle start here?',
-                                        style: GoogleFonts.dmSans(
-                                          fontSize: 13,
-                                          color: colors.onSurface.withValues(alpha: 0.72),
-                                          height: 1.45,
-                                        ),
+                                    actions: const [
+                                      LunaDialogAction(label: 'Cancel', value: null),
+                                      LunaDialogAction(
+                                        label: 'Ongoing flow',
+                                        value: 'flow',
+                                        isSecondaryAccent: true,
                                       ),
-                                      actions: [
-                                        TextButton(
-                                          onPressed: () => Navigator.pop(ctx),
-                                          child: Text('Cancel', style: TextStyle(color: colors.onSurface.withValues(alpha: 0.5))),
-                                        ),
-                                        TextButton(
-                                          onPressed: () => Navigator.pop(ctx, 'flow'),
-                                          child: Text('Ongoing flow', style: TextStyle(color: colors.accent)),
-                                        ),
-                                        TextButton(
-                                          onPressed: () => Navigator.pop(ctx, 'start'),
-                                          child: Text('New cycle start', style: TextStyle(color: colors.primary, fontWeight: FontWeight.w700)),
-                                        ),
-                                      ],
-                                    ),
+                                      LunaDialogAction(
+                                        label: 'New cycle start',
+                                        value: 'start',
+                                        isPrimary: true,
+                                      ),
+                                    ],
                                   );
                                   if (!mounted || choice == null) return;
                                   if (choice == 'flow') {
                                     setState(() => _flow ??= FlowLevel.medium);
                                     return;
+                                  }
+                                  if (matchingPeriod != null &&
+                                      matchingPeriod.endDate == null) {
+                                    _pendingOverlapStopDate =
+                                        _targetDate.addCalendarDays(-1);
                                   }
                                 }
                               }
@@ -915,18 +925,20 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                             },
                             behavior: HitTestBehavior.opaque,
                             child: AnimatedContainer(
-                              duration: const Duration(milliseconds: 200),
-                              curve: Curves.easeOut,
+                              duration: LunaMotion.duration(context, LunaMotion.fast),
+                              curve: LunaMotion.easeOut,
                               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
                               decoration: BoxDecoration(
                                 color: _periodStarted
                                     ? const Color(0xFFD94F6E).withValues(alpha: 0.14)
-                                    : colors.surface.withValues(alpha: 0.40),
+                                    : colors.surface.withValues(alpha: 0.45),
                                 borderRadius: BorderRadius.circular(16),
                                 border: Border.all(
                                   color: _periodStarted
                                       ? const Color(0xFFD94F6E).withValues(alpha: 0.45)
-                                      : colors.onSurface.withValues(alpha: 0.08),
+                                      : (_periodAlreadyLoggedToday
+                                          ? const Color(0xFFD94F6E).withValues(alpha: 0.25)
+                                          : colors.onSurface.withValues(alpha: 0.09)),
                                   width: 1.2,
                                 ),
                               ),
@@ -935,84 +947,125 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                                   const Text('🩸', style: TextStyle(fontSize: 15)),
                                   const SizedBox(width: 10),
                                   Expanded(
-                                    child: Text(
-                                      _periodStarted
-                                          ? (isToday ? 'Period started today' : 'Period started on this day')
-                                          : (isToday ? 'My period started today' : 'My period started on this day'),
-                                      style: GoogleFonts.dmSans(
-                                        fontSize: 13.5,
-                                        fontWeight: _periodStarted ? FontWeight.w600 : FontWeight.w500,
-                                        color: _periodStarted
-                                            ? const Color(0xFFFF8FA3)
-                                            : colors.onSurface.withValues(alpha: 0.75),
-                                      ),
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text(
+                                          _periodStarted
+                                              ? (isToday ? 'Period started today' : 'Period started on this day')
+                                              : (isToday ? 'My period started today' : 'My period started on this day'),
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: LunaTypography.label(
+                                            _periodStarted
+                                                ? const Color(0xFFFF8FA3)
+                                                : colors.onSurface.withValues(alpha: 0.84),
+                                            fontSize: 13.5,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ],
                                     ),
                                   ),
-                                  AnimatedContainer(
-                                    duration: const Duration(milliseconds: 200),
-                                    width: 20,
-                                    height: 20,
-                                    decoration: BoxDecoration(
-                                      shape: BoxShape.circle,
-                                      color: _periodStarted
-                                          ? const Color(0xFFD94F6E)
-                                          : Colors.transparent,
-                                      border: Border.all(
+                                  const SizedBox(width: 8),
+                                  if (_periodAlreadyLoggedToday)
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                                      decoration: BoxDecoration(
+                                        color: _periodStarted
+                                            ? const Color(0xFFD94F6E).withValues(alpha: 0.22)
+                                            : colors.onSurface.withValues(alpha: 0.08),
+                                        borderRadius: BorderRadius.circular(10),
+                                      ),
+                                      child: Text(
+                                        _periodStarted ? 'Confirmed' : 'Will remove',
+                                        style: LunaTypography.label(
+                                          _periodStarted
+                                              ? const Color(0xFFFF8FA3)
+                                              : colors.onSurface.withValues(alpha: 0.72),
+                                          fontSize: 10.5,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    )
+                                  else
+                                    AnimatedContainer(
+                                      duration: const Duration(milliseconds: 200),
+                                      width: 20,
+                                      height: 20,
+                                      decoration: BoxDecoration(
+                                        shape: BoxShape.circle,
                                         color: _periodStarted
                                             ? const Color(0xFFD94F6E)
-                                            : colors.onSurface.withValues(alpha: 0.25),
-                                        width: 1.5,
+                                            : Colors.transparent,
+                                        border: Border.all(
+                                          color: _periodStarted
+                                              ? const Color(0xFFD94F6E)
+                                              : colors.onSurface.withValues(alpha: 0.25),
+                                          width: 1.5,
+                                        ),
                                       ),
+                                      child: _periodStarted
+                                          ? const Icon(Icons.check, size: 13, color: Colors.white)
+                                          : null,
                                     ),
-                                    child: _periodStarted
-                                        ? const Icon(Icons.check, size: 13, color: Colors.white)
-                                        : null,
-                                  ),
                                 ],
                               ),
                             ),
-                          ).animate().fadeIn(delay: 90.ms),
+                          ).lunaEntrance(
+                            context,
+                            play: playEntrance,
+                            delay: const Duration(milliseconds: 70),
+                          ),
                         ],
 
-                        // ── Adaptive Period Flow (Only when in bleed window or active) ─
+                        // ── Adaptive Period Flow (Only when in active bleed or active flow) ─
                         if (showFlowOnMainScreen) ...[
                           const SizedBox(height: 20),
                           Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Row(
-                                children: [
-                                  Expanded(
-                                    child: Text(
-                                      (daysSinceAnchor != null ||
-                                              _periodStarted)
-                                          ? 'PERIOD FLOW · DAY ${daysSinceAnchor != null ? daysSinceAnchor + 1 : 1}'
-                                          : 'FLOW INTENSITY',
-                                      overflow: TextOverflow.ellipsis,
-                                      style: GoogleFonts.dmSans(
-                                        fontSize: 10,
-                                        fontWeight: FontWeight.w700,
-                                        color: colors.onSurface.withValues(alpha: 0.35),
-                                        letterSpacing: 1.2,
+                              SizedBox(
+                                height: 20,
+                                child: Row(
+                                  crossAxisAlignment: CrossAxisAlignment.center,
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        (isBleedWindow || _periodStarted)
+                                            ? 'PERIOD FLOW · DAY ${(isBleedWindow && lastPeriod != null) ? (_targetDate.calendarDaysDifference(lastPeriod) + 1) : 1}'
+                                            : 'FLOW INTENSITY',
+                                        overflow: TextOverflow.ellipsis,
+                                        style: LunaTypography.eyebrow(
+                                          colors.onSurface.withValues(alpha: 0.45),
+                                          fontSize: 10.5,
+                                          letterSpacing: 1.0,
+                                        ),
                                       ),
                                     ),
-                                  ),
-                                  if (_flow != null)
-                                    GestureDetector(
-                                      onTap: () => setState(() => _flow = null),
-                                      child: Padding(
-                                        padding: const EdgeInsets.only(left: 8),
-                                        child: Text(
-                                          'Clear',
-                                          style: GoogleFonts.dmSans(
-                                            fontSize: 11,
-                                            color: colors.onSurface.withValues(alpha: 0.4),
-                                            decoration: TextDecoration.underline,
+                                    IgnorePointer(
+                                      ignoring: _flow == null,
+                                      child: Opacity(
+                                        opacity: _flow != null ? 1 : 0,
+                                        child: GestureDetector(
+                                          onTap: () => setState(() => _flow = null),
+                                          child: Padding(
+                                            padding: const EdgeInsets.only(left: 8),
+                                            child: Text(
+                                              'Clear',
+                                              style: LunaTypography.label(
+                                                colors.onSurface.withValues(alpha: 0.5),
+                                                fontSize: 11,
+                                                fontWeight: FontWeight.w500,
+                                              ).copyWith(decoration: TextDecoration.underline),
+                                            ),
                                           ),
                                         ),
                                       ),
                                     ),
-                                ],
+                                  ],
+                                ),
                               ),
                               const SizedBox(height: 10),
                               Row(
@@ -1020,31 +1073,42 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                                   final labels = ['Spotting', 'Light', 'Medium', 'Heavy'];
                                   final sel = _flow == f;
                                   return Expanded(
-                                    child: GestureDetector(
-                                      onTap: () => setState(() => _flow = sel ? null : f),
-                                      child: AnimatedContainer(
-                                        duration: const Duration(milliseconds: 180),
-                                        margin: const EdgeInsets.symmetric(horizontal: 3),
-                                        padding: const EdgeInsets.symmetric(vertical: 9),
-                                        decoration: BoxDecoration(
-                                          color: sel
-                                              ? const Color(0xFFD94F6E).withValues(alpha: 0.18)
-                                              : colors.surface.withValues(alpha: 0.45),
-                                          borderRadius: BorderRadius.circular(12),
-                                          border: Border.all(
+                                    child: Semantics(
+                                      button: true,
+                                      selected: sel,
+                                      label: labels[f.index],
+                                      child: GestureDetector(
+                                        onTap: () => setState(() => _flow = sel ? null : f),
+                                        child: AnimatedContainer(
+                                          duration: const Duration(milliseconds: 180),
+                                          margin: const EdgeInsets.symmetric(horizontal: 3),
+                                          padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 4),
+                                          decoration: BoxDecoration(
                                             color: sel
-                                                ? const Color(0xFFD94F6E)
-                                                : colors.onSurface.withValues(alpha: 0.08),
-                                            width: sel ? 1.4 : 1,
+                                                ? const Color(0xFFD94F6E).withValues(alpha: 0.18)
+                                                : colors.surface.withValues(alpha: 0.45),
+                                            borderRadius: BorderRadius.circular(12),
+                                            border: Border.all(
+                                              color: sel
+                                                  ? const Color(0xFFD94F6E)
+                                                  : colors.onSurface.withValues(alpha: 0.08),
+                                              width: 1.3,
+                                            ),
                                           ),
-                                        ),
-                                        child: Center(
-                                          child: Text(
-                                            labels[f.index],
-                                            style: GoogleFonts.dmSans(
-                                              fontSize: 11.5,
-                                              fontWeight: sel ? FontWeight.w700 : FontWeight.w500,
-                                              color: sel ? const Color(0xFFFF8FA3) : colors.onSurface.withValues(alpha: 0.6),
+                                          child: Center(
+                                            child: FittedBox(
+                                              fit: BoxFit.scaleDown,
+                                              child: Text(
+                                                labels[f.index],
+                                                maxLines: 1,
+                                                style: LunaTypography.label(
+                                                  sel
+                                                      ? const Color(0xFFFF8FA3)
+                                                      : colors.onSurface.withValues(alpha: 0.68),
+                                                  fontSize: 11.5,
+                                                  fontWeight: FontWeight.w600,
+                                                ),
+                                              ),
                                             ),
                                           ),
                                         ),
@@ -1054,7 +1118,112 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                                 }).toList(),
                               ),
                             ],
-                          ).animate().fadeIn(delay: 100.ms),
+                          ).lunaEntrance(
+                            context,
+                            play: playEntrance,
+                            delay: const Duration(milliseconds: 80),
+                          ),
+                        ],
+
+                        if (showCrampsOnMainScreen) ...[
+                          const SizedBox(height: 18),
+                          Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              SizedBox(
+                                height: 20,
+                                child: Row(
+                                  crossAxisAlignment: CrossAxisAlignment.center,
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        'CRAMPS',
+                                        style: LunaTypography.eyebrow(
+                                          colors.onSurface.withValues(alpha: 0.45),
+                                          fontSize: 10.5,
+                                          letterSpacing: 1.0,
+                                        ),
+                                      ),
+                                    ),
+                                    IgnorePointer(
+                                      ignoring: _cramps == null,
+                                      child: Opacity(
+                                        opacity: _cramps != null ? 1 : 0,
+                                        child: GestureDetector(
+                                          onTap: () => setState(() => _cramps = null),
+                                          child: Padding(
+                                            padding: const EdgeInsets.only(left: 8),
+                                            child: Text(
+                                              'Clear',
+                                              style: LunaTypography.label(
+                                                colors.onSurface.withValues(alpha: 0.5),
+                                                fontSize: 11,
+                                                fontWeight: FontWeight.w500,
+                                              ).copyWith(decoration: TextDecoration.underline),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(height: 10),
+                              Row(
+                                children: CrampLevel.values.map((c) {
+                                  const labels = ['None', 'Mild', 'Moderate', 'Severe'];
+                                  final sel = _cramps == c;
+                                  return Expanded(
+                                    child: Semantics(
+                                      button: true,
+                                      selected: sel,
+                                      label: labels[c.index],
+                                      child: GestureDetector(
+                                        onTap: () => setState(() => _cramps = sel ? null : c),
+                                        child: AnimatedContainer(
+                                          duration: const Duration(milliseconds: 180),
+                                          margin: const EdgeInsets.symmetric(horizontal: 3),
+                                          padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 4),
+                                          decoration: BoxDecoration(
+                                            color: sel
+                                                ? const Color(0xFFD94F6E).withValues(alpha: 0.18)
+                                                : colors.surface.withValues(alpha: 0.45),
+                                            borderRadius: BorderRadius.circular(12),
+                                            border: Border.all(
+                                              color: sel
+                                                  ? const Color(0xFFD94F6E)
+                                                  : colors.onSurface.withValues(alpha: 0.08),
+                                              width: 1.3,
+                                            ),
+                                          ),
+                                          child: Center(
+                                            child: FittedBox(
+                                              fit: BoxFit.scaleDown,
+                                              child: Text(
+                                                labels[c.index],
+                                                maxLines: 1,
+                                                style: LunaTypography.label(
+                                                  sel
+                                                      ? const Color(0xFFFF8FA3)
+                                                      : colors.onSurface.withValues(alpha: 0.68),
+                                                  fontSize: 11.5,
+                                                  fontWeight: FontWeight.w600,
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  );
+                                }).toList(),
+                              ),
+                            ],
+                          ).lunaEntrance(
+                            context,
+                            play: playEntrance,
+                            delay: const Duration(milliseconds: 90),
+                          ),
                         ],
 
                         const SizedBox(height: 24),
@@ -1150,65 +1319,57 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                                   final sel = _symptoms.contains(key);
                                   final isSuggested = hasCycleAnchor && suggestedLabels.contains(s['l']);
 
-                                  return GestureDetector(
-                                    onTap: () => setState(() {
-                                      if (sel) {
-                                        _symptoms.remove(key);
-                                      } else {
-                                        _symptoms.add(key);
-                                      }
-                                    }),
-                                    child: AnimatedContainer(
-                                      duration: const Duration(milliseconds: 160),
-                                      padding: const EdgeInsets.symmetric(
-                                          horizontal: 14, vertical: 9),
-                                      decoration: BoxDecoration(
-                                        color: sel
-                                            ? colors.primary.withValues(alpha: 0.22)
-                                            : isSuggested
-                                                ? colors.primary.withValues(alpha: 0.08)
-                                                : colors.surface.withValues(alpha: 0.6),
-                                        borderRadius: BorderRadius.circular(20),
-                                        border: Border.all(
+                                  return Semantics(
+                                    button: true,
+                                    selected: sel,
+                                    label: s['l']!,
+                                    child: GestureDetector(
+                                      onTap: () => setState(() {
+                                        if (sel) {
+                                          _symptoms.remove(key);
+                                        } else {
+                                          _symptoms.add(key);
+                                        }
+                                      }),
+                                      child: AnimatedContainer(
+                                        duration: LunaMotion.duration(context, LunaMotion.fast),
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 14, vertical: 9),
+                                        decoration: BoxDecoration(
                                           color: sel
-                                              ? colors.primary
+                                              ? colors.primary.withValues(alpha: 0.22)
                                               : isSuggested
-                                                  ? colors.accent.withValues(alpha: 0.35)
-                                                  : colors.onSurface.withValues(alpha: 0.07),
-                                          width: sel ? 1.6 : (isSuggested ? 1.2 : 1),
-                                        ),
-                                      ),
-                                      child: Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Text(s['e']!, style: const TextStyle(fontSize: 13)),
-                                          const SizedBox(width: 5),
-                                          Text(
-                                            s['l']!,
-                                            style: GoogleFonts.dmSans(
-                                              fontSize: 12,
-                                              color: sel
-                                                  ? colors.accent
-                                                  : isSuggested
-                                                      ? colors.onSurface.withValues(alpha: 0.9)
-                                                      : colors.onSurface.withValues(alpha: 0.6),
-                                              fontWeight: sel
-                                                  ? FontWeight.w700
-                                                  : (isSuggested ? FontWeight.w600 : FontWeight.w400),
-                                            ),
+                                                  ? colors.primary.withValues(alpha: 0.08)
+                                                  : colors.surface.withValues(alpha: 0.6),
+                                          borderRadius: BorderRadius.circular(20),
+                                          border: Border.all(
+                                            color: sel
+                                                ? colors.primary
+                                                : isSuggested
+                                                    ? colors.accent.withValues(alpha: 0.35)
+                                                    : colors.onSurface.withValues(alpha: 0.07),
+                                            width: 1.3,
                                           ),
-                                          if (isSuggested && !sel) ...[
-                                            const SizedBox(width: 4),
-                                            Container(
-                                              width: 4,
-                                              height: 4,
-                                              decoration: BoxDecoration(
-                                                color: colors.accent,
-                                                shape: BoxShape.circle,
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Text(s['e']!, style: const TextStyle(fontSize: 13)),
+                                            const SizedBox(width: 5),
+                                            Text(
+                                              s['l']!,
+                                              style: GoogleFonts.dmSans(
+                                                fontSize: 12,
+                                                color: sel
+                                                    ? colors.accent
+                                                    : isSuggested
+                                                        ? colors.onSurface.withValues(alpha: 0.9)
+                                                        : colors.onSurface.withValues(alpha: 0.64),
+                                                fontWeight: FontWeight.w500,
                                               ),
                                             ),
                                           ],
-                                        ],
+                                        ),
                                       ),
                                     ),
                                   );
@@ -1216,13 +1377,21 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                               ),
                             ],
                           );
-                        }).animate().fadeIn(delay: 160.ms),
+                        }).lunaEntrance(
+                          context,
+                          play: playEntrance,
+                          delay: const Duration(milliseconds: 110),
+                        ),
 
                         const SizedBox(height: 24),
 
                         // ── Detail sheet trigger ──────────────────────
                         GestureDetector(
-                          onTap: () => _openDetailSheet(colors, hideFlow: showFlowOnMainScreen),
+                          onTap: () => _openDetailSheet(
+                            colors,
+                            hideFlow: showFlowOnMainScreen,
+                            hideCramps: showCrampsOnMainScreen,
+                          ),
                           child: Container(
                             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
                             decoration: BoxDecoration(
@@ -1231,7 +1400,7 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                               border: Border.all(
                                 color: detailSet.isNotEmpty
                                     ? colors.primary.withValues(alpha: 0.35)
-                                    : colors.onSurface.withValues(alpha: 0.07),
+                                    : colors.onSurface.withValues(alpha: 0.08),
                               ),
                             ),
                             child: Row(
@@ -1243,21 +1412,25 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                                   size: 16,
                                   color: detailSet.isNotEmpty
                                       ? colors.accent
-                                      : colors.onSurface.withValues(alpha: 0.3),
+                                      : colors.onSurface.withValues(alpha: 0.45),
                                 ),
                                 const SizedBox(width: 10),
                                 Expanded(
                                   child: Text(
                                     detailSet.isNotEmpty
                                         ? detailSet.join(' · ')
-                                        : (showFlowOnMainScreen
-                                            ? 'Add sleep, cramps & notes (optional)'
-                                            : 'Add flow, sleep & notes (optional)'),
-                                    style: GoogleFonts.dmSans(
-                                      fontSize: 12,
-                                      color: detailSet.isNotEmpty
+                                        : (showFlowOnMainScreen && showCrampsOnMainScreen
+                                            ? 'Add sleep & notes (optional)'
+                                            : showFlowOnMainScreen
+                                                ? 'Add sleep, cramps & notes (optional)'
+                                                : showCrampsOnMainScreen
+                                                    ? 'Add flow, sleep & notes (optional)'
+                                                    : 'Add flow, sleep, cramps & notes (optional)'),
+                                    style: LunaTypography.label(
+                                      detailSet.isNotEmpty
                                           ? colors.accent
-                                          : colors.onSurface.withValues(alpha: 0.35),
+                                          : colors.onSurface.withValues(alpha: 0.52),
+                                      fontSize: 12.5,
                                       fontWeight: detailSet.isNotEmpty
                                           ? FontWeight.w600
                                           : FontWeight.w400,
@@ -1267,66 +1440,16 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                                 Icon(
                                   Icons.chevron_right_rounded,
                                   size: 16,
-                                  color: colors.onSurface.withValues(alpha: 0.2),
+                                  color: colors.onSurface.withValues(alpha: 0.35),
                                 ),
                               ],
                             ),
                           ),
-                        ).animate().fadeIn(delay: 200.ms),
-
-                        const SizedBox(height: 28),
-
-                        // ── Save ─────────────────────────────────────
-                        GestureDetector(
-                          behavior: HitTestBehavior.opaque,
-                          onTap: _isSaving ? null : _save,
-                          child: AnimatedContainer(
-                            duration: const Duration(milliseconds: 200),
-                            width: double.infinity,
-                            padding: const EdgeInsets.symmetric(vertical: 18),
-                            decoration: BoxDecoration(
-                              gradient: _canSave
-                                  ? LinearGradient(colors: [colors.primary, colors.secondary])
-                                  : LinearGradient(colors: [
-                                      colors.onSurface.withValues(alpha: 0.1),
-                                      colors.onSurface.withValues(alpha: 0.07),
-                                    ]),
-                              borderRadius: BorderRadius.circular(20),
-                              boxShadow: _canSave
-                                  ? [
-                                      BoxShadow(
-                                        color: colors.primary.withValues(alpha: 0.35),
-                                        blurRadius: 20,
-                                        offset: const Offset(0, 8),
-                                      ),
-                                    ]
-                                  : [],
-                            ),
-                            child: Center(
-                              child: _isSaving
-                                  ? const SizedBox(
-                                      width: 22,
-                                      height: 22,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2.2,
-                                        valueColor: AlwaysStoppedAnimation<Color>(Colors.white),
-                                      ),
-                                    )
-                                  : Text(
-                                      _saved
-                                          ? 'Saved ✓'
-                                          : (_canSave ? (isToday ? 'Save today 💜' : 'Save log 💜') : 'Record your check-in 💜'),
-                                      style: GoogleFonts.dmSans(
-                                        fontSize: 17,
-                                        fontWeight: FontWeight.w700,
-                                        color: _canSave
-                                            ? Colors.white
-                                            : colors.onSurface.withValues(alpha: 0.3),
-                                      ),
-                                    ),
-                            ),
-                          ),
-                        ).animate().fadeIn(delay: 220.ms),
+                        ).lunaEntrance(
+                          context,
+                          play: playEntrance,
+                          delay: const Duration(milliseconds: 130),
+                        ),
                       ],
                     ),
                   ),
@@ -1334,13 +1457,101 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                 ],
               ),
             ),
-            const Positioned(
-              bottom: 0,
-              left: 0,
-              right: 0,
-              child: LunaBottomNav(currentIndex: -1),
-            ),
           ],
+        ),
+        bottomNavigationBar: Container(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              stops: const [0.0, 0.28, 1.0],
+              colors: [
+                colors.background.withValues(alpha: 0),
+                colors.background.withValues(alpha: 0.94),
+                colors.background,
+              ],
+            ),
+          ),
+          padding: EdgeInsets.fromLTRB(
+            LunaTokens.pageGutter(context),
+            16,
+            LunaTokens.pageGutter(context),
+            14,
+          ),
+          child: SafeArea(
+            top: false,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Semantics(
+                  button: true,
+                  label: _isSaving
+                      ? 'Saving'
+                      : (_canSave
+                          ? (isToday ? 'Save today' : 'Save log')
+                          : 'Record your check-in'),
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: _isSaving ? null : _save,
+                    child: AnimatedContainer(
+                      duration: LunaMotion.duration(context, LunaMotion.fast),
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(vertical: 16),
+                      decoration: BoxDecoration(
+                        gradient: _canSave
+                            ? LinearGradient(colors: [colors.primary, colors.secondary])
+                            : LinearGradient(colors: [
+                                colors.onSurface.withValues(alpha: 0.1),
+                                colors.onSurface.withValues(alpha: 0.07),
+                              ]),
+                        borderRadius: BorderRadius.circular(18),
+                        boxShadow: _canSave
+                            ? [
+                                BoxShadow(
+                                  color: colors.primary.withValues(alpha: 0.32),
+                                  blurRadius: 18,
+                                  offset: const Offset(0, 6),
+                                ),
+                              ]
+                            : [],
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          if (_isSaving)
+                            const SizedBox(
+                              width: 22,
+                              height: 22,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2.2,
+                                valueColor: AlwaysStoppedAnimation<Color>(Colors.white),
+                              ),
+                            )
+                          else
+                            Flexible(
+                              child: Text(
+                                _canSave
+                                    ? (isToday ? 'Save today 💜' : 'Save log 💜')
+                                    : 'Record your check-in 💜',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: LunaTypography.label(
+                                  _canSave
+                                      ? Colors.white
+                                      : colors.onSurface.withValues(alpha: 0.42),
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
         ),
       );
 
@@ -1638,7 +1849,10 @@ class _EnergySection extends StatelessWidget {
           ],
         );
       },
-    ).animate().fadeIn(delay: 80.ms);
+    ).lunaEntrance(
+      context,
+      play: !LunaMotion.isReduced(context),
+    );
   }
 }
 

@@ -9,10 +9,10 @@ import 'package:open_filex/open_filex.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../../core/constants/phase_constants.dart';
-import '../../core/services/admin_pin_service.dart';
-import '../../core/services/deepseek_service.dart';
+import '../../core/services/admin_auth_service.dart';
 import '../../core/services/storage_service.dart';
 import '../../core/services/telemetry_service.dart';
+import '../../core/theme/luna_tokens.dart';
 import 'admin_pin_ui.dart';
 
 // ── Firebase Realtime Database REST endpoints ────────────────────────────────
@@ -22,8 +22,14 @@ const _dbBase =
 class VersionManagerScreen extends StatefulWidget {
   final PhaseColors colors;
   final VoidCallback onClose;
-  const VersionManagerScreen(
-      {super.key, required this.colors, required this.onClose});
+  final String? installedVersionOverride;
+
+  const VersionManagerScreen({
+    super.key,
+    required this.colors,
+    required this.onClose,
+    this.installedVersionOverride,
+  });
 
   @override
   State<VersionManagerScreen> createState() => _VersionManagerScreenState();
@@ -35,11 +41,11 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
   bool _timedOut = false;
   String? _error;
 
-  // Admin Mode state (unlocked by tapping title 5 times)
+  // Admin Mode state (unlocked via central backend verification)
   bool _isAdmin = false;
   int _tapCount = 0;
   DateTime? _lastTapTime;
-  bool _verifyingAdminPin = false;
+  bool _verifyingAdminAuth = false;
 
   // Telemetry state
   TokenMetrics _metrics = TokenMetrics.empty();
@@ -69,7 +75,6 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
   void initState() {
     super.initState();
     _fetchVersions();
-    _apiKeyCtrl.text = DeepSeekService.apiKey;
     _isUnlimitedAi = StorageService.isUnlimitedAiMode;
   }
 
@@ -82,9 +87,9 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
     super.dispose();
   }
 
-  // ── Secret 5-Tap Admin Unlock ─────────────────────────────────────────────
+  // ── Secret 5-Tap Admin Unlock (Always Centrally Enforced) ─────────────────
   Future<void> _onTitleTap() async {
-    if (_verifyingAdminPin) return;
+    if (_verifyingAdminAuth) return;
     final now = DateTime.now();
     if (_lastTapTime == null || now.difference(_lastTapTime!).inSeconds > 2) {
       _tapCount = 1;
@@ -98,32 +103,34 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
       HapticFeedback.heavyImpact();
 
       if (_isAdmin) {
+        AdminAuthService.lock();
         setState(() => _isAdmin = false);
         _showSnack('Admin Mode Closed');
         return;
       }
 
-      _verifyingAdminPin = true;
+      _verifyingAdminAuth = true;
+      bool unlocked = false;
       try {
-        final pinEnabled = await AdminPinService.isEnabled();
-        if (!mounted) return;
-        if (pinEnabled) {
-          final unlocked = await showAdminPinGateDialog(
+        if (AdminAuthService.isUnlocked) {
+          unlocked = true;
+        } else {
+          unlocked = await showCentralAdminAuthDialog(
             context,
             colors: widget.colors,
           );
-          if (!unlocked || !mounted) return;
         }
       } catch (_) {
-        if (mounted) _showSnack('Could not verify Admin PIN');
+        if (mounted) _showSnack('Could not verify central admin session');
         return;
       } finally {
-        _verifyingAdminPin = false;
+        _verifyingAdminAuth = false;
       }
 
-      if (!mounted) return;
+      if (!unlocked || !mounted) return;
+
       setState(() => _isAdmin = true);
-      _showSnack('Admin Mode Unlocked 🛠️');
+      _showSnack('Admin mode unlocked');
       _fetchTelemetry();
       _fetchRemoteKey();
     } else if (_tapCount >= 3) {
@@ -131,10 +138,47 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
     }
   }
 
-  // ── Fetch Telemetry Metrics ───────────────────────────────────────────────
+  void _relockOnAuthFailure(int statusCode) {
+    if (statusCode == 401 || statusCode == 403) {
+      AdminAuthService.lock();
+      if (mounted) {
+        setState(() => _isAdmin = false);
+        _showSnack('Admin session expired or rotated. Unlock again.');
+      }
+    }
+  }
+
+  // ── Fetch Telemetry Metrics (Admin Only) ──────────────────────────────────
   Future<void> _fetchTelemetry() async {
+    if (!AdminAuthService.isUnlocked) {
+      if (mounted) setState(() => _isAdmin = false);
+      return;
+    }
     setState(() => _loadingMetrics = true);
-    final metrics = await TelemetryService.fetchTokenMetrics();
+    TokenMetrics metrics = TokenMetrics.empty();
+    try {
+      final rawEvents = await AdminAuthService.fetchTelemetryEvents();
+      if (rawEvents != null) {
+        int totalTokens = 0;
+        int totalRequests = 0;
+        for (final val in rawEvents.values) {
+          if (val is Map) {
+            totalRequests++;
+            totalTokens += (val['tokens'] as num?)?.toInt() ?? 0;
+          }
+        }
+        metrics = TokenMetrics(
+          todayTokens: 0,
+          weekTokens: totalTokens,
+          totalTokens: totalTokens,
+          todayRequests: 0,
+          totalRequests: totalRequests,
+          estimatedCostUsd: (totalTokens / 1000000.0) * 0.28,
+        );
+      } else if (!AdminAuthService.hasConfiguredGateway) {
+        metrics = await TelemetryService.fetchTokenMetrics();
+      }
+    } catch (_) {}
     if (mounted) {
       setState(() {
         _metrics = metrics;
@@ -143,41 +187,54 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
     }
   }
 
-  // ── Fetch Remote API Key ──────────────────────────────────────────────────
+  // ── Fetch Server AI Config Status (Never exposes plaintext key) ───────────
   Future<void> _fetchRemoteKey() async {
+    if (!AdminAuthService.isUnlocked) return;
     setState(() => _loadingApiKey = true);
-    final key = await TelemetryService.fetchRemoteApiKey();
-    if (mounted) {
-      setState(() {
-        if (key != null && key.isNotEmpty) {
-          _apiKeyCtrl.text = key;
-        } else {
-          _apiKeyCtrl.text = DeepSeekService.apiKey;
-        }
-        _loadingApiKey = false;
-      });
-    }
+    try {
+      final cfg = await AdminAuthService.fetchAiConfigStatus();
+      if (!mounted) return;
+      if (cfg == null && !AdminAuthService.isUnlocked) {
+        _relockOnAuthFailure(401);
+        return;
+      }
+      if (cfg != null && cfg.hasApiKey) {
+        _apiKeyCtrl.clear();
+      }
+    } catch (_) {}
+    if (mounted) setState(() => _loadingApiKey = false);
   }
 
-  // ── Save Remote API Key ───────────────────────────────────────────────────
+  // ── Update Server AI Provider Key (Admin Only) ────────────────────────────
   Future<void> _saveRemoteKey() async {
+    if (!AdminAuthService.isUnlocked) {
+      setState(() => _isAdmin = false);
+      _showSnack('Admin authentication required');
+      return;
+    }
     final key = _apiKeyCtrl.text.trim();
-    if (key.isEmpty) {
-      _showSnack('Please enter a valid key');
+    if (key.length < 10) {
+      _showSnack('Please enter a valid API key');
       return;
     }
 
     setState(() => _loadingApiKey = true);
-    // Always save locally immediately so AI works on this device right away
-    DeepSeekService.setApiKey(key);
-
-    final success = await TelemetryService.updateRemoteApiKey(key);
-    if (success) {
-      _showSnack('API key active & synced to all devices ✓');
-    } else {
-      _showSnack('API key saved locally on this device ✓');
+    try {
+      final ok = await AdminAuthService.updateAiApiKey(key);
+      if (!mounted) return;
+      if (!AdminAuthService.isUnlocked) {
+        _relockOnAuthFailure(401);
+        return;
+      }
+      if (ok) {
+        _apiKeyCtrl.clear();
+        _showSnack('Server AI key updated securely ✓');
+      } else {
+        _showSnack('Failed to update server AI key');
+      }
+    } finally {
+      if (mounted) setState(() => _loadingApiKey = false);
     }
-    if (mounted) setState(() => _loadingApiKey = false);
   }
 
   static bool _isValidHttpUrl(String raw) {
@@ -206,7 +263,45 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
     }
   }
 
-  // ── Fetch versions from Firebase REST API ─────────────────────────────────
+  static final RegExp _semverRegExp =
+      RegExp(r'v?(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?');
+
+  String get _installedVersion =>
+      widget.installedVersionOverride ?? kLunaAppVersion;
+
+  static int? _compareSemverStrings(String a, String b) {
+    final matchA = _semverRegExp.firstMatch(a);
+    final matchB = _semverRegExp.firstMatch(b);
+    if (matchA == null || matchB == null) return null;
+
+    final aMajor = int.parse(matchA.group(1)!);
+    final aMinor = int.parse(matchA.group(2)!);
+    final aPatch = matchA.group(3) != null ? int.parse(matchA.group(3)!) : 0;
+    final aSub = matchA.group(4) != null ? int.parse(matchA.group(4)!) : 0;
+
+    final bMajor = int.parse(matchB.group(1)!);
+    final bMinor = int.parse(matchB.group(2)!);
+    final bPatch = matchB.group(3) != null ? int.parse(matchB.group(3)!) : 0;
+    final bSub = matchB.group(4) != null ? int.parse(matchB.group(4)!) : 0;
+
+    if (aMajor != bMajor) return aMajor.compareTo(bMajor);
+    if (aMinor != bMinor) return aMinor.compareTo(bMinor);
+    if (aPatch != bPatch) return aPatch.compareTo(bPatch);
+    return aSub.compareTo(bSub);
+  }
+
+  static void _sortVersionsDescending(List<_VersionEntry> list) {
+    list.sort((a, b) {
+      final cmp = _compareSemverStrings(b.version, a.version);
+      if (cmp != null && cmp != 0) return cmp;
+      final dtA = DateTime.tryParse(a.date)?.toUtc();
+      final dtB = DateTime.tryParse(b.date)?.toUtc();
+      if (dtA != null && dtB != null) return dtB.compareTo(dtA);
+      return b.date.compareTo(a.date);
+    });
+  }
+
+  // ── Fetch public releases (Open without admin credentials) ───────────────
   Future<void> _fetchVersions() async {
     setState(() {
       _loading = true;
@@ -214,6 +309,32 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
       _error = null;
     });
     try {
+      if (AdminAuthService.hasConfiguredGateway) {
+        final gatewayList = await AdminAuthService.fetchPublicVersions();
+        if (!mounted) return;
+        if (gatewayList != null) {
+          final parsed = gatewayList
+              .map((v) => _VersionEntry(
+                    id: v['id']?.toString() ?? '',
+                    version: v['version']?.toString().trim() ?? '',
+                    description: v['notes']?.toString() ??
+                        v['description']?.toString() ??
+                        '',
+                    url: v['url']?.toString().trim() ?? '',
+                    date: v['createdAt']?.toString() ??
+                        v['date']?.toString() ??
+                        '',
+                  ))
+              .where((e) => e.version.isNotEmpty || e.url.isNotEmpty)
+              .toList();
+          _sortVersionsDescending(parsed);
+          setState(() {
+            _versions = parsed;
+            _loading = false;
+          });
+          return;
+        }
+      }
       final res = await http
           .get(Uri.parse('$_dbBase.json'))
           .timeout(const Duration(seconds: 10));
@@ -260,32 +381,7 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
         }
 
         // Sort semantically (e.g., v1.2 > v1.1.24.5 > v1.1.24)
-        final semverRegExp = RegExp(r'v?(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?');
-        list.sort((a, b) {
-          final matchA = semverRegExp.firstMatch(a.version);
-          final matchB = semverRegExp.firstMatch(b.version);
-
-          if (matchA != null && matchB != null) {
-            final aMajor = int.parse(matchA.group(1)!);
-            final aMinor = int.parse(matchA.group(2)!);
-            final aPatch = matchA.group(3) != null ? int.parse(matchA.group(3)!) : 0;
-            final aSub = matchA.group(4) != null ? int.parse(matchA.group(4)!) : 0;
-
-            final bMajor = int.parse(matchB.group(1)!);
-            final bMinor = int.parse(matchB.group(2)!);
-            final bPatch = matchB.group(3) != null ? int.parse(matchB.group(3)!) : 0;
-            final bSub = matchB.group(4) != null ? int.parse(matchB.group(4)!) : 0;
-
-            if (aMajor != bMajor) return bMajor.compareTo(aMajor);
-            if (aMinor != bMinor) return bMinor.compareTo(aMinor);
-            if (aPatch != bPatch) return bPatch.compareTo(aPatch);
-            if (aSub != bSub) return bSub.compareTo(aSub);
-          }
-          final dtA = DateTime.tryParse(a.date)?.toUtc();
-          final dtB = DateTime.tryParse(b.date)?.toUtc();
-          if (dtA != null && dtB != null) return dtB.compareTo(dtA);
-          return b.date.compareTo(a.date);
-        });
+        _sortVersionsDescending(list);
 
         setState(() {
           _versions = list;
@@ -309,8 +405,13 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
     }
   }
 
-  // ── Publish new version (Admin) ───────────────────────────────────────────
+  // ── Publish new version (Backend Admin Session Required) ──────────────────
   Future<void> _publishVersion() async {
+    if (!AdminAuthService.isUnlocked) {
+      setState(() => _isAdmin = false);
+      _showSnack('Admin authentication required');
+      return;
+    }
     final ver = _verCtrl.text.trim();
     final desc = _descCtrl.text.trim();
     final url = _urlCtrl.text.trim();
@@ -327,21 +428,15 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
     setState(() => _publishing = true);
     try {
       final id = 'v_${DateTime.now().toUtc().millisecondsSinceEpoch}';
-      final res = await http
-          .put(
-            Uri.parse('$_dbBase/$id.json'),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'version': ver,
-              'description': desc,
-              'url': url,
-              'date': DateTime.now().toUtc().toIso8601String(),
-            }),
-          )
-          .timeout(const Duration(seconds: 10));
+      final res = await AdminAuthService.publishVersion(
+        id: id,
+        version: ver,
+        notes: desc,
+        url: url,
+      );
 
       if (!mounted) return;
-      if (res.statusCode == 200) {
+      if (res.statusCode == 200 || res.statusCode == 201) {
         _verCtrl.clear();
         _descCtrl.clear();
         _urlCtrl.clear();
@@ -349,6 +444,7 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
         _showSnack('$ver published successfully! 🎉');
         await _fetchVersions();
       } else {
+        _relockOnAuthFailure(res.statusCode);
         _showSnack('Failed to publish: HTTP ${res.statusCode}');
       }
     } catch (e) {
@@ -358,9 +454,14 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
     }
   }
 
-  // ── Edit version (Admin) ──────────────────────────────────────────────────
+  // ── Edit version (Backend Admin Session Required) ─────────────────────────
   Future<void> _editVersion(
       _VersionEntry entry, String newVer, String newDesc, String newUrl) async {
+    if (!AdminAuthService.isUnlocked) {
+      setState(() => _isAdmin = false);
+      _showSnack('Admin authentication required');
+      return;
+    }
     final ver = newVer.trim();
     final url = newUrl.trim();
     if (ver.isEmpty || url.isEmpty) {
@@ -372,23 +473,19 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
       return;
     }
     try {
-      final res = await http
-          .patch(
-            Uri.parse('$_dbBase/${entry.id}.json'),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'version': ver,
-              'description': newDesc.trim(),
-              'url': url,
-            }),
-          )
-          .timeout(const Duration(seconds: 10));
+      final res = await AdminAuthService.editVersion(
+        id: entry.id,
+        version: ver,
+        notes: newDesc.trim(),
+        url: url,
+      );
 
       if (!mounted) return;
       if (res.statusCode == 200) {
         _showSnack('Version updated ✓');
         await _fetchVersions();
       } else {
+        _relockOnAuthFailure(res.statusCode);
         _showSnack('Failed to update: ${res.statusCode}');
       }
     } catch (e) {
@@ -396,34 +493,55 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
     }
   }
 
-  // ── Delete version (Admin) ────────────────────────────────────────────────
+  // ── Delete version (Backend Admin Session Required) ───────────────────────
   Future<void> _deleteVersion(_VersionEntry entry) async {
+    if (!AdminAuthService.isUnlocked) {
+      setState(() => _isAdmin = false);
+      _showSnack('Admin authentication required');
+      return;
+    }
     final confirm = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: widget.colors.surface,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-        title: Text('Delete ${entry.version}?',
-            style: GoogleFonts.cormorantGaramond(
-                fontSize: 20,
-                fontWeight: FontWeight.w700,
-                color: widget.colors.onSurface)),
-        content: Text('This will remove it from Firebase permanently.',
-            style: GoogleFonts.dmSans(
-                fontSize: 13,
-                color: widget.colors.onSurface.withValues(alpha: 0.6))),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(LunaTokens.radiusCard),
+          side: BorderSide(
+            color: widget.colors.onSurface.withValues(alpha: 0.1),
+          ),
+        ),
+        title: Text(
+          'Delete ${entry.version}?',
+          style: LunaTypography.cardTitle(widget.colors.onSurface, fontSize: 21),
+        ),
+        content: Text(
+          'This will remove it from Firebase permanently.',
+          style: LunaTypography.body(
+            widget.colors.onSurface.withValues(alpha: 0.68),
+            fontSize: 13,
+          ),
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(false),
-            child: Text('Cancel',
-                style: GoogleFonts.dmSans(
-                    color: widget.colors.onSurface.withValues(alpha: 0.4))),
+            child: Text(
+              'Cancel',
+              style: LunaTypography.label(
+                widget.colors.onSurface.withValues(alpha: 0.64),
+                fontSize: 13,
+              ),
+            ),
           ),
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(true),
-            child: Text('Delete',
-                style: GoogleFonts.dmSans(
-                    color: Colors.red, fontWeight: FontWeight.w700)),
+            child: Text(
+              'Delete',
+              style: LunaTypography.label(
+                const Color(0xFFE07D7D),
+                fontSize: 13,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
           ),
         ],
       ),
@@ -432,14 +550,13 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
     if (confirm != true) return;
 
     try {
-      final res = await http
-          .delete(Uri.parse('$_dbBase/${entry.id}.json'))
-          .timeout(const Duration(seconds: 10));
+      final res = await AdminAuthService.deleteVersion(entry.id);
       if (!mounted) return;
       if (res.statusCode == 200) {
         _showSnack('${entry.version} deleted');
         await _fetchVersions();
       } else {
+        _relockOnAuthFailure(res.statusCode);
         _showSnack('Failed to delete: ${res.statusCode}');
       }
     } catch (e) {
@@ -559,18 +676,22 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
 
   void _showSnack(String msg) {
     if (!mounted) return;
+    final c = widget.colors;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
           msg,
-          style: GoogleFonts.dmSans(
+          style: LunaTypography.body(
+            c.onSurface,
             fontSize: 13,
             fontWeight: FontWeight.w500,
-            color: const Color(0xFFF5F1FC),
           ),
         ),
-        backgroundColor: const Color(0xFF2A1F3D),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+        backgroundColor: c.surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: c.onSurface.withValues(alpha: 0.12)),
+        ),
         behavior: SnackBarBehavior.floating,
       ),
     );
@@ -578,82 +699,111 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
 
   @override
   Widget build(BuildContext context) {
+    const adminGold = Color(0xFFD6B46A);
     final c = widget.colors;
+    final gutter = LunaTokens.pageGutter(context);
+    final compact = LunaTokens.isCompactWidth(context);
 
     return Scaffold(
       backgroundColor: c.background,
       body: SafeArea(
+        bottom: false,
         child: Column(
           children: [
             // ── Header ──────────────────────────────────────────────────
             Padding(
-              padding: const EdgeInsets.fromLTRB(4, 12, 4, 0),
-              child: Row(children: [
-                IconButton(
-                  icon: Icon(Icons.arrow_back_ios_rounded,
-                      size: 18, color: c.onSurface.withValues(alpha: 0.45)),
-                  onPressed: widget.onClose,
-                ),
-                Expanded(
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTap: _onTitleTap,
-                    child: Column(children: [
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
+              padding: EdgeInsets.fromLTRB(compact ? 4 : 8, 10, compact ? 4 : 8, 6),
+              child: Row(
+                children: [
+                  IconButton(
+                    tooltip: 'Back',
+                    icon: Icon(
+                      Icons.arrow_back_ios_new_rounded,
+                      size: 18,
+                      color: c.onSurface.withValues(alpha: 0.65),
+                    ),
+                    onPressed: widget.onClose,
+                  ),
+                  Expanded(
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: _onTitleTap,
+                      child: Column(
                         children: [
-                          Flexible(
-                            child: Text('Luna Updates',
-                                overflow: TextOverflow.ellipsis,
-                                style: GoogleFonts.cormorantGaramond(
-                                    fontSize: 22,
-                                    fontWeight: FontWeight.w700,
-                                    color: c.onSurface)),
-                          ),
-                          if (_isAdmin) ...[
-                            const SizedBox(width: 6),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 6, vertical: 2),
-                              decoration: BoxDecoration(
-                                color: Colors.amber.withValues(alpha: 0.2),
-                                borderRadius: BorderRadius.circular(8),
-                                border: Border.all(
-                                    color: Colors.amber.withValues(alpha: 0.4)),
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  'Luna Updates',
+                                  overflow: TextOverflow.ellipsis,
+                                  style: LunaTypography.cardTitle(
+                                    c.onSurface,
+                                    fontSize: compact ? 21 : 23,
+                                  ),
+                                ),
                               ),
-                              child: Text('ADMIN',
-                                  style: GoogleFonts.dmSans(
+                              if (_isAdmin) ...[
+                                const SizedBox(width: 7),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 7,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: adminGold.withValues(alpha: 0.16),
+                                    borderRadius: BorderRadius.circular(
+                                      LunaTokens.radiusPill,
+                                    ),
+                                    border: Border.all(
+                                      color: adminGold.withValues(alpha: 0.4),
+                                    ),
+                                  ),
+                                  child: Text(
+                                    'ADMIN',
+                                    style: LunaTypography.eyebrow(
+                                      adminGold,
                                       fontSize: 9,
-                                      fontWeight: FontWeight.w800,
-                                      color: Colors.amber)),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                          const SizedBox(height: 1),
+                          Text(
+                            _isAdmin
+                                ? 'Admin console active · $_installedVersion'
+                                : 'Installed $_installedVersion · Select a release',
+                            style: LunaTypography.label(
+                              _isAdmin
+                                  ? adminGold.withValues(alpha: 0.82)
+                                  : c.onSurface.withValues(alpha: 0.48),
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w500,
                             ),
-                          ],
+                          ),
                         ],
                       ),
-                      Text(
-                          _isAdmin
-                              ? 'Admin console active'
-                              : 'tap a version to install',
-                          style: GoogleFonts.dmSans(
-                              fontSize: 10,
-                              color: _isAdmin
-                                  ? Colors.amber.withValues(alpha: 0.7)
-                                  : c.onSurface.withValues(alpha: 0.3))),
-                    ]),
+                    ),
                   ),
-                ),
-                IconButton(
-                  icon: Icon(Icons.refresh_rounded,
-                      size: 20, color: c.onSurface.withValues(alpha: 0.4)),
-                  onPressed: () {
-                    _fetchVersions();
-                    if (_isAdmin) {
-                      _fetchTelemetry();
-                      _fetchRemoteKey();
-                    }
-                  },
-                ),
-              ]),
+                  IconButton(
+                    tooltip: 'Refresh releases',
+                    icon: Icon(
+                      Icons.refresh_rounded,
+                      size: 20,
+                      color: c.onSurface.withValues(alpha: 0.6),
+                    ),
+                    onPressed: () {
+                      _fetchVersions();
+                      if (_isAdmin) {
+                        _fetchTelemetry();
+                        _fetchRemoteKey();
+                      }
+                    },
+                  ),
+                ],
+              ),
             ),
 
             // ── Download progress banner ──────────────────────────────────
@@ -708,7 +858,12 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
             // ── Main Content Area ─────────────────────────────────────────
             Expanded(
               child: ListView(
-                padding: const EdgeInsets.fromLTRB(16, 16, 16, 60),
+                padding: EdgeInsets.fromLTRB(
+                  gutter,
+                  14,
+                  gutter,
+                  MediaQuery.paddingOf(context).bottom + 36,
+                ),
                 children: [
                   // ── ADMIN SECTION ─────────────────────────────────────────
                   if (_isAdmin) ...[
@@ -747,10 +902,13 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
                     ),
                     const SizedBox(height: 16),
 
-                    // 3b. Optional Local Admin PIN Lock
-                    AdminPinManagementCard(
+                    // 3b. Centrally Enforced Cross-Device Admin Access
+                    AdminAuthManagementCard(
                       colors: c,
                       onFeedback: _showSnack,
+                      onLocked: () {
+                        if (mounted) setState(() => _isAdmin = false);
+                      },
                     ),
                     const SizedBox(height: 16),
 
@@ -847,11 +1005,11 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
                                           child: CircularProgressIndicator(
                                               strokeWidth: 2,
                                               color: Colors.white))
-                                      : Text('Publish Version to Firebase 🚀',
-                                          style: GoogleFonts.dmSans(
-                                              fontSize: 13,
-                                              fontWeight: FontWeight.w700,
-                                              color: Colors.white)),
+                                      : Text('Publish Version to Firebase',
+                                          style: LunaTypography.label(
+                                              Colors.white,
+                                              fontSize: 13.5,
+                                              fontWeight: FontWeight.w700)),
                                 ),
                               ),
                             ),
@@ -903,29 +1061,30 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
                     )
                   else if (_timedOut)
                     _EmptyState(
-                        emoji: '📵',
+                        icon: Icons.wifi_off_rounded,
                         title: 'No internet connection',
                         subtitle:
-                            'Connect to Wi-Fi or mobile data to fetch updates',
+                            'Connect to Wi-Fi or mobile data to check for updates.',
                         colors: c,
                         onRetry: _fetchVersions)
                   else if (_error != null)
                     _EmptyState(
-                        emoji: '⚠️',
-                        title: 'Something went wrong',
+                        icon: Icons.error_outline_rounded,
+                        title: 'Could not load updates',
                         subtitle: _error!,
                         colors: c,
                         onRetry: _fetchVersions)
                   else if (_versions.isEmpty)
                     _EmptyState(
-                        emoji: '🌙',
-                        title: 'No updates yet',
-                        subtitle: "You're on the latest build",
+                        icon: Icons.verified_outlined,
+                        title: 'No updates listed yet',
+                        subtitle: 'You are on the latest release.',
                         colors: c)
                   else
                     ..._versions.asMap().entries.map((entry) {
                       final i = entry.key;
                       final ver = entry.value;
+                      final cmp = _compareSemverStrings(ver.version, _installedVersion);
                       return Padding(
                         padding: const EdgeInsets.only(bottom: 12),
                         child: _VersionCard(
@@ -940,6 +1099,8 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
                               ? _downloadProgress
                               : 0,
                           isLatest: i == 0,
+                          isInstalledVersion: cmp == 0,
+                          isUpdateAvailable: cmp != null && cmp > 0,
                           onInstall: () => _downloadAndInstall(ver),
                           onOpenBrowser: () => _openInBrowser(ver.url),
                           onEdit: (v, d, u) => _editVersion(ver, v, d, u),
@@ -980,90 +1141,203 @@ class _AdminTelemetryCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = colors;
+    const adminGold = Color(0xFFD6B46A);
+    final stacked = LunaTokens.isCompactWidth(context) ||
+        LunaTokens.isLargeText(context);
 
     return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: c.surface.withValues(alpha: 0.8),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: Colors.amber.withValues(alpha: 0.3)),
+      padding: EdgeInsets.all(LunaTokens.cardPadding(context)),
+      decoration: LunaTokens.cardSurface(
+        c,
+        borderColor: adminGold.withValues(alpha: 0.3),
+        radius: LunaTokens.radiusCard,
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              const Text('⚡', style: TextStyle(fontSize: 16)),
-              const SizedBox(width: 8),
+              Container(
+                width: 30,
+                height: 30,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: adminGold.withValues(alpha: 0.14),
+                ),
+                child: const Icon(Icons.bolt_rounded, size: 17, color: adminGold),
+              ),
+              const SizedBox(width: 10),
               Expanded(
                 child: Text(
                   'AI Usage & Token Consumption',
-                  overflow: TextOverflow.ellipsis,
-                  style: GoogleFonts.cormorantGaramond(
-                    fontSize: 18,
-                    fontWeight: FontWeight.w700,
-                    color: c.onSurface,
-                  ),
+                  style: LunaTypography.cardTitle(c.onSurface, fontSize: 19),
                 ),
               ),
               const SizedBox(width: 8),
               if (loading)
                 const SizedBox(
-                    width: 14,
-                    height: 14,
-                    child: CircularProgressIndicator(
-                        strokeWidth: 2, color: Colors.amber))
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: adminGold,
+                  ),
+                )
               else
-                GestureDetector(
-                  onTap: onRefresh,
-                  child: Icon(Icons.refresh_rounded,
-                      size: 16, color: Colors.amber.withValues(alpha: 0.8)),
+                IconButton(
+                  tooltip: 'Refresh usage telemetry',
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                  onPressed: onRefresh,
+                  icon: Icon(
+                    Icons.refresh_rounded,
+                    size: 17,
+                    color: adminGold.withValues(alpha: 0.85),
+                  ),
                 ),
             ],
           ),
           const SizedBox(height: 4),
           Text(
             'Aggregated telemetry reported from all installed devices',
-            style: GoogleFonts.dmSans(
-              fontSize: 11,
-              color: c.onSurface.withValues(alpha: 0.45),
+            style: LunaTypography.body(
+              c.onSurface.withValues(alpha: 0.56),
+              fontSize: 12,
+              height: 1.35,
             ),
           ),
           const SizedBox(height: 14),
 
-          // 3 Metric Stat Pillars
-          Row(
-            children: [
-              Expanded(
-                child: _MetricTile(
+          if (stacked)
+            Column(
+              children: [
+                _MetricRowTile(
                   title: 'TODAY',
                   value: _formatNum(metrics.todayTokens),
                   subtitle: '${metrics.todayRequests} requests',
-                  accentColor: Colors.amber,
+                  accentColor: adminGold,
                   colors: c,
                 ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: _MetricTile(
+                const SizedBox(height: 8),
+                _MetricRowTile(
                   title: 'THIS WEEK',
                   value: _formatNum(metrics.weekTokens),
                   subtitle: 'past 7 days',
                   accentColor: c.accent,
                   colors: c,
                 ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: _MetricTile(
+                const SizedBox(height: 8),
+                _MetricRowTile(
                   title: 'ALL-TIME',
                   value: _formatNum(metrics.totalTokens),
                   subtitle: '~\$${metrics.estimatedCostUsd.toStringAsFixed(3)}',
-                  accentColor: const Color(0xFF4CAF87),
+                  accentColor: const Color(0xFF6BBF9B),
                   colors: c,
                 ),
+              ],
+            )
+          else
+            IntrinsicHeight(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(
+                    child: _MetricTile(
+                      title: 'TODAY',
+                      value: _formatNum(metrics.todayTokens),
+                      subtitle: '${metrics.todayRequests} requests',
+                      accentColor: adminGold,
+                      colors: c,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: _MetricTile(
+                      title: 'THIS WEEK',
+                      value: _formatNum(metrics.weekTokens),
+                      subtitle: 'past 7 days',
+                      accentColor: c.accent,
+                      colors: c,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Expanded(
+                    child: _MetricTile(
+                      title: 'ALL-TIME',
+                      value: _formatNum(metrics.totalTokens),
+                      subtitle:
+                          '~\$${metrics.estimatedCostUsd.toStringAsFixed(3)}',
+                      accentColor: const Color(0xFF6BBF9B),
+                      colors: c,
+                    ),
+                  ),
+                ],
               ),
-            ],
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _MetricRowTile extends StatelessWidget {
+  final String title;
+  final String value;
+  final String subtitle;
+  final Color accentColor;
+  final PhaseColors colors;
+
+  const _MetricRowTile({
+    required this.title,
+    required this.value,
+    required this.subtitle,
+    required this.accentColor,
+    required this.colors,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: colors.background.withValues(alpha: 0.5),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: accentColor.withValues(alpha: 0.22)),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            flex: 3,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  style: LunaTypography.eyebrow(accentColor, fontSize: 9.5),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  subtitle,
+                  style: LunaTypography.body(
+                    colors.onSurface.withValues(alpha: 0.55),
+                    fontSize: 11.5,
+                  ).copyWith(fontFeatures: LunaTypography.liningDigits),
+                ),
+              ],
+            ),
+          ),
+          Flexible(
+            flex: 2,
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerRight,
+              child: Text(
+                value,
+                style: LunaTypography.cardTitle(colors.onSurface, fontSize: 19)
+                    .copyWith(fontFeatures: LunaTypography.liningDigits),
+              ),
+            ),
           ),
         ],
       ),
@@ -1163,15 +1437,21 @@ class _AdminApiKeyCard extends StatelessWidget {
         children: [
           Row(
             children: [
-              const Text('🔑', style: TextStyle(fontSize: 16)),
-              const SizedBox(width: 8),
+              Container(
+                width: 30,
+                height: 30,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: c.primary.withValues(alpha: 0.14),
+                ),
+                child: Icon(Icons.vpn_key_outlined, size: 16, color: c.accent),
+              ),
+              const SizedBox(width: 10),
               Expanded(
-                child: Text('Active DeepSeek API Key',
-                    overflow: TextOverflow.ellipsis,
-                    style: GoogleFonts.cormorantGaramond(
-                        fontSize: 18,
-                        fontWeight: FontWeight.w700,
-                        color: c.onSurface)),
+                child: Text(
+                  'Active DeepSeek API Key',
+                  style: LunaTypography.cardTitle(c.onSurface, fontSize: 19),
+                ),
               ),
             ],
           ),
@@ -1229,11 +1509,11 @@ class _AdminApiKeyCard extends StatelessWidget {
                         child: CircularProgressIndicator(
                             strokeWidth: 2, color: Colors.white))
                     : Text(
-                        'Sync Key to All Devices 🚀',
-                        style: GoogleFonts.dmSans(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w700,
-                            color: c.accent),
+                        'Sync Key to All Devices',
+                        style: LunaTypography.label(
+                            c.accent,
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700),
                       ),
               ),
             ),
@@ -1276,17 +1556,25 @@ class _AdminTestingOverridesCard extends StatelessWidget {
         children: [
           Row(
             children: [
-              const Text('🧪', style: TextStyle(fontSize: 16)),
-              const SizedBox(width: 8),
+              Container(
+                width: 30,
+                height: 30,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: (isUnlimited ? const Color(0xFFD6B46A) : c.primary)
+                      .withValues(alpha: 0.14),
+                ),
+                child: Icon(
+                  Icons.science_outlined,
+                  size: 16,
+                  color: isUnlimited ? const Color(0xFFD6B46A) : c.accent,
+                ),
+              ),
+              const SizedBox(width: 10),
               Expanded(
                 child: Text(
                   'Device Testing Controls',
-                  overflow: TextOverflow.ellipsis,
-                  style: GoogleFonts.cormorantGaramond(
-                    fontSize: 18,
-                    fontWeight: FontWeight.w700,
-                    color: c.onSurface,
-                  ),
+                  style: LunaTypography.cardTitle(c.onSurface, fontSize: 19),
                 ),
               ),
               if (isUnlimited) ...[
@@ -1295,17 +1583,17 @@ class _AdminTestingOverridesCard extends StatelessWidget {
                   padding:
                       const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                   decoration: BoxDecoration(
-                    color: Colors.amber.withValues(alpha: 0.2),
-                    borderRadius: BorderRadius.circular(8),
-                    border:
-                        Border.all(color: Colors.amber.withValues(alpha: 0.4)),
+                    color: const Color(0xFFD6B46A).withValues(alpha: 0.16),
+                    borderRadius: BorderRadius.circular(LunaTokens.radiusPill),
+                    border: Border.all(
+                      color: const Color(0xFFD6B46A).withValues(alpha: 0.4),
+                    ),
                   ),
                   child: Text(
                     'UNLIMITED',
-                    style: GoogleFonts.dmSans(
+                    style: LunaTypography.eyebrow(
+                      const Color(0xFFD6B46A),
                       fontSize: 9,
-                      fontWeight: FontWeight.w800,
-                      color: Colors.amber,
                     ),
                   ),
                 ),
@@ -1385,6 +1673,8 @@ class _VersionCard extends StatefulWidget {
   final bool anyDownloading;
   final double downloadProgress;
   final bool isLatest;
+  final bool isInstalledVersion;
+  final bool isUpdateAvailable;
   final VoidCallback onInstall;
   final VoidCallback onOpenBrowser;
   final Function(String ver, String desc, String url) onEdit;
@@ -1399,6 +1689,8 @@ class _VersionCard extends StatefulWidget {
     this.anyDownloading = false,
     required this.downloadProgress,
     required this.isLatest,
+    this.isInstalledVersion = false,
+    this.isUpdateAvailable = false,
     required this.onInstall,
     required this.onOpenBrowser,
     required this.onEdit,
@@ -1466,17 +1758,18 @@ class _VersionCardState extends State<_VersionCard> {
   Widget build(BuildContext context) {
     final c = widget.colors;
     final dateStr = _formatDate(widget.ver.date);
+    final stackActions = MediaQuery.sizeOf(context).width < 340 ||
+        LunaTokens.isLargeText(context);
 
     return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: c.surface.withValues(alpha: 0.55),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(
-          color: widget.isLatest
-              ? c.primary.withValues(alpha: 0.3)
-              : c.onSurface.withValues(alpha: 0.05),
-        ),
+      padding: EdgeInsets.all(LunaTokens.cardPadding(context)),
+      decoration: LunaTokens.cardSurface(
+        c,
+        elevated: widget.isLatest,
+        borderColor: widget.isLatest
+            ? c.primary.withValues(alpha: 0.35)
+            : c.onSurface.withValues(alpha: 0.08),
+        radius: LunaTokens.radiusCard,
       ),
       child: _editing
           ? Column(
@@ -1486,13 +1779,14 @@ class _VersionCardState extends State<_VersionCard> {
                   Expanded(
                     child: Text('Edit ${widget.ver.version}',
                         overflow: TextOverflow.ellipsis,
-                        style: GoogleFonts.dmSans(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w700,
-                            color: c.onSurface)),
+                        style: LunaTypography.body(
+                          c.onSurface,
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w700,
+                        )),
                   ),
                   IconButton(
-                    icon: const Icon(Icons.close, size: 16),
+                    icon: const Icon(Icons.close, size: 17),
                     onPressed: () => setState(() => _editing = false),
                   ),
                 ]),
@@ -1511,8 +1805,8 @@ class _VersionCardState extends State<_VersionCard> {
                 Row(
                   children: [
                     Expanded(
-                      child: GestureDetector(
-                        onTap: () {
+                      child: ElevatedButton(
+                        onPressed: () {
                           widget.onEdit(
                             _editVer.text.trim(),
                             _editDesc.text.trim(),
@@ -1520,18 +1814,21 @@ class _VersionCardState extends State<_VersionCard> {
                           );
                           setState(() => _editing = false);
                         },
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(vertical: 10),
-                          decoration: BoxDecoration(
-                            color: c.primary,
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: c.primary,
+                          foregroundColor: Colors.white,
+                          elevation: 0,
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(12),
                           ),
-                          child: Center(
-                            child: Text('Save Changes',
-                                style: GoogleFonts.dmSans(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w700,
-                                    color: Colors.white)),
+                        ),
+                        child: Text(
+                          'Save Changes',
+                          style: LunaTypography.label(
+                            Colors.white,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
                           ),
                         ),
                       ),
@@ -1558,167 +1855,271 @@ class _VersionCardState extends State<_VersionCard> {
                                   horizontal: 8, vertical: 3),
                               decoration: BoxDecoration(
                                   color: c.primary.withValues(alpha: 0.2),
-                                  borderRadius: BorderRadius.circular(10)),
+                                  borderRadius: BorderRadius.circular(
+                                      LunaTokens.radiusPill)),
                               child: Text('LATEST',
-                                  style: GoogleFonts.dmSans(
-                                      fontSize: 9,
-                                      fontWeight: FontWeight.w800,
-                                      color: c.accent,
-                                      letterSpacing: 1)),
+                                  style: LunaTypography.eyebrow(
+                                    c.accent,
+                                    fontSize: 9.5,
+                                    letterSpacing: 1,
+                                  )),
                             ),
-                          Text(widget.ver.version,
-                              style: GoogleFonts.dmSans(
-                                  fontSize: 17,
-                                  fontWeight: FontWeight.w700,
-                                  color: c.onSurface)),
+                          if (widget.isInstalledVersion)
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 8, vertical: 3),
+                              decoration: BoxDecoration(
+                                  color: c.onSurface.withValues(alpha: 0.1),
+                                  borderRadius: BorderRadius.circular(
+                                      LunaTokens.radiusPill)),
+                              child: Text('INSTALLED',
+                                  style: LunaTypography.eyebrow(
+                                    c.onSurface.withValues(alpha: 0.78),
+                                    fontSize: 9.5,
+                                    letterSpacing: 1,
+                                  )),
+                            )
+                          else if (widget.isUpdateAvailable)
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 8, vertical: 3),
+                              decoration: BoxDecoration(
+                                  color: const Color(0xFF43B97F).withValues(alpha: 0.18),
+                                  borderRadius: BorderRadius.circular(
+                                      LunaTokens.radiusPill)),
+                              child: Text('UPDATE AVAILABLE',
+                                  style: LunaTypography.eyebrow(
+                                    const Color(0xFF7BE3B0),
+                                    fontSize: 9.5,
+                                    letterSpacing: 0.8,
+                                  )),
+                            ),
+                          Text(
+                            widget.ver.version,
+                            style: LunaTypography.body(
+                              c.onSurface,
+                              fontSize: 17,
+                              fontWeight: FontWeight.w700,
+                            ).copyWith(fontFeatures: LunaTypography.liningDigits),
+                          ),
                           if (dateStr.isNotEmpty)
-                            Text(dateStr,
-                                style: GoogleFonts.dmSans(
-                                    fontSize: 11,
-                                    color: c.onSurface.withValues(alpha: 0.3))),
+                            Text(
+                              dateStr,
+                              style: LunaTypography.label(
+                                c.onSurface.withValues(alpha: 0.54),
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w500,
+                              ).copyWith(
+                                  fontFeatures: LunaTypography.liningDigits),
+                            ),
                         ],
                       ),
                     ),
                     if (widget.isAdmin) ...[
-                      const SizedBox(width: 8),
-                      GestureDetector(
-                        onTap: () => setState(() => _editing = true),
-                        child: Icon(Icons.edit_outlined,
-                            size: 16, color: c.accent.withValues(alpha: 0.7)),
+                      const SizedBox(width: 4),
+                      IconButton(
+                        tooltip: 'Edit build',
+                        visualDensity: VisualDensity.compact,
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(
+                          minWidth: 34,
+                          minHeight: 34,
+                        ),
+                        onPressed: () => setState(() => _editing = true),
+                        icon: Icon(
+                          Icons.edit_outlined,
+                          size: 17,
+                          color: c.accent.withValues(alpha: 0.8),
+                        ),
                       ),
-                      const SizedBox(width: 8),
-                      GestureDetector(
-                        onTap: widget.onDelete,
-                        child: Icon(Icons.delete_outline_rounded,
-                            size: 16, color: Colors.red.withValues(alpha: 0.6)),
+                      IconButton(
+                        tooltip: 'Delete build',
+                        visualDensity: VisualDensity.compact,
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(
+                          minWidth: 34,
+                          minHeight: 34,
+                        ),
+                        onPressed: widget.onDelete,
+                        icon: const Icon(
+                          Icons.delete_outline_rounded,
+                          size: 17,
+                          color: Color(0xFFE07D7D),
+                        ),
                       ),
                     ],
                   ],
                 ),
 
                 if (widget.ver.description.isNotEmpty) ...[
-                  const SizedBox(height: 6),
-                  Text(widget.ver.description,
-                      style: GoogleFonts.dmSans(
-                          fontSize: 12,
-                          color: c.onSurface.withValues(alpha: 0.4),
-                          height: 1.5)),
+                  const SizedBox(height: 8),
+                  Text(
+                    widget.ver.description,
+                    style: LunaTypography.body(
+                      c.onSurface.withValues(alpha: 0.72),
+                      fontSize: 13,
+                      height: 1.5,
+                    ),
+                  ),
                 ],
 
                 const SizedBox(height: 14),
 
-                Row(
-                  children: [
-                    Expanded(
-                      flex: 3,
-                      child: GestureDetector(
-                        onTap: widget.anyDownloading ? null : widget.onInstall,
-                        child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 200),
-                          padding: const EdgeInsets.symmetric(vertical: 13),
-                          decoration: BoxDecoration(
-                            gradient: widget.isDownloading
-                                ? null
-                                : LinearGradient(colors: [
-                                    c.primary.withValues(alpha: 0.85),
-                                    c.secondary.withValues(alpha: 0.85)
-                                  ]),
-                            color: widget.isDownloading
-                                ? c.primary.withValues(alpha: 0.08)
-                                : null,
-                            borderRadius: BorderRadius.circular(14),
-                            border: widget.isDownloading
-                                ? Border.all(
-                                    color: c.primary.withValues(alpha: 0.2))
-                                : null,
-                          ),
-                          child: Center(
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 10),
-                              child: FittedBox(
-                                fit: BoxFit.scaleDown,
-                                child: widget.isDownloading
-                                    ? Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          SizedBox(
-                                              width: 14,
-                                              height: 14,
-                                              child: CircularProgressIndicator(
-                                                  strokeWidth: 2,
-                                                  color: c.accent,
-                                                  value: widget.downloadProgress > 0
-                                                      ? widget.downloadProgress
-                                                      : null)),
-                                          const SizedBox(width: 10),
-                                          Text(
-                                              widget.downloadProgress > 0
-                                                  ? 'Downloading ${(widget.downloadProgress * 100).toStringAsFixed(0)}%'
-                                                  : 'Starting...',
-                                              style: GoogleFonts.dmSans(
-                                                  fontSize: 13,
-                                                  fontWeight: FontWeight.w600,
-                                                  color: c.accent)),
-                                        ],
-                                      )
-                                    : Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          const Icon(Icons.download_rounded,
-                                              size: 16, color: Colors.white),
-                                          const SizedBox(width: 8),
-                                          Text('Install APK',
-                                              style: GoogleFonts.dmSans(
-                                                  fontSize: 13,
-                                                  fontWeight: FontWeight.w700,
-                                                  color: Colors.white)),
-                                        ],
-                                      ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      flex: 2,
-                      child: GestureDetector(
-                        onTap: widget.onOpenBrowser,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 10, vertical: 13),
-                          decoration: BoxDecoration(
-                            color: c.surface.withValues(alpha: 0.9),
-                            borderRadius: BorderRadius.circular(14),
-                            border: Border.all(
-                                color: c.onSurface.withValues(alpha: 0.12)),
-                          ),
-                          child: Center(
-                            child: FittedBox(
-                              fit: BoxFit.scaleDown,
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(Icons.open_in_new_rounded,
-                                      size: 15, color: c.accent),
-                                  const SizedBox(width: 6),
-                                  Text('Browser',
-                                      style: GoogleFonts.dmSans(
-                                          fontSize: 12,
-                                          fontWeight: FontWeight.w700,
-                                          color: c.onSurface)),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
+                if (stackActions)
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      _buildInstallButton(c),
+                      const SizedBox(height: 8),
+                      _buildBrowserButton(c),
+                    ],
+                  )
+                else
+                  Row(
+                    children: [
+                      Expanded(flex: 3, child: _buildInstallButton(c)),
+                      const SizedBox(width: 8),
+                      Expanded(flex: 2, child: _buildBrowserButton(c)),
+                    ],
+                  ),
               ],
             ),
+    );
+  }
+
+  Widget _buildInstallButton(PhaseColors c) {
+    final disabledAsInstalled = widget.isInstalledVersion && !widget.isDownloading;
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: (widget.anyDownloading || disabledAsInstalled)
+            ? null
+            : widget.onInstall,
+        borderRadius: BorderRadius.circular(14),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 200),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 13),
+          decoration: BoxDecoration(
+            gradient: (widget.isDownloading || disabledAsInstalled)
+                ? null
+                : LinearGradient(colors: [
+                    c.primary,
+                    c.secondary.withValues(alpha: 0.9),
+                  ]),
+            color: widget.isDownloading
+                ? c.primary.withValues(alpha: 0.1)
+                : (disabledAsInstalled
+                    ? c.onSurface.withValues(alpha: 0.08)
+                    : null),
+            borderRadius: BorderRadius.circular(14),
+            border: widget.isDownloading
+                ? Border.all(color: c.primary.withValues(alpha: 0.25))
+                : (disabledAsInstalled
+                    ? Border.all(color: c.onSurface.withValues(alpha: 0.14))
+                    : null),
+          ),
+          child: Center(
+            child: widget.isDownloading
+                ? Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: c.accent,
+                          value: widget.downloadProgress > 0
+                              ? widget.downloadProgress
+                              : null,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Flexible(
+                        child: Text(
+                          widget.downloadProgress > 0
+                              ? 'Downloading ${(widget.downloadProgress * 100).toStringAsFixed(0)}%'
+                              : 'Starting...',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: LunaTypography.label(
+                            c.accent,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
+                  )
+                : Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        disabledAsInstalled
+                            ? Icons.check_circle_outline_rounded
+                            : Icons.download_rounded,
+                        size: 16,
+                        color: disabledAsInstalled
+                            ? c.onSurface.withValues(alpha: 0.72)
+                            : Colors.white,
+                      ),
+                      const SizedBox(width: 7),
+                      Flexible(
+                        child: Text(
+                          disabledAsInstalled ? 'Installed' : 'Install APK',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: LunaTypography.label(
+                            disabledAsInstalled
+                                ? c.onSurface.withValues(alpha: 0.72)
+                                : Colors.white,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBrowserButton(PhaseColors c) {
+    return Material(
+      color: c.background.withValues(alpha: 0.5),
+      borderRadius: BorderRadius.circular(14),
+      child: InkWell(
+        onTap: widget.onOpenBrowser,
+        borderRadius: BorderRadius.circular(14),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 13),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: c.onSurface.withValues(alpha: 0.14)),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(Icons.open_in_new_rounded, size: 15, color: c.accent),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  'Browser',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: LunaTypography.label(
+                    c.onSurface,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }
@@ -1742,21 +2143,29 @@ class _AdminField extends StatelessWidget {
     return TextField(
       controller: ctrl,
       maxLines: maxLines,
-      style: GoogleFonts.dmSans(fontSize: 13, color: colors.onSurface),
+      style: LunaTypography.body(colors.onSurface, fontSize: 13.5),
       decoration: InputDecoration(
         filled: true,
-        fillColor: colors.background.withValues(alpha: 0.6),
+        fillColor: colors.background.withValues(alpha: 0.65),
         border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(12),
-            borderSide: BorderSide.none),
+          borderRadius: BorderRadius.circular(12),
+          borderSide: BorderSide(color: colors.onSurface.withValues(alpha: 0.08)),
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(12),
+          borderSide: BorderSide(color: colors.onSurface.withValues(alpha: 0.08)),
+        ),
         focusedBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(12),
-            borderSide: BorderSide(color: colors.accent, width: 1.5)),
+          borderRadius: BorderRadius.circular(12),
+          borderSide: BorderSide(color: colors.accent, width: 1.5),
+        ),
         hintText: hint,
-        hintStyle: TextStyle(
-            fontSize: 12, color: colors.onSurface.withValues(alpha: 0.28)),
+        hintStyle: LunaTypography.body(
+          colors.onSurface.withValues(alpha: 0.48),
+          fontSize: 12.5,
+        ),
         contentPadding:
-            const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
       ),
     );
   }
@@ -1764,14 +2173,14 @@ class _AdminField extends StatelessWidget {
 
 // ── Empty / error state ───────────────────────────────────────────────────────
 class _EmptyState extends StatelessWidget {
-  final String emoji;
+  final IconData icon;
   final String title;
   final String subtitle;
   final PhaseColors colors;
   final VoidCallback? onRetry;
 
   const _EmptyState({
-    required this.emoji,
+    required this.icon,
     required this.title,
     required this.subtitle,
     required this.colors,
@@ -1783,42 +2192,60 @@ class _EmptyState extends StatelessWidget {
     final c = colors;
     return Center(
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 40),
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          Text(emoji, style: const TextStyle(fontSize: 40)),
-          const SizedBox(height: 14),
-          Text(title,
+        padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 32),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 58,
+              height: 58,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: c.primary.withValues(alpha: 0.14),
+                border: Border.all(color: c.primary.withValues(alpha: 0.24)),
+              ),
+              child: Icon(icon, size: 26, color: c.accent),
+            ),
+            const SizedBox(height: 16),
+            Text(
+              title,
               textAlign: TextAlign.center,
-              style: GoogleFonts.dmSans(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w600,
-                  color: c.onSurface)),
-          const SizedBox(height: 5),
-          Text(subtitle,
+              style: LunaTypography.cardTitle(c.onSurface, fontSize: 20),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              subtitle,
               textAlign: TextAlign.center,
-              style: GoogleFonts.dmSans(
-                  fontSize: 12,
-                  color: c.onSurface.withValues(alpha: 0.38),
-                  height: 1.5)),
-          if (onRetry != null) ...[
-            const SizedBox(height: 22),
-            GestureDetector(
-              onTap: onRetry,
-              child: Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 22, vertical: 10),
-                decoration: BoxDecoration(
-                  color: c.surface.withValues(alpha: 0.6),
-                  borderRadius: BorderRadius.circular(20),
-                ),
-                child: Text('Try again',
-                    style: GoogleFonts.dmSans(
-                        fontSize: 13,
-                        color: c.onSurface.withValues(alpha: 0.55))),
+              style: LunaTypography.body(
+                c.onSurface.withValues(alpha: 0.56),
+                fontSize: 13,
+                height: 1.5,
               ),
             ),
+            if (onRetry != null) ...[
+              const SizedBox(height: 20),
+              OutlinedButton(
+                onPressed: onRetry,
+                style: OutlinedButton.styleFrom(
+                  side: BorderSide(color: c.primary.withValues(alpha: 0.35)),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(LunaTokens.radiusPill),
+                  ),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 22, vertical: 10),
+                ),
+                child: Text(
+                  'Try again',
+                  style: LunaTypography.label(
+                    c.accent,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
           ],
-        ]),
+        ),
       ),
     );
   }

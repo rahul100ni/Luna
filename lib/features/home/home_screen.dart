@@ -1,23 +1,37 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:google_fonts/google_fonts.dart';
-import 'package:flutter_animate/flutter_animate.dart';
 import '../../core/constants/phase_constants.dart';
 import '../../core/providers/cycle_provider.dart';
 import '../../core/providers/theme_provider.dart';
+import '../../core/services/chat_history_service.dart';
 import '../../core/services/cycle_engine.dart';
 import '../../core/services/storage_service.dart';
+import '../../core/theme/luna_tokens.dart';
 import '../../shared/widgets/bottom_nav.dart';
 import '../../shared/widgets/phase_orb.dart';
-import 'widgets/daily_prescription_card.dart';
 import '../nutrition/cycle_nutrition_sheet.dart';
+import 'widgets/daily_prescription_card.dart';
 
-class HomeScreen extends ConsumerWidget {
+class HomeScreen extends ConsumerStatefulWidget {
   const HomeScreen({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends ConsumerState<HomeScreen> {
+  late final ScrollController _scrollController =
+      LunaScrollMemory.attachController('home_scroll', context: context);
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final profile = ref.watch(profileProvider);
     final cycleState = ref.watch(cycleStateProvider);
     final hasCycleAnchor = ref.watch(hasCycleAnchorProvider);
@@ -27,22 +41,27 @@ class HomeScreen extends ConsumerWidget {
 
     if (profile == null || cycleState == null) {
       return const Scaffold(
-          backgroundColor: Color(0xFF120D1A),
-          body: Center(
-              child: CircularProgressIndicator(
-                  color: Color(0xFF9B84D4))));
+        backgroundColor: Color(0xFF120D1A),
+        body: Center(
+          child: CircularProgressIndicator(color: Color(0xFF9B84D4)),
+        ),
+      );
     }
 
     final bool dataIsAssumed =
         !hasCycleAnchor || !cycleState.isAnchored || cycleState.dayOfCycle <= 0;
     final phaseInfo = cycleState.phaseInfo;
+    final todayLog = ref.watch(todayLogProvider);
     final greeting = _getGreeting();
+    final gutter = LunaTokens.pageGutter(context);
+    final topInset = MediaQuery.paddingOf(context).top;
+    final playEntrance = LunaMotion.claimFirstEntrance(context, 'home');
 
     return Scaffold(
       backgroundColor: colors.background,
       body: Stack(
         children: [
-          // ── Background ambient blobs ─────────────────────────────────────
+          // Ambient lighting
           Positioned(
             top: -120,
             right: -100,
@@ -74,44 +93,72 @@ class HomeScreen extends ConsumerWidget {
             ),
           ),
 
-          // ── Main scroll ──────────────────────────────────────────────────
+          // Main scroll
           CustomScrollView(
+            controller: _scrollController,
             slivers: [
-              // Top actions row
               SliverToBoxAdapter(
                 child: SafeArea(
                   bottom: false,
                   child: Padding(
-                    padding: const EdgeInsets.fromLTRB(20, 12, 12, 0),
+                    padding: EdgeInsets.fromLTRB(gutter, 12, gutter - 4, 0),
                     child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
                       children: [
                         Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                '$greeting ✨',
-                                style: GoogleFonts.dmSans(
-                                  fontSize: 13,
-                                  color: colors.onSurface.withValues(alpha: 0.5),
+                                greeting,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: LunaTypography.label(
+                                  colors.onSurface.withValues(alpha: 0.56),
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w500,
                                 ),
                               ),
+                              const SizedBox(height: 1),
                               Text(
-                                profile.name.replaceAll(r'\', '').trim(),
-                                style: GoogleFonts.cormorantGaramond(
-                                  fontSize: 26,
-                                  fontWeight: FontWeight.w700,
-                                  color: colors.onSurface,
+                                _formatDisplayName(profile.name),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: LunaTypography.displaySerif(
+                                  colors.onSurface,
+                                  fontSize: LunaTokens.isCompactWidth(context) ? 25 : 28,
+                                  height: 1.08,
                                 ),
                               ),
                             ],
                           ),
                         ),
-                        IconButton(
-                          icon: Icon(Icons.settings_outlined,
-                              color: colors.onSurface.withValues(alpha: 0.4),
-                              size: 22),
-                          onPressed: () => context.push('/settings'),
+                        Semantics(
+                          button: true,
+                          label: 'Settings',
+                          child: Material(
+                            color: colors.surface.withValues(alpha: 0.72),
+                            borderRadius: BorderRadius.circular(14),
+                            child: InkWell(
+                              onTap: () => context.push('/settings'),
+                              borderRadius: BorderRadius.circular(14),
+                              child: Container(
+                                width: 42,
+                                height: 42,
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(14),
+                                  border: Border.all(
+                                    color: colors.onSurface.withValues(alpha: 0.08),
+                                  ),
+                                ),
+                                child: Icon(
+                                  Icons.settings_outlined,
+                                  color: colors.onSurface.withValues(alpha: 0.72),
+                                  size: 20,
+                                ),
+                              ),
+                            ),
+                          ),
                         ),
                       ],
                     ),
@@ -121,87 +168,133 @@ class HomeScreen extends ConsumerWidget {
 
               SliverPadding(
                 padding: EdgeInsets.fromLTRB(
-                  20,
-                  20,
-                  20,
-                  140 + MediaQuery.paddingOf(context).bottom,
+                  gutter,
+                  16,
+                  gutter,
+                  LunaTokens.navBottomClearance(context),
                 ),
                 sliver: SliverList(
                   delegate: SliverChildListDelegate([
-                    // ── Hero Phase Card ──────────────────────────────────────
                     if (dataIsAssumed)
                       _NoCycleHeroCard(colors: colors, userName: profile.name)
-                          .animate().fadeIn(duration: 500.ms).slideY(begin: 0.06, curve: Curves.easeOutCubic)
+                          .lunaEntrance(
+                            context,
+                            play: playEntrance,
+                            duration: LunaMotion.gentle,
+                            slideY: 0.03,
+                          )
                     else
                       _HeroPhaseCard(
                         cycleState: cycleState,
                         colors: colors,
-                        isComfort: isComfort,
                         isCycleLengthUnknown: isCycleLengthUnknown,
-                      ).animate().fadeIn(duration: 500.ms).slideY(begin: 0.06, curve: Curves.easeOutCubic),
+                      ).lunaEntrance(
+                        context,
+                        play: playEntrance,
+                        duration: LunaMotion.gentle,
+                        slideY: 0.03,
+                      ),
 
-                    const SizedBox(height: 16),
+                    const SizedBox(height: 14),
 
-                    // ── Comfort Banner ───────────────────────────────────────
-                    if (isComfort && !dataIsAssumed) ...[
-                      _ComfortBanner(colors: colors)
-                          .animate().fadeIn(delay: 100.ms, duration: 400.ms),
-                      const SizedBox(height: 16),
-                    ],
+                    _QuickActionsRow(colors: colors).lunaEntrance(
+                      context,
+                      play: playEntrance,
+                      delay: const Duration(milliseconds: 55),
+                    ),
 
-                    // ── Quick Actions ────────────────────────────────────────
-                    _QuickActionsRow(colors: colors)
-                        .animate().fadeIn(delay: 150.ms, duration: 400.ms),
+                    const SizedBox(height: 14),
 
-                    const SizedBox(height: 16),
-
-                    // ── Resume Conversation Banner (if active chat exists) ──
                     ValueListenableBuilder<int>(
                       valueListenable: StorageService.chatSessionVersion,
                       builder: (context, _, __) {
-                        if (StorageService.getLastChatSession().isEmpty) {
+                        if (ChatHistoryService.getResumablePreview(
+                              StorageService.getLastChatSession(),
+                            ) ==
+                            null) {
                           return const SizedBox.shrink();
                         }
-                        return _ResumeChatCard(colors: colors)
-                            .animate()
-                            .fadeIn(delay: 160.ms, duration: 400.ms);
+                        return _ResumeChatCard(colors: colors).lunaEntrance(
+                          context,
+                          play: playEntrance,
+                          delay: const Duration(milliseconds: 80),
+                        );
                       },
                     ),
 
-                    if (!dataIsAssumed) ...[
-                      // ── What's Happening in Your Body ─────────────────────
-                      _ScienceTeaser(
-                        phaseInfo: phaseInfo,
-                        colors: colors,
-                        isCalibrating: cycleState.isPhaseCalibrating,
-                      ).animate().fadeIn(delay: 180.ms, duration: 400.ms),
-                      const SizedBox(height: 16),
-                      // ── Today's Playbook ───────────────────────────────────
-                      _TodayPlaybook(
-                        phaseInfo: phaseInfo,
-                        colors: colors,
-                        isCalibrating: cycleState.isPhaseCalibrating,
-                      ).animate().fadeIn(delay: 200.ms, duration: 400.ms),
-                      const SizedBox(height: 18),
+                    // Concise, context-aware & expandable Daily Dispatch
+                    DailyPrescriptionCard(colors: colors).lunaEntrance(
+                      context,
+                      play: playEntrance,
+                      delay: const Duration(milliseconds: 100),
+                    ),
+
+                    const SizedBox(height: 14),
+
+                    if (isComfort && !dataIsAssumed) ...[
+                      _ComfortBanner(colors: colors).lunaEntrance(
+                        context,
+                        play: playEntrance,
+                        delay: const Duration(milliseconds: 120),
+                      ),
+                      const SizedBox(height: 14),
                     ],
 
-                    // ── What Should I Eat Today (Food & Craving Sync) ────────
-                    _NutritionSyncBanner(colors: colors)
-                        .animate().fadeIn(delay: 220.ms, duration: 400.ms),
+                    // Accessible, non-duplicative nutrition + phase science entry
+                    _NutritionGuideRow(
+                      colors: colors,
+                      dietPreference: StorageService.dietPreference,
+                    ).lunaEntrance(
+                      context,
+                      play: playEntrance,
+                      delay: const Duration(milliseconds: 135),
+                    ),
 
-                    const SizedBox(height: 16),
-
-                    // ── Dynamic Daily Prescription (AI Dispatch) ─────────────
-                    DailyPrescriptionCard(colors: colors)
-                        .animate().fadeIn(delay: 250.ms, duration: 400.ms),
-
+                    if (!dataIsAssumed) ...[
+                      const SizedBox(height: 12),
+                      _PhaseScienceLink(
+                        phaseInfo: phaseInfo,
+                        dayOfCycle: cycleState.dayOfCycle,
+                        todayLog: todayLog,
+                        colors: colors,
+                        isCalibrating: cycleState.isPhaseCalibrating,
+                      ).lunaEntrance(
+                        context,
+                        play: playEntrance,
+                        delay: const Duration(milliseconds: 150),
+                      ),
+                    ],
                   ]),
                 ),
               ),
             ],
           ),
 
-          // ── Floating bottom nav ──────────────────────────────────────────
+          // Status-bar readability fade so scrolled text never collides with clock/icons
+          if (topInset > 0)
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              height: topInset + 22,
+              child: IgnorePointer(
+                child: Container(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      stops: const [0.0, 0.72, 1.0],
+                      colors: [
+                        colors.background,
+                        colors.background.withValues(alpha: 0.92),
+                        colors.background.withValues(alpha: 0),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+
           const Positioned(
             bottom: 0,
             left: 0,
@@ -219,9 +312,17 @@ class HomeScreen extends ConsumerWidget {
     if (hour < 17) return 'Good afternoon';
     return 'Good evening';
   }
+
+  String _formatDisplayName(String raw) {
+    final cleaned = raw.replaceAll(r'\', '').trim();
+    if (cleaned.isEmpty) return 'Beautiful';
+    if (cleaned == cleaned.toLowerCase()) {
+      return '${cleaned[0].toUpperCase()}${cleaned.substring(1)}';
+    }
+    return cleaned;
+  }
 }
 
-// ── No Cycle Hero Card ───────────────────────────────────────────────────────
 class _NoCycleHeroCard extends StatelessWidget {
   final PhaseColors colors;
   final String userName;
@@ -229,19 +330,25 @@ class _NoCycleHeroCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final compact = LunaTokens.isCompactWidth(context);
+    final pad = compact ? 18.0 : 22.0;
+
     return Container(
-      padding: const EdgeInsets.all(24),
+      padding: EdgeInsets.all(pad),
       decoration: BoxDecoration(
         gradient: LinearGradient(
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
           colors: [
             colors.surface,
-            colors.surface.withValues(alpha: 0.55),
+            colors.surface.withValues(alpha: 0.58),
           ],
         ),
-        borderRadius: BorderRadius.circular(32),
-        border: Border.all(color: colors.primary.withValues(alpha: 0.2), width: 1.2),
+        borderRadius: BorderRadius.circular(LunaTokens.radiusHero),
+        border: Border.all(
+          color: colors.primary.withValues(alpha: 0.22),
+          width: 1.1,
+        ),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -249,8 +356,8 @@ class _NoCycleHeroCard extends StatelessWidget {
           Row(
             children: [
               Container(
-                width: 74,
-                height: 74,
+                width: compact ? 62 : 70,
+                height: compact ? 62 : 70,
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
                   gradient: RadialGradient(
@@ -261,11 +368,13 @@ class _NoCycleHeroCard extends StatelessWidget {
                   ),
                   border: Border.all(color: colors.primary.withValues(alpha: 0.3)),
                 ),
-                child: const Center(
-                  child: Text('🌙', style: TextStyle(fontSize: 34)),
+                child: Icon(
+                  Icons.nights_stay_rounded,
+                  size: compact ? 28 : 32,
+                  color: colors.accent,
                 ),
               ),
-              const SizedBox(width: 18),
+              SizedBox(width: compact ? 14 : 16),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -273,22 +382,25 @@ class _NoCycleHeroCard extends StatelessWidget {
                     Container(
                       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                       decoration: BoxDecoration(
-                        color: colors.primary.withValues(alpha: 0.2),
-                        borderRadius: BorderRadius.circular(20),
-                        border: Border.all(color: colors.primary.withValues(alpha: 0.3)),
+                        color: colors.primary.withValues(alpha: 0.18),
+                        borderRadius: BorderRadius.circular(LunaTokens.radiusPill),
+                        border: Border.all(color: colors.primary.withValues(alpha: 0.28)),
                       ),
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          const Text('✨', style: TextStyle(fontSize: 11)),
+                          Icon(Icons.auto_awesome_rounded, size: 11, color: colors.accent),
                           const SizedBox(width: 5),
-                          Text(
-                            'LUNA READY',
-                            style: GoogleFonts.dmSans(
-                              fontSize: 10,
-                              fontWeight: FontWeight.w700,
-                              color: colors.accent,
-                              letterSpacing: 1,
+                          Flexible(
+                            child: Text(
+                              'LUNA READY',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: LunaTypography.eyebrow(
+                                colors.accent,
+                                fontSize: 10,
+                                letterSpacing: 0.9,
+                              ),
                             ),
                           ),
                         ],
@@ -297,19 +409,19 @@ class _NoCycleHeroCard extends StatelessWidget {
                     const SizedBox(height: 8),
                     Text(
                       'No cycle logged yet',
-                      style: GoogleFonts.cormorantGaramond(
-                        fontSize: 26,
-                        fontWeight: FontWeight.w700,
-                        color: colors.onSurface,
-                        height: 1.1,
+                      style: LunaTypography.cardTitle(
+                        colors.onSurface,
+                        fontSize: compact ? 23 : 26,
+                        height: 1.08,
                       ),
                     ),
                     const SizedBox(height: 4),
                     Text(
                       'Waiting for your period to start',
-                      style: GoogleFonts.dmSans(
+                      style: LunaTypography.label(
+                        colors.onSurface.withValues(alpha: 0.56),
                         fontSize: 12,
-                        color: colors.onSurface.withValues(alpha: 0.5),
+                        fontWeight: FontWeight.w500,
                       ),
                     ),
                   ],
@@ -317,64 +429,39 @@ class _NoCycleHeroCard extends StatelessWidget {
               ),
             ],
           ),
-          const SizedBox(height: 18),
-          Container(height: 1, color: colors.onSurface.withValues(alpha: 0.07)),
           const SizedBox(height: 16),
+          Container(height: 1, color: colors.onSurface.withValues(alpha: 0.07)),
+          const SizedBox(height: 14),
           Text(
             'Luna learns with you',
-            style: GoogleFonts.cormorantGaramond(
-              fontSize: 20,
-              fontWeight: FontWeight.w600,
-              color: colors.onSurface,
-            ),
+            style: LunaTypography.cardTitle(colors.onSurface, fontSize: 20),
           ),
           const SizedBox(height: 6),
           Text(
-            'Once you log Day 1, Luna maps your exact hormonal phases, daily body science, and symptom forecasts.',
-            style: GoogleFonts.dmSans(
+            'Once you log Day 1, Luna maps your hormonal rhythm, daily insights, and pattern memory.',
+            style: LunaTypography.body(
+              colors.onSurface.withValues(alpha: 0.66),
               fontSize: 13,
-              color: colors.onSurface.withValues(alpha: 0.65),
-              height: 1.5,
+              height: 1.48,
             ),
           ),
-          const SizedBox(height: 16),
-          GestureDetector(
-            onTap: () => context.push('/log'),
-            child: Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(vertical: 14),
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  colors: [colors.primary, colors.secondary],
-                ),
-                borderRadius: BorderRadius.circular(16),
-                boxShadow: [
-                  BoxShadow(
-                    color: colors.primary.withValues(alpha: 0.3),
-                    blurRadius: 12,
-                    offset: const Offset(0, 4),
-                  ),
-                ],
+          const SizedBox(height: 14),
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton.icon(
+              onPressed: () => context.push('/log'),
+              icon: const Icon(Icons.water_drop_rounded, size: 16),
+              label: Text(
+                'Log when period starts',
+                style: LunaTypography.label(Colors.white, fontSize: 14, fontWeight: FontWeight.w700),
               ),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  const Text('🩸', style: TextStyle(fontSize: 16)),
-                  const SizedBox(width: 8),
-                  Flexible(
-                    child: Text(
-                      'Log when period starts',
-                      textAlign: TextAlign.center,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: GoogleFonts.dmSans(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w700,
-                        color: Colors.white,
-                      ),
-                    ),
-                  ),
-                ],
+              style: FilledButton.styleFrom(
+                backgroundColor: colors.primary,
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 16),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(LunaTokens.radiusButton),
+                ),
               ),
             ),
           ),
@@ -384,16 +471,14 @@ class _NoCycleHeroCard extends StatelessWidget {
   }
 }
 
-// ── Hero Phase Card ──────────────────────────────────────────────────────────
 class _HeroPhaseCard extends StatelessWidget {
   final CycleState cycleState;
   final PhaseColors colors;
-  final bool isComfort;
   final bool isCycleLengthUnknown;
+
   const _HeroPhaseCard({
     required this.cycleState,
     required this.colors,
-    required this.isComfort,
     required this.isCycleLengthUnknown,
   });
 
@@ -401,51 +486,59 @@ class _HeroPhaseCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final phaseInfo = cycleState.phaseInfo;
     final isCalibrating = cycleState.isPhaseCalibrating;
+    final compact = LunaTokens.isCompactWidth(context);
+    final pad = compact ? 18.0 : 22.0;
     final moodChips = isCalibrating
         ? const ['observing', 'calibrating', 'logging']
         : phaseInfo.moodWords;
+
     return Container(
-      padding: const EdgeInsets.all(24),
+      padding: EdgeInsets.all(pad),
       decoration: BoxDecoration(
         gradient: LinearGradient(
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
           colors: [
             colors.surface,
-            colors.surface.withValues(alpha: 0.5),
+            colors.surface.withValues(alpha: 0.56),
           ],
         ),
-        borderRadius: BorderRadius.circular(32),
-        border: Border.all(color: colors.primary.withValues(alpha: 0.15), width: 1),
+        borderRadius: BorderRadius.circular(LunaTokens.radiusHero),
+        border: Border.all(
+          color: colors.primary.withValues(alpha: 0.22),
+          width: 1.1,
+        ),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Top row: orb + day info + settings shortcut
           Row(
             children: [
               PhaseOrb(
                 phase: cycleState.phase,
                 dayNumber: cycleState.dayOfCycle,
-                size: 80,
+                size: compact ? 68 : 78,
               ),
-              const SizedBox(width: 18),
+              SizedBox(width: compact ? 14 : 18),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    // Phase chip
                     Container(
                       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                       decoration: BoxDecoration(
                         color: colors.primary.withValues(alpha: 0.18),
-                        borderRadius: BorderRadius.circular(20),
+                        borderRadius: BorderRadius.circular(LunaTokens.radiusPill),
+                        border: Border.all(color: colors.primary.withValues(alpha: 0.24)),
                       ),
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Text(isCalibrating ? '🌙' : phaseInfo.emoji,
-                              style: const TextStyle(fontSize: 12)),
+                          Icon(
+                            isCalibrating ? Icons.nights_stay_rounded : Icons.water_drop_rounded,
+                            size: 11,
+                            color: colors.accent,
+                          ),
                           const SizedBox(width: 5),
                           Flexible(
                             child: Text(
@@ -454,11 +547,10 @@ class _HeroPhaseCard extends StatelessWidget {
                                   : phaseInfo.name.toUpperCase(),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: GoogleFonts.dmSans(
+                              style: LunaTypography.eyebrow(
+                                colors.accent,
                                 fontSize: 10,
-                                fontWeight: FontWeight.w700,
-                                color: colors.accent,
-                                letterSpacing: 1,
+                                letterSpacing: 0.9,
                               ),
                             ),
                           ),
@@ -468,11 +560,10 @@ class _HeroPhaseCard extends StatelessWidget {
                     const SizedBox(height: 8),
                     Text(
                       'Day ${cycleState.dayOfCycle}',
-                      style: GoogleFonts.cormorantGaramond(
-                        fontSize: 34,
-                        fontWeight: FontWeight.w700,
-                        color: colors.onSurface,
-                        height: 1,
+                      style: LunaTypography.displaySerif(
+                        colors.onSurface,
+                        fontSize: compact ? 30 : 34,
+                        height: 1.0,
                       ),
                     ),
                     const SizedBox(height: 4),
@@ -484,84 +575,67 @@ class _HeroPhaseCard extends StatelessWidget {
                               : cycleState.daysUntilNextPeriod == 0
                                   ? 'Period expected today'
                                   : 'Period ${-cycleState.daysUntilNextPeriod}d late',
-                      style: GoogleFonts.dmSans(
+                      style: LunaTypography.label(
+                        colors.onSurface.withValues(alpha: 0.56),
                         fontSize: 12,
-                        color: colors.onSurface.withValues(alpha: 0.45),
+                        fontWeight: FontWeight.w500,
                       ),
                     ),
                   ],
                 ),
               ),
-              GestureDetector(
-                onTap: () => context.push('/settings'),
-                child: Container(
-                  padding: const EdgeInsets.all(8),
-                  decoration: BoxDecoration(
-                    color: colors.surface.withValues(alpha: 0.5),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: colors.onSurface.withValues(alpha: 0.06)),
-                  ),
-                  child: Icon(
-                    Icons.edit_calendar_outlined,
-                    size: 16,
-                    color: colors.onSurface.withValues(alpha: 0.4),
-                  ),
-                ),
-              ),
             ],
           ),
 
-          const SizedBox(height: 18),
-
-          // Divider line
-          Container(height: 1, color: colors.onSurface.withValues(alpha: 0.07)),
-
           const SizedBox(height: 16),
-
-          // Tagline + vibe
-          Text(
-            isCalibrating ? 'Learning your unique rhythm' : phaseInfo.tagline,
-            style: GoogleFonts.cormorantGaramond(
-              fontSize: 22,
-              fontWeight: FontWeight.w600,
-              color: colors.onSurface,
-            ),
-          ),
-          const SizedBox(height: 6),
-
-          // Mood words as flowing chips
-          Wrap(
-            spacing: 6,
-            runSpacing: 5,
-            children: moodChips.map((w) => Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-              decoration: BoxDecoration(
-                color: colors.primary.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(20),
-              ),
-              child: Text(
-                w,
-                style: GoogleFonts.dmSans(
-                  fontSize: 11,
-                  color: colors.accent.withValues(alpha: 0.9),
-                  fontWeight: FontWeight.w500,
-                ),
-              ),
-            )).toList(),
-          ),
-
+          Container(height: 1, color: colors.onSurface.withValues(alpha: 0.08)),
           const SizedBox(height: 14),
 
-          // Greeting prefix text
+          Text(
+            isCalibrating ? 'Learning your unique rhythm' : phaseInfo.tagline,
+            style: LunaTypography.cardTitle(
+              colors.onSurface,
+              fontSize: compact ? 19.5 : 21,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 8),
+
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: moodChips
+                .map(
+                  (w) => Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: colors.primary.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(LunaTokens.radiusPill),
+                    ),
+                    child: Text(
+                      w,
+                      style: LunaTypography.label(
+                        colors.accent.withValues(alpha: 0.92),
+                        fontSize: 11,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                )
+                .toList(),
+          ),
+
+          const SizedBox(height: 12),
+
           Text(
             isCalibrating
                 ? 'Log your patterns so Luna can map your real cycle'
                 : phaseInfo.greetingPrefix,
-            style: GoogleFonts.dmSans(
-              fontSize: 13,
-              color: colors.onSurface.withValues(alpha: 0.5),
-              fontStyle: FontStyle.italic,
-            ),
+            style: LunaTypography.body(
+              colors.onSurface.withValues(alpha: 0.54),
+              fontSize: 12.5,
+              height: 1.35,
+            ).copyWith(fontStyle: FontStyle.italic),
           ),
         ],
       ),
@@ -569,166 +643,176 @@ class _HeroPhaseCard extends StatelessWidget {
   }
 }
 
-// ── Comfort Banner ───────────────────────────────────────────────────────────
 class _ComfortBanner extends StatelessWidget {
   final PhaseColors colors;
   const _ComfortBanner({required this.colors});
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: () => context.push('/comfort'),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            colors: [colors.primary.withValues(alpha: 0.28), colors.secondary.withValues(alpha: 0.15)],
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: () => context.push('/comfort'),
+        borderRadius: BorderRadius.circular(LunaTokens.radiusCard),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              colors: [
+                colors.primary.withValues(alpha: 0.2),
+                colors.secondary.withValues(alpha: 0.1),
+              ],
+            ),
+            borderRadius: BorderRadius.circular(LunaTokens.radiusCard),
+            border: Border.all(color: colors.primary.withValues(alpha: 0.26)),
           ),
-          borderRadius: BorderRadius.circular(22),
-          border: Border.all(color: colors.primary.withValues(alpha: 0.3)),
-        ),
-        child: Row(
-          children: [
-            const Text('🎰', style: TextStyle(fontSize: 26)),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Feeling rough today?',
-                    style: GoogleFonts.dmSans(
-                      fontSize: 14, fontWeight: FontWeight.w700, color: colors.onSurface),
-                  ),
-                  Text(
-                    'Spin for something that helps 💜',
-                    style: GoogleFonts.dmSans(
-                      fontSize: 12, color: colors.onSurface.withValues(alpha: 0.6)),
-                  ),
-                ],
+          child: Row(
+            children: [
+              Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: colors.primary.withValues(alpha: 0.18),
+                  border: Border.all(color: colors.accent.withValues(alpha: 0.28)),
+                ),
+                child: Icon(
+                  Icons.favorite_outline_rounded,
+                  size: 19,
+                  color: colors.accent,
+                ),
               ),
-            ),
-            Container(
-              padding: const EdgeInsets.all(8),
-              decoration: BoxDecoration(
-                color: colors.primary.withValues(alpha: 0.2),
-                shape: BoxShape.circle,
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Feeling rough today?',
+                      style: LunaTypography.label(
+                        colors.onSurface,
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      'Open comfort mode for a gentle lift',
+                      style: LunaTypography.label(
+                        colors.onSurface.withValues(alpha: 0.6),
+                        fontSize: 12,
+                        fontWeight: FontWeight.w400,
+                      ),
+                    ),
+                  ],
+                ),
               ),
-              child: Icon(Icons.arrow_forward_ios_rounded,
-                  size: 12, color: colors.onSurface.withValues(alpha: 0.6)),
-            ),
-          ],
+              Icon(
+                Icons.arrow_forward_ios_rounded,
+                size: 13,
+                color: colors.onSurface.withValues(alpha: 0.5),
+              ),
+            ],
+          ),
         ),
       ),
     );
   }
 }
 
-// ── Smart Nutrition Sync Banner ──────────────────────────────────────────────
-class _NutritionSyncBanner extends StatelessWidget {
+class _NutritionGuideRow extends StatelessWidget {
   final PhaseColors colors;
-  const _NutritionSyncBanner({required this.colors});
+  final String dietPreference;
+  const _NutritionGuideRow({
+    required this.colors,
+    required this.dietPreference,
+  });
+
+  String _dietLabel(String pref) {
+    switch (pref) {
+      case 'veg':
+        return 'Veg';
+      case 'vegan':
+        return 'Vegan';
+      case 'egg':
+        return 'Eggetarian';
+      case 'non_veg':
+        return 'Non-Veg';
+      default:
+        return 'Your diet';
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: () => CycleNutritionSheet.show(context),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 15),
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [
-              const Color(0xFFF2B43A).withValues(alpha: 0.18),
-              colors.surface.withValues(alpha: 0.85),
-            ],
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: () => CycleNutritionSheet.show(context),
+        borderRadius: BorderRadius.circular(18),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+          decoration: LunaTokens.cardSurface(
+            colors,
+            borderColor: colors.onSurface.withValues(alpha: 0.06),
+            radius: 18,
+          ).copyWith(
+            color: colors.surface.withValues(alpha: 0.45),
           ),
-          borderRadius: BorderRadius.circular(22),
-          border: Border.all(
-            color: const Color(0xFFF2B43A).withValues(alpha: 0.35),
-            width: 1.2,
-          ),
-        ),
-        child: Row(
-          children: [
-            Container(
-              width: 44,
-              height: 44,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: const Color(0xFFF2B43A).withValues(alpha: 0.18),
-                border: Border.all(
-                  color: const Color(0xFFF2B43A).withValues(alpha: 0.4),
-                  width: 1,
+          child: Row(
+            children: [
+              Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(11),
+                  color: colors.primary.withValues(alpha: 0.1),
+                  border: Border.all(color: colors.primary.withValues(alpha: 0.16)),
+                ),
+                child: Icon(
+                  Icons.restaurant_menu_rounded,
+                  size: 16,
+                  color: colors.accent.withValues(alpha: 0.8),
                 ),
               ),
-              child: const Center(
-                child: Text('🍽️', style: TextStyle(fontSize: 22)),
-              ),
-            ),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Flexible(
-                        child: Text(
-                          'What should I eat today?',
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: GoogleFonts.cormorantGaramond(
-                            fontSize: 18,
-                            fontWeight: FontWeight.w700,
-                            color: colors.onSurface,
-                          ),
-                        ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'What should I eat today?',
+                      style: LunaTypography.label(
+                        colors.onSurface.withValues(alpha: 0.88),
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
                       ),
-                      const SizedBox(width: 6),
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFF2B43A).withValues(alpha: 0.2),
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        child: Text(
-                          'AI SYNC',
-                          style: GoogleFonts.dmSans(
-                            fontSize: 8.5,
-                            fontWeight: FontWeight.w700,
-                            color: const Color(0xFFF2B43A),
-                            letterSpacing: 0.5,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    'Pick your diet & craving, see what to eat & avoid',
-                    style: GoogleFonts.dmSans(
-                      fontSize: 11.5,
-                      color: colors.onSurface.withValues(alpha: 0.6),
                     ),
-                  ),
-                ],
+                    const SizedBox(height: 2),
+                    Text(
+                      'Craving & meal guide · ${_dietLabel(dietPreference)}',
+                      style: LunaTypography.label(
+                        colors.onSurface.withValues(alpha: 0.52),
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w400,
+                      ),
+                    ),
+                  ],
+                ),
               ),
-            ),
-            Icon(
-              Icons.arrow_forward_ios_rounded,
-              size: 13,
-              color: colors.onSurface.withValues(alpha: 0.4),
-            ),
-          ],
+              Icon(
+                Icons.arrow_forward_ios_rounded,
+                size: 12,
+                color: colors.onSurface.withValues(alpha: 0.4),
+              ),
+            ],
+          ),
         ),
       ),
     );
   }
 }
 
-// ── Quick Actions ────────────────────────────────────────────────────────────
 class _QuickActionsRow extends ConsumerWidget {
   final PhaseColors colors;
   const _QuickActionsRow({required this.colors});
@@ -737,12 +821,16 @@ class _QuickActionsRow extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final todayLog = ref.watch(todayLogProvider);
     final isLogged = todayLog != null && todayLog.hasBiomarkerData;
+    final compact = LunaTokens.isCompactWidth(context);
+    final largeText = LunaTokens.isLargeText(context);
+    final useStackedRows =
+        largeText || MediaQuery.sizeOf(context).width < 310;
 
     final actions = [
       _ActionItem(
         icon: Icons.auto_awesome_rounded,
         label: 'Talk to Luna',
-        sublabel: 'AI Companion',
+        sublabel: (compact && !useStackedRows) ? 'Companion' : 'AI companion',
         accentColor: colors.accent,
         isPrimary: true,
         onTap: () => context.push('/luna'),
@@ -750,92 +838,184 @@ class _QuickActionsRow extends ConsumerWidget {
       _ActionItem(
         icon: isLogged ? Icons.check_circle_rounded : Icons.edit_note_rounded,
         label: isLogged ? 'Logged' : 'Log Today',
-        sublabel: isLogged ? 'Check-in done' : 'Daily check-in',
+        sublabel: isLogged
+            ? 'Done today'
+            : ((compact && !useStackedRows) ? 'Check-in' : 'Daily check-in'),
         accentColor: isLogged ? const Color(0xFF4CAF87) : colors.primary,
         isPrimary: false,
         onTap: () => context.push('/log'),
       ),
-      _ActionItem(
-        icon: Icons.menu_book_rounded,
-        label: 'Explore',
-        sublabel: 'Science library',
-        accentColor: const Color(0xFFF2B43A),
-        isPrimary: false,
-        onTap: () => context.push('/knowledge'),
-      ),
     ];
 
-    return Row(
-      children: actions.map((a) {
-        return Expanded(
-          child: GestureDetector(
-            onTap: a.onTap,
-            child: Container(
-              height: 104,
-              margin: EdgeInsets.only(
-                right: actions.last == a ? 0 : 10,
-              ),
-              padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
-              decoration: BoxDecoration(
-                color: a.isPrimary
-                    ? colors.primary.withValues(alpha: 0.18)
-                    : colors.surface.withValues(alpha: 0.7),
-                borderRadius: BorderRadius.circular(22),
-                border: Border.all(
-                  color: a.isPrimary
-                      ? colors.primary.withValues(alpha: 0.35)
-                      : colors.onSurface.withValues(alpha: 0.06),
-                  width: 1.2,
+    if (useStackedRows) {
+      return Column(
+        children: [
+          for (int i = 0; i < actions.length; i++) ...[
+            Material(
+              color: Colors.transparent,
+              child: InkWell(
+                onTap: actions[i].onTap,
+                borderRadius: BorderRadius.circular(18),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 12,
+                  ),
+                  decoration: BoxDecoration(
+                    color: actions[i].isPrimary
+                        ? colors.primary.withValues(alpha: 0.16)
+                        : colors.surface.withValues(alpha: 0.72),
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(
+                      color: actions[i].isPrimary
+                          ? colors.primary.withValues(alpha: 0.34)
+                          : colors.onSurface.withValues(alpha: 0.08),
+                      width: 1.1,
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 38,
+                        height: 38,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: actions[i].accentColor.withValues(alpha: 0.15),
+                          border: Border.all(
+                            color:
+                                actions[i].accentColor.withValues(alpha: 0.28),
+                          ),
+                        ),
+                        child: Icon(
+                          actions[i].icon,
+                          size: 18,
+                          color: actions[i].accentColor,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              actions[i].label,
+                              style: LunaTypography.label(
+                                colors.onSurface,
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w700,
+                                height: 1.2,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              actions[i].sublabel,
+                              style: LunaTypography.body(
+                                colors.onSurface.withValues(alpha: 0.65),
+                                fontSize: 12,
+                                height: 1.3,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Icon(
+                        Icons.chevron_right_rounded,
+                        size: 20,
+                        color: colors.onSurface.withValues(alpha: 0.42),
+                      ),
+                    ],
+                  ),
                 ),
               ),
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Container(
-                    width: 36,
-                    height: 36,
+            ),
+            if (i < actions.length - 1) const SizedBox(height: 8),
+          ],
+        ],
+      );
+    }
+
+    return IntrinsicHeight(
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: actions.map((a) {
+          return Expanded(
+            child: Padding(
+              padding: EdgeInsets.only(right: actions.last == a ? 0 : (compact ? 8 : 10)),
+              child: Material(
+                color: Colors.transparent,
+                child: InkWell(
+                  onTap: a.onTap,
+                  borderRadius: BorderRadius.circular(20),
+                  child: Container(
+                    constraints: const BoxConstraints(minHeight: 84),
+                    padding: EdgeInsets.symmetric(
+                      vertical: 12,
+                      horizontal: compact ? 6 : 8,
+                    ),
                     decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: a.accentColor.withValues(alpha: 0.16),
+                      color: a.isPrimary
+                          ? colors.primary.withValues(alpha: 0.16)
+                          : colors.surface.withValues(alpha: 0.72),
+                      borderRadius: BorderRadius.circular(20),
                       border: Border.all(
-                        color: a.accentColor.withValues(alpha: 0.3),
-                        width: 1,
+                        color: a.isPrimary
+                            ? colors.primary.withValues(alpha: 0.34)
+                            : colors.onSurface.withValues(alpha: 0.08),
+                        width: 1.1,
                       ),
                     ),
-                    child: Center(
-                      child: Icon(a.icon, size: 17, color: a.accentColor),
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Container(
+                          width: 34,
+                          height: 34,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: a.accentColor.withValues(alpha: 0.15),
+                            border: Border.all(
+                              color: a.accentColor.withValues(alpha: 0.28),
+                            ),
+                          ),
+                          child: Icon(a.icon, size: 17, color: a.accentColor),
+                        ),
+                        const SizedBox(height: 7),
+                        FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Text(
+                            a.label,
+                            maxLines: 1,
+                            textAlign: TextAlign.center,
+                            style: LunaTypography.label(
+                              colors.onSurface,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              height: 1.15,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          a.sublabel,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
+                          style: LunaTypography.label(
+                            colors.onSurface.withValues(alpha: 0.56),
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w500,
+                            height: 1.18,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
-                  const SizedBox(height: 6),
-                  Text(
-                    a.label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    textAlign: TextAlign.center,
-                    style: GoogleFonts.dmSans(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w700,
-                      color: colors.onSurface,
-                    ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    a.sublabel,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    textAlign: TextAlign.center,
-                    style: GoogleFonts.dmSans(
-                      fontSize: 9.5,
-                      fontWeight: FontWeight.w500,
-                      color: colors.onSurface.withValues(alpha: 0.45),
-                    ),
-                  ),
-                ],
+                ),
               ),
             ),
-          ),
-        );
-      }).toList(),
+          );
+        }).toList(),
+      ),
     );
   }
 }
@@ -858,531 +1038,253 @@ class _ActionItem {
   });
 }
 
-// ── Resume Conversation Card ──────────────────────────────────────────────────
 class _ResumeChatCard extends StatelessWidget {
   final PhaseColors colors;
   const _ResumeChatCard({required this.colors});
 
   @override
   Widget build(BuildContext context) {
-    final raw = StorageService.getLastChatSession();
-    if (raw.isEmpty) return const SizedBox.shrink();
+    final preview = ChatHistoryService.getResumablePreview(
+      StorageService.getLastChatSession(),
+    );
+    if (preview == null) return const SizedBox.shrink();
 
-    String? lastSnippet;
-    DateTime? lastTime;
-    for (int i = raw.length - 1; i >= 0; i--) {
-      final msg = raw[i];
-      final text = msg['text'] as String?;
-      if (text == null) continue;
-      final cleaned = text
-          .replaceAll(RegExp(r'\s*\[ACTIONS:[\s\S]*$', dotAll: true), '')
-          .replaceAll(RegExp(r'\s*\[LOG:[\s\S]*$', dotAll: true), '')
-          .replaceAll(RegExp(r'\[(?:ACTIONS|LOG):.*?\]', dotAll: true), '')
-          .replaceAll(RegExp(r'\]+$'), '')
-          .trim();
-      if (cleaned.isNotEmpty) {
-        lastSnippet = cleaned;
-        final timeStr = msg['time'] as String?;
-        if (timeStr != null) {
-          lastTime = DateTime.tryParse(timeStr);
-        }
-        break;
-      }
-    }
-
-    if (lastSnippet == null) return const SizedBox.shrink();
-
+    String lastSnippet = preview.snippet;
     final snippetChars = lastSnippet.characters;
     if (snippetChars.length > 70) {
       lastSnippet = '${snippetChars.take(67)}...';
     }
 
-    String timeLabel = 'Recent';
-    if (lastTime != null) {
-      final diff = DateTime.now().difference(lastTime);
-      if (diff.inMinutes < 60) {
-        timeLabel = diff.inMinutes <= 1 ? 'Just now' : '${diff.inMinutes}m ago';
-      } else if (diff.inHours < 24) {
-        timeLabel = '${diff.inHours}h ago';
-      } else if (diff.inDays == 1) {
-        timeLabel = 'Yesterday';
-      } else {
-        timeLabel = '${diff.inDays}d ago';
-      }
+    final diff = DateTime.now().difference(preview.lastTime);
+    String timeLabel;
+    if (diff.inMinutes < 60 && diff.inMinutes >= 0) {
+      timeLabel = diff.inMinutes <= 1 ? 'Just now' : '${diff.inMinutes}m ago';
+    } else if (diff.inHours < 24 && diff.inHours >= 0) {
+      timeLabel = '${diff.inHours}h ago';
+    } else {
+      timeLabel = preview.dateLabel;
     }
 
     return Padding(
-      padding: const EdgeInsets.only(bottom: 16),
-      child: GestureDetector(
-        onTap: () => context.push('/luna?resume=true'),
-        child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
-        decoration: BoxDecoration(
-          color: colors.surface.withValues(alpha: 0.65),
+      padding: const EdgeInsets.only(bottom: 14),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: () => context.push('/luna?resume=true'),
           borderRadius: BorderRadius.circular(20),
-          border: Border.all(
-            color: colors.primary.withValues(alpha: 0.22),
-            width: 1,
-          ),
-          boxShadow: [
-            BoxShadow(
-              color: colors.primary.withValues(alpha: 0.08),
-              blurRadius: 16,
-              offset: const Offset(0, 4),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+            decoration: LunaTokens.cardSurface(
+              colors,
+              borderColor: colors.primary.withValues(alpha: 0.22),
+              radius: 20,
             ),
-          ],
-        ),
-        child: Row(
-          children: [
-            Container(
-              width: 38,
-              height: 38,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                gradient: RadialGradient(
-                  colors: [
-                    colors.primary.withValues(alpha: 0.85),
-                    colors.secondary.withValues(alpha: 0.45),
-                  ],
-                ),
-                boxShadow: [
-                  BoxShadow(
-                    color: colors.primary.withValues(alpha: 0.25),
-                    blurRadius: 8,
-                    spreadRadius: 1,
-                  ),
-                ],
-              ),
-              child: const Center(
-                child: Text('🌙', style: TextStyle(fontSize: 17)),
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          'Continue conversation',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: GoogleFonts.dmSans(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            color: colors.onSurface,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Text(
-                        timeLabel,
-                        style: GoogleFonts.dmSans(
-                          fontSize: 11,
-                          color: colors.accent.withValues(alpha: 0.8),
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    '"$lastSnippet"',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: GoogleFonts.dmSans(
-                      fontSize: 12,
-                      color: colors.onSurface.withValues(alpha: 0.6),
-                      fontStyle: FontStyle.italic,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(width: 8),
-            Icon(
-              Icons.arrow_forward_ios_rounded,
-              size: 13,
-              color: colors.onSurface.withValues(alpha: 0.4),
-            ),
-          ],
-        ),
-        ),
-      ),
-    );
-  }
-}
-
-// ── Science Teaser ───────────────────────────────────────────────────────────
-class _ScienceTeaser extends StatelessWidget {
-  final PhaseInfo phaseInfo;
-  final PhaseColors colors;
-  final bool isCalibrating;
-  const _ScienceTeaser({
-    required this.phaseInfo,
-    required this.colors,
-    this.isCalibrating = false,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: () => context.push('/knowledge'),
-      child: Container(
-        padding: const EdgeInsets.all(20),
-        decoration: BoxDecoration(
-          color: colors.surface.withValues(alpha: 0.6),
-          borderRadius: BorderRadius.circular(24),
-          border: Border.all(color: colors.accent.withValues(alpha: 0.1)),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Icon(Icons.science_outlined, size: 14, color: colors.accent),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    'WHAT\'S HAPPENING IN YOUR BODY',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: GoogleFonts.dmSans(
-                      fontSize: 10,
-                      color: colors.accent,
-                      letterSpacing: 1,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Icon(Icons.arrow_forward_ios_rounded,
-                    size: 11, color: colors.onSurface.withValues(alpha: 0.3)),
-              ],
-            ),
-            const SizedBox(height: 10),
-            Text(
-              isCalibrating
-                  ? 'Your personal cycle baseline is calibrating'
-                  : phaseInfo.scienceTitle,
-              style: GoogleFonts.cormorantGaramond(
-                fontSize: 19,
-                fontWeight: FontWeight.w600,
-                color: colors.onSurface,
-              ),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              isCalibrating
-                  ? 'Detailed hormone phase curves unlock automatically once Luna observes your cycle length from your next period or history.'
-                  : phaseInfo.scienceBody,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: GoogleFonts.dmSans(
-                fontSize: 13,
-                color: colors.onSurface.withValues(alpha: 0.6),
-                height: 1.55,
-              ),
-            ),
-            const SizedBox(height: 10),
-            Text(
-              isCalibrating ? 'Explore cycle science →' : 'Read the science →',
-              style: GoogleFonts.dmSans(
-                fontSize: 12,
-                color: colors.accent.withValues(alpha: 0.8),
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-// ── Today's Playbook ─────────────────────────────────────────────────────────
-class _TodayPlaybook extends StatefulWidget {
-  final PhaseInfo phaseInfo;
-  final PhaseColors colors;
-  final bool isCalibrating;
-  const _TodayPlaybook({
-    required this.phaseInfo,
-    required this.colors,
-    this.isCalibrating = false,
-  });
-
-  @override
-  State<_TodayPlaybook> createState() => _TodayPlaybookState();
-}
-
-class _TodayPlaybookState extends State<_TodayPlaybook> {
-  int _tab = 0; // 0=Do, 1=Skip, 2=Eat
-
-  static const _tabs = ['Do', 'Skip', 'Eat'];
-  static const _tabEmojis = ['✅', '🚫', '🍽️'];
-  static const _tabAccents = [
-    Color(0xFF4CAF87),
-    Color(0xFFE07070),
-    Color(0xFFF2B43A),
-  ];
-
-  List<String> get _items {
-    if (widget.isCalibrating) {
-      switch (_tab) {
-        case 0:
-          return const [
-            'Stay hydrated with mineral-rich water',
-            'Track mood, energy, and cervical cues daily',
-            'Prioritize 7-9 hours of consistent sleep',
-          ];
-        case 1:
-          return const [
-            'Guessing ovulation or luteal windows prematurely',
-            'Skipping balanced meals or excess caffeine',
-          ];
-        case 2:
-          return const [
-            'Balanced protein and fiber at meals',
-            'Leafy greens, magnesium-rich seeds, and berries',
-          ];
-        default:
-          return [];
-      }
-    }
-    switch (_tab) {
-      case 0:
-        return widget.phaseInfo.doThis;
-      case 1:
-        return widget.phaseInfo.avoidThis;
-      case 2:
-        return widget.phaseInfo.eatThis;
-      default:
-        return [];
-    }
-  }
-
-  // Strip verbose explanation after ': ', ' (', or ' - ' to keep it scannable
-  String _shortItem(String item) {
-    final colonIdx = item.indexOf(': ');
-    if (colonIdx > 4) return item.substring(0, colonIdx);
-    final parenIdx = item.indexOf(' (');
-    if (parenIdx > 4) return item.substring(0, parenIdx);
-    final dashIdx = item.indexOf(' - ');
-    if (dashIdx > 0) return item.substring(0, dashIdx);
-    return item;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final accent = _tabAccents[_tab];
-    final phaseInfo = widget.phaseInfo;
-    final colors = widget.colors;
-
-    return Container(
-      decoration: BoxDecoration(
-        color: colors.surface.withValues(alpha: 0.6),
-        borderRadius: BorderRadius.circular(26),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // Header + phase label
-          Padding(
-            padding: const EdgeInsets.fromLTRB(18, 18, 18, 12),
             child: Row(
               children: [
+                Container(
+                  width: 36,
+                  height: 36,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    gradient: RadialGradient(
+                      colors: [
+                        colors.primary.withValues(alpha: 0.85),
+                        colors.secondary.withValues(alpha: 0.45),
+                      ],
+                    ),
+                  ),
+                  child: const Icon(
+                    Icons.nights_stay_rounded,
+                    size: 17,
+                    color: Colors.white,
+                  ),
+                ),
+                const SizedBox(width: 12),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        'TODAY\'S PLAYBOOK',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: GoogleFonts.dmSans(
-                          fontSize: 10,
-                          fontWeight: FontWeight.w700,
-                          color: colors.onSurface.withValues(alpha: 0.4),
-                          letterSpacing: 1,
-                        ),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              'Continue conversation',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: LunaTypography.label(
+                                colors.onSurface,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            timeLabel,
+                            style: LunaTypography.label(
+                              colors.accent.withValues(alpha: 0.82),
+                              fontSize: 11,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ],
                       ),
-                      const SizedBox(height: 2),
+                      const SizedBox(height: 3),
                       Text(
-                        widget.isCalibrating ? 'Baseline Pending' : phaseInfo.name,
+                        '"$lastSnippet"',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: GoogleFonts.cormorantGaramond(
-                          fontSize: 18,
-                          fontWeight: FontWeight.w700,
-                          color: colors.onSurface,
-                        ),
+                        style: LunaTypography.label(
+                          colors.onSurface.withValues(alpha: 0.6),
+                          fontSize: 12,
+                          fontWeight: FontWeight.w400,
+                        ).copyWith(fontStyle: FontStyle.italic),
                       ),
                     ],
                   ),
                 ),
                 const SizedBox(width: 8),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                  decoration: BoxDecoration(
-                    color: colors.primary.withValues(alpha: 0.15),
-                    borderRadius: BorderRadius.circular(20),
-                  ),
-                  child: Text(
-                    widget.isCalibrating
-                        ? '🌙 Calibrating'
-                        : '${phaseInfo.emoji} Day ${_getDayHint(phaseInfo)}',
-                    style: GoogleFonts.dmSans(
-                      fontSize: 11,
-                      color: colors.accent,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
+                Icon(
+                  Icons.arrow_forward_ios_rounded,
+                  size: 13,
+                  color: colors.onSurface.withValues(alpha: 0.45),
                 ),
               ],
             ),
           ),
+        ),
+      ),
+    );
+  }
+}
 
-          // Tab pills
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 18),
-            child: Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: List.generate(3, (i) {
-                final sel = _tab == i;
-                return GestureDetector(
-                  onTap: () => setState(() => _tab = i),
-                  child: AnimatedContainer(
-                    duration: const Duration(milliseconds: 200),
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-                    decoration: BoxDecoration(
-                      color: sel
-                          ? _tabAccents[i].withValues(alpha: 0.2)
-                          : colors.onSurface.withValues(alpha: 0.05),
-                      borderRadius: BorderRadius.circular(20),
-                      border: Border.all(
-                        color: sel ? _tabAccents[i].withValues(alpha: 0.5) : Colors.transparent,
-                      ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
+class _PhaseScienceLink extends StatelessWidget {
+  final PhaseInfo phaseInfo;
+  final int dayOfCycle;
+  final dynamic todayLog;
+  final PhaseColors colors;
+  final bool isCalibrating;
+  const _PhaseScienceLink({
+    required this.phaseInfo,
+    required this.dayOfCycle,
+    this.todayLog,
+    required this.colors,
+    this.isCalibrating = false,
+  });
+
+  String _dailyLearnReason() {
+    if (isCalibrating) {
+      return 'Why Luna waits before calling later phases';
+    }
+    if (todayLog?.cramps != null && todayLog.cramps.index > 0 ||
+        (todayLog?.symptoms is List &&
+            (todayLog.symptoms as List)
+                .any((s) => s.toString().toLowerCase().contains('cramp')))) {
+      return 'Why cramps peak early and warmth eases them';
+    }
+    if (todayLog?.sleepQuality?.name == 'poor') {
+      return 'Why body temperature shifts can lighten sleep';
+    }
+    if (todayLog?.symptoms is List &&
+        (todayLog.symptoms as List)
+            .any((s) => s.toString().toLowerCase().contains('headache'))) {
+      return 'How hormone drops affect cycle headaches';
+    }
+    switch (phaseInfo.phase) {
+      case CyclePhase.menstrual:
+        return dayOfCycle > 0
+            ? 'Why Day $dayOfCycle energy often drops physically'
+            : 'What happens in your body during bleeding';
+      case CyclePhase.follicular:
+        return 'Why mental clarity often lifts after bleeding';
+      case CyclePhase.ovulatory:
+        return 'What estrogen and LH actually shift mid-cycle';
+      case CyclePhase.earlyLuteal:
+        return 'Why warmth and slower digestion follow ovulation';
+      case CyclePhase.lateLuteal:
+        return 'Why emotional sensitivity sharpens pre-bleed';
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: () => context.push('/knowledge'),
+        borderRadius: BorderRadius.circular(18),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+          decoration: LunaTokens.cardSurface(
+            colors,
+            borderColor: colors.accent.withValues(alpha: 0.12),
+            radius: 18,
+          ).copyWith(
+            color: colors.surface.withValues(alpha: 0.45),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(11),
+                  color: colors.accent.withValues(alpha: 0.1),
+                  border: Border.all(color: colors.accent.withValues(alpha: 0.2)),
+                ),
+                child: Icon(
+                  Icons.science_outlined,
+                  size: 16,
+                  color: colors.accent,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
                       children: [
-                        Text(_tabEmojis[i], style: const TextStyle(fontSize: 12)),
-                        const SizedBox(width: 5),
-                        Text(
-                          _tabs[i],
-                          style: GoogleFonts.dmSans(
-                            fontSize: 12,
-                            fontWeight: sel ? FontWeight.w700 : FontWeight.w500,
-                            color: sel ? _tabAccents[i] : colors.onSurface.withValues(alpha: 0.5),
+                        Expanded(
+                          child: Text(
+                            isCalibrating
+                                ? 'Today in Learn · Calibrating'
+                                : 'Body science · ${phaseInfo.name}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: LunaTypography.label(
+                              colors.onSurface.withValues(alpha: 0.88),
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                            ),
                           ),
                         ),
                       ],
                     ),
-                  ),
-                );
-              }),
-            ),
-          ),
-
-          const SizedBox(height: 14),
-
-          // Items list: quick skim style
-          AnimatedSwitcher(
-            duration: const Duration(milliseconds: 200),
-            child: Padding(
-              key: ValueKey(_tab),
-              padding: const EdgeInsets.fromLTRB(18, 0, 18, 18),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  ..._items.map((item) {
-                    final short = _shortItem(item);
-                    return Padding(
-                      padding: const EdgeInsets.only(bottom: 9),
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.center,
-                        children: [
-                          Container(
-                            width: 6,
-                            height: 6,
-                            margin: const EdgeInsets.only(right: 12),
-                            decoration: BoxDecoration(
-                              color: accent.withValues(alpha: 0.7),
-                              shape: BoxShape.circle,
-                            ),
-                          ),
-                          Expanded(
-                            child: Text(
-                              short,
-                              style: GoogleFonts.dmSans(
-                                fontSize: 13,
-                                color: colors.onSurface.withValues(alpha: 0.78),
-                                height: 1.35,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    );
-                  }),
-                  if (_tab == 2) ...[
-                    const SizedBox(height: 6),
-                    GestureDetector(
-                      onTap: () => CycleNutritionSheet.show(context),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFF2B43A).withValues(alpha: 0.14),
-                          borderRadius: BorderRadius.circular(16),
-                          border: Border.all(
-                            color: const Color(0xFFF2B43A).withValues(alpha: 0.35),
-                          ),
-                        ),
-                        child: Row(
-                          children: [
-                            const Text('🍽️', style: TextStyle(fontSize: 16)),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                'Craving something else? Ask Luna →',
-                                style: GoogleFonts.dmSans(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w700,
-                                  color: const Color(0xFFF2B43A),
-                                ),
-                              ),
-                            ),
-                            Icon(
-                              Icons.arrow_forward_ios_rounded,
-                              size: 11,
-                              color: const Color(0xFFF2B43A).withValues(alpha: 0.8),
-                            ),
-                          ],
-                        ),
+                    const SizedBox(height: 2),
+                    Text(
+                      _dailyLearnReason(),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: LunaTypography.label(
+                        colors.onSurface.withValues(alpha: 0.56),
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w400,
                       ),
                     ),
                   ],
-                ],
+                ),
               ),
-            ),
+              const SizedBox(width: 8),
+              Icon(
+                Icons.arrow_forward_ios_rounded,
+                size: 12,
+                color: colors.onSurface.withValues(alpha: 0.4),
+              ),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }
-
-  String _getDayHint(PhaseInfo info) {
-    switch (info.phase) {
-      case CyclePhase.menstrual: return '1-5';
-      case CyclePhase.follicular: return '6-13';
-      case CyclePhase.ovulatory: return '14-16';
-      case CyclePhase.earlyLuteal: return '17-22';
-      case CyclePhase.lateLuteal: return '23-28';
-    }
-  }
 }
-
-

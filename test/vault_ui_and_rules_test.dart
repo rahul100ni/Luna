@@ -9,10 +9,10 @@ import 'package:go_router/go_router.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
-import 'package:luna_app/core/constants/phase_constants.dart';
 import 'package:luna_app/core/models/log_entry.dart';
 import 'package:luna_app/core/models/period_entry.dart';
 import 'package:luna_app/core/models/user_profile.dart';
+import 'package:luna_app/core/services/admin_auth_service.dart';
 import 'package:luna_app/core/services/admin_pin_service.dart';
 import 'package:luna_app/core/services/cloud_ground_truth_service.dart';
 import 'package:luna_app/core/services/google_auth_bridge.dart';
@@ -134,6 +134,7 @@ void main() {
     VaultMergePlanner.defaultRecoveryDirOverride = tempDir;
     VaultFileActions.exportDirOverride = tempDir;
     PortableBackupService.pbkdf2IterationsOverride = 1000;
+    AdminAuthService.resetForTest();
     AdminPinService.resetForTest(_MemoryPinStore());
     AdminPinService.iterationsOverride = 1000;
   });
@@ -144,6 +145,7 @@ void main() {
     GoogleAuthBridge.resetForTest();
     VaultFileActions.resetForTest();
     VaultMergePlanner.defaultRecoveryDirOverride = null;
+    AdminAuthService.resetForTest();
     AdminPinService.resetForTest();
     await StorageService.closeForTest();
     if (await tempDir.exists()) {
@@ -419,7 +421,7 @@ void main() {
   });
 
   testWidgets(
-      'Optional Admin PIN card sets 4-digit PIN; public VersionManager opens without PIN and 5-tap Admin unlock requires it',
+      'Public VersionManager opens without auth; 5-tap Admin unlock always requires central backend verification',
       (tester) async {
     await tester.binding.setSurfaceSize(const Size(360, 740));
     addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -437,68 +439,49 @@ void main() {
       );
     });
 
+    final client = MockClient((req) async {
+      if (req.url.path.endsWith('/versions')) {
+        return http.Response(jsonEncode({'versions': []}), 200);
+      }
+      if (req.url.path.endsWith('/admin/status')) {
+        return http.Response(jsonEncode({'configured': true, 'passwordVersion': 1}), 200);
+      }
+      if (req.url.path.endsWith('/admin/login')) {
+        final body = jsonDecode(req.body) as Map<String, dynamic>;
+        if (body['password'] == 'CentralPass!2026') {
+          return http.Response(
+            jsonEncode({
+              'adminToken': 'tok_vault_ui',
+              'expiresAt': DateTime.now().toUtc().add(const Duration(hours: 1)).toIso8601String(),
+              'passwordVersion': 1,
+            }),
+            200,
+          );
+        }
+        return http.Response(jsonEncode({'error': 'Invalid admin password'}), 401);
+      }
+      if (req.url.path.endsWith('/admin/telemetry')) {
+        return http.Response(jsonEncode({'events': {}}), 200);
+      }
+      if (req.url.path.endsWith('/admin/config/ai')) {
+        return http.Response(jsonEncode({'hasApiKey': false, 'maskedKey': ''}), 200);
+      }
+      return http.Response('null', 404);
+    });
+
+    AdminAuthService.gatewayBaseUrlOverride = 'https://admin.example.test';
+    AdminAuthService.clientOverride = client;
+
     await http.runWithClient(() async {
-      await tester.pumpWidget(
-        ProviderScope(
-          child: MaterialApp(
-            home: VersionManagerScreen(
-              colors: PhaseConstants.neutralColors,
-              onClose: () {},
-            ),
-          ),
-        ),
-      );
-      await _settleRealAsync(tester);
-
-      // Unlock Admin Mode inside VersionManagerScreen via 5 taps on 'Luna Updates'
-      final headerFinder = find.text('Luna Updates');
-      expect(headerFinder, findsOneWidget);
-      for (var i = 0; i < 5; i++) {
-        await tester.tap(headerFinder);
-        await tester.pump(const Duration(milliseconds: 40));
-      }
-      await _settleRealAsync(tester, steps: 6);
-
-      await tester.scrollUntilVisible(
-        find.text('Set 4/6-Digit PIN'),
-        200,
-        scrollable: find.byType(Scrollable).first,
-      );
-      await tester.pump(const Duration(milliseconds: 200));
-      expect(find.text('Set 4/6-Digit PIN'), findsOneWidget);
-      await tester.tap(find.text('Set 4/6-Digit PIN'));
-      await _settleRealAsync(tester, steps: 4);
-
-      for (final digit in ['1', '2', '3', '4']) {
-        await tester.tap(find.text(digit));
-        await _settleRealAsync(tester, steps: 2);
-      }
-      await _settleRealAsync(tester, steps: 4);
-
-      expect(find.text('Confirm PIN'), findsOneWidget);
-      for (final digit in ['1', '2', '3', '4']) {
-        await tester.tap(find.text(digit));
-        await _settleRealAsync(tester, steps: 2);
-      }
-      await _settleRealAsync(tester, steps: 6);
-      late bool enabledAfterSet;
-      await tester.runAsync(() async {
-        enabledAfterSet = await AdminPinService.isEnabled();
-      });
-      expect(enabledAfterSet, isTrue);
-
-      await tester.pumpWidget(const SizedBox.shrink());
-      await _settleRealAsync(tester, steps: 2);
-
       await tester.pumpWidget(wrapWithRouter(const SettingsScreen()));
       await _settleRealAsync(tester);
 
       await tester.scrollUntilVisible(
-        find.text('Luna v1.1.28'),
+        find.text('Luna v1.2.24'),
         250,
         scrollable: find.byType(Scrollable).first,
       );
-      final footer = find.text('Luna v1.1.28');
+      final footer = find.text('Luna v1.2.24');
       await tester.ensureVisible(footer);
       await tester.pump();
       for (var i = 0; i < 5; i++) {
@@ -507,12 +490,12 @@ void main() {
       }
       await _settleRealAsync(tester, steps: 6);
 
-      // Opening VersionManagerScreen from Settings requires NO PIN for public users.
+      // Opening VersionManagerScreen from Settings requires NO Admin auth for public users.
       expect(find.byType(VersionManagerScreen), findsOneWidget);
-      expect(find.text('Admin Access'), findsNothing);
+      expect(find.text('Central Admin Access'), findsNothing);
       expect(find.text('ADMIN'), findsNothing);
 
-      // Hidden 5-tap Admin unlock inside VersionManagerScreen requires the PIN.
+      // Hidden 5-tap Admin unlock inside VersionManagerScreen requires the central password.
       final titleFinder = find.text('Luna Updates');
       for (var i = 0; i < 5; i++) {
         await tester.tap(titleFinder);
@@ -520,31 +503,58 @@ void main() {
       }
       await _settleRealAsync(tester, steps: 6);
 
-      expect(find.text('Admin Access'), findsOneWidget);
+      expect(find.text('Central Admin Access'), findsOneWidget);
 
-      for (final digit in ['9', '9', '9', '9']) {
-        await tester.tap(
-          find.descendant(of: find.byType(Dialog), matching: find.text(digit)),
-        );
-        await _settleRealAsync(tester, steps: 2);
-      }
+      await tester.enterText(
+        find.byKey(const ValueKey('central-admin-password-field')),
+        'wrong-pass',
+      );
+      await tester.pump();
+      await tester.tap(find.text('Unlock Admin'));
       await _settleRealAsync(tester, steps: 4);
-      expect(find.textContaining('Incorrect PIN'), findsOneWidget);
+      expect(find.textContaining('Invalid admin password'), findsOneWidget);
       expect(find.text('ADMIN'), findsNothing);
 
-      for (final digit in ['1', '2', '3', '4']) {
-        await tester.tap(
-          find.descendant(of: find.byType(Dialog), matching: find.text(digit)),
-        );
-        await _settleRealAsync(tester, steps: 2);
-      }
-      await _settleRealAsync(tester, steps: 8);
-      expect(find.text('Admin Access'), findsNothing);
+      await tester.enterText(
+        find.byKey(const ValueKey('central-admin-password-field')),
+        'CentralPass!2026',
+      );
+      await tester.pump();
+      await tester.tap(find.text('Unlock Admin'));
+      await _settleRealAsync(tester, steps: 6);
+      expect(find.text('Central Admin Access'), findsNothing);
       expect(find.text('ADMIN'), findsOneWidget);
-    }, () => MockClient((_) async => http.Response('null', 404)));
+    }, () => client);
   });
 
-  test('Firebase RTDB Spark Security Rules isolate v2 vaults and block root enumeration',
+  test('Staged hardened database.admin.rules.json matches final rules & preserves DeepSeek read', () {
+    final raw = File('database.admin.rules.json').readAsStringSync();
+    final decoded = jsonDecode(raw) as Map<String, dynamic>;
+    final luna = (decoded['rules'] as Map<String, dynamic>)['luna'] as Map<String, dynamic>;
+
+    expect((luna['versions'] as Map<String, dynamic>)['.read'], isTrue);
+    expect((luna['versions'] as Map<String, dynamic>)['.write'], isFalse);
+
+    final events = ((luna['telemetry'] as Map<String, dynamic>)['events'] as Map<String, dynamic>);
+    expect(events['.read'], isFalse);
+    expect(
+      (events[r'$eventId'] as Map<String, dynamic>)['.write'],
+      contains("['tokens', 'timestamp']"),
+    );
+
+    final config = luna['config'] as Map<String, dynamic>;
+    expect(config['.read'], isFalse);
+    expect(config['.write'], isFalse);
+    final apiKey = config['apiKey'] as Map<String, dynamic>;
+    expect(apiKey['.read'], isTrue);
+    expect(apiKey['.write'], isFalse);
+
+    final adminInternal = luna['admin_internal'] as Map<String, dynamic>;
+    expect(adminInternal['.read'], isFalse);
+    expect(adminInternal['.write'], isFalse);
+  });
+
+  test('Firebase RTDB Spark Security Rules isolate v2 vaults, block root enumeration, and deny unauthorized admin writes',
       () {
     final raw = File('database.rules.json').readAsStringSync();
     final decoded = jsonDecode(raw) as Map<String, dynamic>;
@@ -584,7 +594,7 @@ void main() {
 
     final versions = luna['versions'] as Map<String, dynamic>;
     expect(versions['.read'], isTrue);
-    expect(versions['.write'], isTrue);
+    expect(versions['.write'], isFalse);
     final versionValidate =
         (versions[r'$versionId'] as Map<String, dynamic>)['.validate'] as String;
     expect(versionValidate, contains("hasChild('version')"));
@@ -596,13 +606,22 @@ void main() {
           as Map<String, dynamic>)['.read'],
       isTrue,
     );
+    expect(
+      ((luna['config'] as Map<String, dynamic>)['apiKey']
+          as Map<String, dynamic>)['.write'],
+      isFalse,
+    );
 
     final events = (luna['telemetry'] as Map<String, dynamic>)['events']
         as Map<String, dynamic>;
-    expect(events['.read'], isTrue);
+    expect(events['.read'], isFalse);
     expect(
       (events[r'$eventId'] as Map<String, dynamic>)['.write'],
       contains("['tokens', 'timestamp']"),
     );
+
+    final adminInternal = luna['admin_internal'] as Map<String, dynamic>;
+    expect(adminInternal['.read'], isFalse);
+    expect(adminInternal['.write'], isFalse);
   });
 }

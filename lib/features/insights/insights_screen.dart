@@ -1,8 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:flutter_animate/flutter_animate.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:go_router/go_router.dart';
+import 'package:intl/intl.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../core/constants/phase_constants.dart';
@@ -13,7 +13,9 @@ import '../../core/providers/cycle_provider.dart';
 import '../../core/providers/theme_provider.dart';
 import '../../core/services/cycle_engine.dart';
 import '../../core/services/pattern_analysis_service.dart';
+import '../../core/theme/luna_tokens.dart';
 import '../../shared/widgets/bottom_nav.dart';
+import '../../shared/widgets/luna_dialogs.dart';
 
 String _monthName(int m) {
   const months = [
@@ -24,11 +26,25 @@ String _monthName(int m) {
   return '';
 }
 
-class InsightsScreen extends ConsumerWidget {
+class InsightsScreen extends ConsumerStatefulWidget {
   const InsightsScreen({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<InsightsScreen> createState() => _InsightsScreenState();
+}
+
+class _InsightsScreenState extends ConsumerState<InsightsScreen> {
+  late final ScrollController _scrollController =
+      LunaScrollMemory.attachController('insights_scroll', context: context);
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final colors = ref.watch(phaseColorsProvider);
     final logs = ref.watch(logEntriesProvider);
     final profile = ref.watch(profileProvider);
@@ -36,6 +52,9 @@ class InsightsScreen extends ConsumerWidget {
     final todayEntry = ref.watch(todayLogProvider);
     final currentPhase = ref.watch(currentPhaseProvider);
     final patternProfile = ref.watch(patternProfileProvider);
+    final gutter = LunaTokens.pageGutter(context);
+    final navClearance = LunaTokens.navBottomClearance(context);
+    final topInset = MediaQuery.paddingOf(context).top;
 
     return BackButtonListener(
       onBackButtonPressed: () async {
@@ -89,11 +108,12 @@ class InsightsScreen extends ConsumerWidget {
           SafeArea(
             bottom: false,
             child: ListView(
+              controller: _scrollController,
               padding: EdgeInsets.fromLTRB(
-                20,
-                16,
-                20,
-                130 + MediaQuery.paddingOf(context).bottom,
+                gutter,
+                14,
+                gutter,
+                navClearance,
               ),
               children: [
                 // Top App Bar / Header
@@ -123,9 +143,10 @@ class InsightsScreen extends ConsumerWidget {
                 ),
                 const SizedBox(height: 16),
 
-                // 3. Phase Hormone Intelligence (Metabolism, Sleep, & Training)
+                // 3. What Your Check-ins Actually Show (real records & explicit timeframes)
                 _PhaseIntelligenceSection(
                   colors: colors,
+                  logs: logs,
                   currentPhase: currentPhase,
                   cycleState: cycleState,
                 ),
@@ -177,6 +198,30 @@ class InsightsScreen extends ConsumerWidget {
             ),
           ),
 
+          if (topInset > 0)
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              height: topInset + 20,
+              child: IgnorePointer(
+                child: Container(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      stops: const [0.0, 0.72, 1.0],
+                      colors: [
+                        colors.background,
+                        colors.background.withValues(alpha: 0.72),
+                        Colors.transparent,
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+
           // Floating Navigation Bar
           const Positioned(
             bottom: 0,
@@ -213,96 +258,110 @@ class _InsightsHeader extends ConsumerWidget {
     final isCycleUnknown = ref.watch(isCycleLengthUnknownProvider);
     final hasCycleStarted =
         ref.watch(hasCycleAnchorProvider) && cycleState != null && cycleState!.dayOfCycle > 0;
+    final compactW = LunaTokens.isCompactWidth(context);
+    final largeText = LunaTokens.isLargeText(context);
 
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-      crossAxisAlignment: CrossAxisAlignment.center,
-      children: [
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                'Cycle Insights',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: GoogleFonts.cormorantGaramond(
-                  fontSize: 30,
-                  fontWeight: FontWeight.w700,
-                  color: colors.onSurface,
-                  letterSpacing: -0.5,
-                ),
-              ),
-              const SizedBox(height: 3),
-              Row(
-                children: [
-                  Container(
-                    width: 7,
-                    height: 7,
-                    decoration: BoxDecoration(
-                      color: hasCycleStarted ? colors.accent : Colors.amberAccent,
-                      shape: BoxShape.circle,
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: Text(
-                      hasCycleStarted
-                          ? (cycleState!.isPhaseCalibrating
-                              ? 'Day ${cycleState!.dayOfCycle} · Calibrating'
-                              : isCycleUnknown
-                              ? '${phaseInfo.name} Phase · Day ${cycleState!.dayOfCycle} · Calibrating'
-                              : '${phaseInfo.name} Phase · Day ${cycleState!.dayOfCycle} of ${profile?.averageCycleLength ?? 28}')
-                          : (isCycleUnknown
-                              ? 'No cycle logged · Learning rhythm'
-                              : 'No cycle logged · ${profile?.averageCycleLength ?? 28}-day baseline'),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: GoogleFonts.dmSans(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w500,
-                        color: colors.onSurface.withValues(alpha: 0.55),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ],
+    final statusCopy = hasCycleStarted
+        ? (cycleState!.isPhaseCalibrating
+            ? 'Day ${cycleState!.dayOfCycle} · Calibrating'
+            : isCycleUnknown
+                ? '${phaseInfo.name} Phase · Day ${cycleState!.dayOfCycle} · Calibrating'
+                : '${phaseInfo.name} Phase · Day ${cycleState!.dayOfCycle} of ${profile?.averageCycleLength ?? 28}')
+        : (isCycleUnknown
+            ? 'No cycle logged · Learning rhythm'
+            : 'No cycle logged · ${profile?.averageCycleLength ?? 28}-day baseline');
+
+    final logBtn = InkWell(
+      onTap: () => context.push('/log'),
+      borderRadius: BorderRadius.circular(LunaTokens.radiusPill),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 7.5),
+        decoration: BoxDecoration(
+          color: colors.primary.withValues(alpha: 0.16),
+          borderRadius: BorderRadius.circular(LunaTokens.radiusPill),
+          border: Border.all(
+            color: colors.primary.withValues(alpha: 0.34),
+            width: 1,
           ),
         ),
-        const SizedBox(width: 8),
-        InkWell(
-          onTap: () => context.push('/log'),
-          borderRadius: BorderRadius.circular(20),
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-            decoration: BoxDecoration(
-              color: colors.primary.withValues(alpha: 0.16),
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(
-                color: colors.primary.withValues(alpha: 0.35),
-                width: 1,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.edit_note_rounded, size: 15.5, color: colors.accent),
+            const SizedBox(width: 5),
+            Text(
+              'Log Day',
+              style: LunaTypography.label(
+                colors.accent,
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
               ),
             ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(Icons.edit_note_rounded, size: 16, color: colors.accent),
-                const SizedBox(width: 5),
-                Text(
-                  'Log Day',
-                  style: GoogleFonts.dmSans(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                    color: colors.accent,
-                  ),
-                ),
-              ],
+          ],
+        ),
+      ),
+    );
+
+    final statusRow = Row(
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        Container(
+          width: 7,
+          height: 7,
+          decoration: BoxDecoration(
+            color: hasCycleStarted
+                ? colors.accent
+                : colors.onSurface.withValues(alpha: 0.45),
+            shape: BoxShape.circle,
+          ),
+        ),
+        const SizedBox(width: 6),
+        Expanded(
+          child: Text(
+            statusCopy,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: LunaTypography.label(
+              colors.onSurface.withValues(alpha: 0.58),
+              fontSize: 12,
+              fontWeight: FontWeight.w500,
+              height: 1.3,
             ),
           ),
         ),
       ],
-    ).animate().fadeIn(duration: 400.ms);
+    );
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            Expanded(
+              child: Text(
+                'Cycle Insights',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: LunaTypography.displaySerif(
+                  colors.onSurface,
+                  fontSize: (compactW || largeText) ? 25 : 29,
+                  height: 1.06,
+                ),
+              ),
+            ),
+            const SizedBox(width: 10),
+            logBtn,
+          ],
+        ),
+        const SizedBox(height: 5),
+        statusRow,
+      ],
+    ).lunaEntrance(
+      context,
+      play: LunaMotion.claimFirstEntrance(context, 'insights'),
+    );
   }
 }
 
@@ -331,98 +390,123 @@ class _CycleBlueprintCard extends ConsumerWidget {
       builder: (ctx) => Container(
         decoration: BoxDecoration(
           color: colors.surface,
-          borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(LunaTokens.radiusHero)),
           border: Border.all(color: colors.onSurface.withValues(alpha: 0.08)),
         ),
-        padding: const EdgeInsets.fromLTRB(24, 20, 24, 32),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Center(
-              child: Container(
-                width: 40,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: colors.onSurface.withValues(alpha: 0.2),
-                  borderRadius: BorderRadius.circular(2),
-                ),
-              ),
-            ),
-            const SizedBox(height: 20),
-            Row(
+        child: SafeArea(
+          top: false,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(22, 16, 22, 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(info.emoji, style: const TextStyle(fontSize: 32)),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        '${info.name} Phase',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: GoogleFonts.cormorantGaramond(
-                          fontSize: 24,
-                          fontWeight: FontWeight.w700,
-                          color: colors.onSurface,
-                        ),
-                      ),
-                      Text(
-                        info.tagline,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: GoogleFonts.dmSans(
-                          fontSize: 12,
-                          color: colors.accent,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ],
+                Center(
+                  child: Container(
+                    width: 40,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: colors.onSurface.withValues(alpha: 0.2),
+                      borderRadius: BorderRadius.circular(2),
+                    ),
                   ),
+                ),
+                const SizedBox(height: 18),
+                Row(
+                  children: [
+                    Container(
+                      width: 40,
+                      height: 40,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: info.colors.primary.withValues(alpha: 0.18),
+                        border: Border.all(color: info.colors.accent.withValues(alpha: 0.4)),
+                      ),
+                      child: Center(
+                        child: Container(
+                          width: 12,
+                          height: 12,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: info.colors.accent,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '${info.name} Phase',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: LunaTypography.displaySerif(
+                              colors.onSurface,
+                              fontSize: 24,
+                              height: 1.08,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            info.tagline,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: LunaTypography.label(
+                              colors.accent,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                Text(
+                  info.scienceBody,
+                  style: LunaTypography.body(
+                    colors.onSurface.withValues(alpha: 0.82),
+                    fontSize: 13,
+                    height: 1.55,
+                  ),
+                ),
+                const SizedBox(height: 18),
+                Text(
+                  'Optimal Nutrition Focus',
+                  style: LunaTypography.label(
+                    colors.onSurface,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: info.eatThis.take(3).map((e) {
+                    return Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                      decoration: BoxDecoration(
+                        color: colors.primary.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Text(
+                        e,
+                        style: LunaTypography.body(
+                          colors.onSurface.withValues(alpha: 0.85),
+                          fontSize: 11.5,
+                          height: 1.35,
+                        ),
+                      ),
+                    );
+                  }).toList(),
                 ),
               ],
             ),
-            const SizedBox(height: 16),
-            Text(
-              info.scienceBody,
-              style: GoogleFonts.dmSans(
-                fontSize: 13,
-                color: colors.onSurface.withValues(alpha: 0.8),
-                height: 1.55,
-              ),
-            ),
-            const SizedBox(height: 18),
-            Text(
-              'Optimal Nutrition Focus:',
-              style: GoogleFonts.dmSans(
-                fontSize: 12,
-                fontWeight: FontWeight.w700,
-                color: colors.onSurface,
-              ),
-            ),
-            const SizedBox(height: 6),
-            Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              children: info.eatThis.take(3).map((e) {
-                return Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                  decoration: BoxDecoration(
-                    color: colors.primary.withValues(alpha: 0.12),
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: Text(
-                    e,
-                    style: GoogleFonts.dmSans(
-                      fontSize: 11,
-                      color: colors.onSurface.withValues(alpha: 0.85),
-                    ),
-                  ),
-                );
-              }).toList(),
-            ),
-          ],
+          ),
         ),
       ),
     );
@@ -484,87 +568,124 @@ class _CycleBlueprintCard extends ConsumerWidget {
         ranges[CyclePhase.lateLuteal]?.$1 ??
         cycleLen;
 
+    final cardPad = LunaTokens.cardPadding(context);
+    final compactW = LunaTokens.isCompactWidth(context);
+    final largeText = LunaTokens.isLargeText(context);
+
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: colors.surface.withValues(alpha: 0.7),
-        borderRadius: BorderRadius.circular(24),
-        border: Border.all(color: colors.onSurface.withValues(alpha: 0.06)),
-      ),
+      padding: EdgeInsets.all(cardPad),
+      decoration: LunaTokens.cardSurface(colors, borderColor: colors.onSurface.withValues(alpha: 0.06)),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              Expanded(
-                child: Text(
-                  'Cycle Architecture',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: GoogleFonts.cormorantGaramond(
-                    fontSize: 20,
-                    fontWeight: FontWeight.w700,
-                    color: colors.onSurface,
-                  ),
-                ),
+              Text(
+                'Cycle Architecture',
+                style: LunaTypography.cardTitle(colors.onSurface, fontSize: 20),
               ),
-              const SizedBox(width: 8),
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
                 decoration: BoxDecoration(
                   color: colors.accent.withValues(alpha: 0.14),
-                  borderRadius: BorderRadius.circular(12),
+                  borderRadius: BorderRadius.circular(LunaTokens.radiusPill),
                 ),
                 child: Text(
                   hasCycle
                       ? (isUnknown ? 'Day $dayNum · Learning' : 'Day $dayNum of $cycleLen')
                       : 'Waiting to Learn',
-                  style: GoogleFonts.dmSans(
+                  style: LunaTypography.label(
+                    colors.accent,
                     fontSize: 11,
                     fontWeight: FontWeight.w700,
-                    color: colors.accent,
-                  ),
+                  ).copyWith(fontFeatures: LunaTypography.liningDigits),
                 ),
               ),
             ],
           ),
           const SizedBox(height: 16),
 
-          // 3 Metric Pills
-          Row(
-            children: [
-              _MetricTile(
-                title: 'Cycle Length',
-                value: isUnknown
-                    ? (hasCycle ? 'Calibrating' : 'Not set')
-                    : '$cycleLen days',
-                subtitle: isUnknown
-                    ? (hasCycle ? 'Learning rhythm' : 'Log to learn')
-                    : 'Typical rhythm',
-                colors: colors,
+          // 3 Metric Tiles: equal-height 3-column at standard widths, vertical stacked rows at compact/1.3x+
+          if (compactW || largeText)
+            Container(
+              decoration: BoxDecoration(
+                color: colors.onSurface.withValues(alpha: 0.035),
+                borderRadius: BorderRadius.circular(LunaTokens.radiusInset),
+                border: Border.all(color: colors.onSurface.withValues(alpha: 0.06)),
               ),
-              const SizedBox(width: 8),
-              _MetricTile(
-                title: 'Period Flow',
-                value: isPeriodUnknown
-                    ? (hasCycle ? 'Calibrating' : 'Not set')
-                    : '$periodLen days',
-                subtitle: isPeriodUnknown ? 'Observing flow' : 'Window length',
-                colors: colors,
+              child: Column(
+                children: [
+                  _MetricRowTile(
+                    title: 'Cycle Length',
+                    value: isUnknown
+                        ? (hasCycle ? 'Calibrating' : 'Not set')
+                        : '$cycleLen days',
+                    subtitle: isUnknown
+                        ? (hasCycle ? 'Learning rhythm' : 'Log to learn')
+                        : 'Typical rhythm',
+                    colors: colors,
+                  ),
+                  Divider(height: 1, thickness: 1, color: colors.onSurface.withValues(alpha: 0.06)),
+                  _MetricRowTile(
+                    title: 'Period Flow',
+                    value: isPeriodUnknown
+                        ? (hasCycle ? 'Calibrating' : 'Not set')
+                        : '$periodLen days',
+                    subtitle: isPeriodUnknown ? 'Observing flow' : 'Window length',
+                    colors: colors,
+                  ),
+                  Divider(height: 1, thickness: 1, color: colors.onSurface.withValues(alpha: 0.06)),
+                  _MetricRowTile(
+                    title: 'Next Cycle',
+                    value: nextPeriodText,
+                    subtitle: nextPeriodSub,
+                    colors: colors,
+                    onTap: hasCycle ? null : () => context.push('/log'),
+                  ),
+                ],
               ),
-              const SizedBox(width: 8),
-              _MetricTile(
-                title: 'Next Cycle',
-                value: nextPeriodText,
-                subtitle: nextPeriodSub,
-                colors: colors,
-                onTap: hasCycle ? null : () => context.push('/log'),
+            )
+          else
+            IntrinsicHeight(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _MetricTile(
+                    title: 'Cycle Length',
+                    value: isUnknown
+                        ? (hasCycle ? 'Calibrating' : 'Not set')
+                        : '$cycleLen days',
+                    subtitle: isUnknown
+                        ? (hasCycle ? 'Learning rhythm' : 'Log to learn')
+                        : 'Typical rhythm',
+                    colors: colors,
+                  ),
+                  const SizedBox(width: 8),
+                  _MetricTile(
+                    title: 'Period Flow',
+                    value: isPeriodUnknown
+                        ? (hasCycle ? 'Calibrating' : 'Not set')
+                        : '$periodLen days',
+                    subtitle: isPeriodUnknown ? 'Observing flow' : 'Window length',
+                    colors: colors,
+                  ),
+                  const SizedBox(width: 8),
+                  _MetricTile(
+                    title: 'Next Cycle',
+                    value: nextPeriodText,
+                    subtitle: nextPeriodSub,
+                    colors: colors,
+                    onTap: hasCycle ? null : () => context.push('/log'),
+                  ),
+                ],
               ),
-            ],
-          ),
-          const SizedBox(height: 20),
+            ),
+          const SizedBox(height: 18),
 
           if (showPhaseBlueprint) ...[
             // Horizontal Phase Segmented Bar
@@ -618,69 +739,71 @@ class _CycleBlueprintCard extends ConsumerWidget {
             Text(
               hasCycle
                   ? 'Luna is learning your rhythm before mapping phase durations. Tap any phase to explore the science:'
-                  : 'No phase guesses yet — log your period start date to map your cycle, or tap any phase below to read the science:',
-              style: GoogleFonts.dmSans(
-                fontSize: 11,
-                color: colors.onSurface.withValues(alpha: 0.56),
+                  : 'No phase guesses yet. Log your period start date to map your cycle, or tap any phase below to read the science:',
+              style: LunaTypography.body(
+                colors.onSurface.withValues(alpha: 0.58),
+                fontSize: 11.5,
                 height: 1.4,
               ),
             ),
           ],
           const SizedBox(height: 12),
 
-          // Interactive 4-Phase Chips (2x2 layout so full labels never truncate)
-          Column(
-            children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: _PhasePill(
-                      emoji: '🩸',
-                      label: 'Menstrual',
-                      range: fmtRange(CyclePhase.menstrual),
-                      color: const Color(0xFFE07070),
-                      onTap: () => _showPhaseDetails(context, CyclePhase.menstrual),
-                    ),
+          // Interactive 4-Phase Chips (IntrinsicHeight 2x2 grid with crisp phase dots)
+          IntrinsicHeight(
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Expanded(
+                  child: _PhasePill(
+                    label: 'Menstrual',
+                    range: fmtRange(CyclePhase.menstrual),
+                    color: const Color(0xFFE07070),
+                    colors: colors,
+                    onTap: () => _showPhaseDetails(context, CyclePhase.menstrual),
                   ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: _PhasePill(
-                      emoji: '🌱',
-                      label: 'Follicular',
-                      range: fmtRange(CyclePhase.follicular),
-                      color: const Color(0xFF4CAF87),
-                      onTap: () => _showPhaseDetails(context, CyclePhase.follicular),
-                    ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: _PhasePill(
+                    label: 'Follicular',
+                    range: fmtRange(CyclePhase.follicular),
+                    color: const Color(0xFF4CAF87),
+                    colors: colors,
+                    onTap: () => _showPhaseDetails(context, CyclePhase.follicular),
                   ),
-                ],
-              ),
-              const SizedBox(height: 6),
-              Row(
-                children: [
-                  Expanded(
-                    child: _PhasePill(
-                      emoji: '✨',
-                      label: 'Ovulation',
-                      range: fmtRange(CyclePhase.ovulatory),
-                      color: const Color(0xFFF2B43A),
-                      onTap: () => _showPhaseDetails(context, CyclePhase.ovulatory),
-                    ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
+          IntrinsicHeight(
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Expanded(
+                  child: _PhasePill(
+                    label: 'Ovulation',
+                    range: fmtRange(CyclePhase.ovulatory),
+                    color: const Color(0xFFF2B43A),
+                    colors: colors,
+                    onTap: () => _showPhaseDetails(context, CyclePhase.ovulatory),
                   ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: _PhasePill(
-                      emoji: '🌙',
-                      label: 'Luteal',
-                      range: !hasCycle
-                          ? 'Tap to read'
-                          : (isUnknown ? 'Calibrating' : '$lutealStart-$cycleLen d'),
-                      color: const Color(0xFF9B84D4),
-                      onTap: () => _showPhaseDetails(context, CyclePhase.lateLuteal),
-                    ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: _PhasePill(
+                    label: 'Luteal',
+                    range: !hasCycle
+                        ? 'Tap to read'
+                        : (isUnknown ? 'Calibrating' : '$lutealStart-$cycleLen d'),
+                    color: const Color(0xFF9B84D4),
+                    colors: colors,
+                    onTap: () => _showPhaseDetails(context, CyclePhase.lateLuteal),
                   ),
-                ],
-              ),
-            ],
+                ),
+              ],
+            ),
           ),
           if (drift != null) ...[
             const SizedBox(height: 14),
@@ -696,9 +819,9 @@ class _CycleBlueprintCard extends ConsumerWidget {
                   Expanded(
                     child: Text(
                       'Recent ${drift.cyclesAnalyzed} cycles averaged ${drift.suggestedBaseline}d vs your ${drift.currentBaseline}d setting.',
-                      style: GoogleFonts.dmSans(
+                      style: LunaTypography.body(
+                        colors.onSurface.withValues(alpha: 0.78),
                         fontSize: 11.5,
-                        color: colors.onSurface.withValues(alpha: 0.78),
                         height: 1.35,
                       ),
                     ),
@@ -716,10 +839,10 @@ class _CycleBlueprintCard extends ConsumerWidget {
                       ),
                       child: Text(
                         'Use ${drift.suggestedBaseline}d',
-                        style: GoogleFonts.dmSans(
+                        style: LunaTypography.label(
+                          colors.accent,
                           fontSize: 11,
                           fontWeight: FontWeight.w700,
-                          color: colors.accent,
                         ),
                       ),
                     ),
@@ -730,7 +853,101 @@ class _CycleBlueprintCard extends ConsumerWidget {
           ],
         ],
       ),
-    ).animate().fadeIn(duration: 400.ms).slideY(begin: 0.05);
+    ).lunaEntrance(
+      context,
+      play: LunaMotion.claimFirstEntrance(context, 'insights'),
+      slideY: 0.03,
+    );
+  }
+}
+
+class _MetricRowTile extends StatelessWidget {
+  final String title;
+  final String value;
+  final String subtitle;
+  final PhaseColors colors;
+  final VoidCallback? onTap;
+
+  const _MetricRowTile({
+    required this.title,
+    required this.value,
+    required this.subtitle,
+    required this.colors,
+    this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final isInteractive = onTap != null;
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        child: Row(
+          children: [
+            Expanded(
+              flex: 3,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: LunaTypography.label(
+                      colors.onSurface.withValues(alpha: 0.8),
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      height: 1.25,
+                    ),
+                  ),
+                  const SizedBox(height: 1),
+                  Text(
+                    subtitle,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: LunaTypography.label(
+                      colors.accent.withValues(alpha: isInteractive ? 0.95 : 0.72),
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w400,
+                      height: 1.25,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 10),
+            Flexible(
+              flex: 2,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  Flexible(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: Alignment.centerRight,
+                      child: Text(
+                        value,
+                        maxLines: 1,
+                        style: LunaTypography.cardTitle(
+                          isInteractive ? colors.accent : colors.onSurface,
+                          fontSize: 17,
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (isInteractive) ...[
+                    const SizedBox(width: 4),
+                    Icon(Icons.arrow_forward_rounded, size: 12, color: colors.accent),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }
 
@@ -757,7 +974,7 @@ class _MetricTile extends StatelessWidget {
         onTap: onTap,
         borderRadius: BorderRadius.circular(14),
         child: Container(
-          padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 10),
+          padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 10),
           decoration: BoxDecoration(
             color: isInteractive
                 ? colors.primary.withValues(alpha: 0.14)
@@ -766,57 +983,65 @@ class _MetricTile extends StatelessWidget {
             border: Border.all(
               color: isInteractive
                   ? colors.accent.withValues(alpha: 0.3)
-                  : colors.onSurface.withValues(alpha: 0.04),
+                  : colors.onSurface.withValues(alpha: 0.05),
             ),
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Expanded(
                     child: Text(
                       title,
-                      maxLines: 1,
+                      maxLines: 2,
                       overflow: TextOverflow.ellipsis,
-                      style: GoogleFonts.dmSans(
-                        fontSize: 10,
-                        color: colors.onSurface.withValues(alpha: 0.45),
-                        fontWeight: FontWeight.w500,
+                      style: LunaTypography.label(
+                        colors.onSurface.withValues(alpha: 0.56),
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                        height: 1.2,
                       ),
                     ),
                   ),
                   if (isInteractive) ...[
                     const SizedBox(width: 2),
-                    Icon(Icons.arrow_forward_rounded, size: 10, color: colors.accent),
+                    Icon(Icons.arrow_forward_rounded, size: 11, color: colors.accent),
                   ],
                 ],
               ),
-              const SizedBox(height: 4),
-              FittedBox(
-                fit: BoxFit.scaleDown,
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  value,
-                  maxLines: 1,
-                  style: GoogleFonts.cormorantGaramond(
-                    fontSize: 17,
-                    fontWeight: FontWeight.w700,
-                    color: isInteractive ? colors.accent : colors.onSurface,
+              const SizedBox(height: 6),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      value,
+                      maxLines: 1,
+                      style: LunaTypography.cardTitle(
+                        isInteractive ? colors.accent : colors.onSurface,
+                        fontSize: 17.5,
+                      ),
+                    ),
                   ),
-                ),
-              ),
-              const SizedBox(height: 2),
-              Text(
-                subtitle,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: GoogleFonts.dmSans(
-                  fontSize: 9,
-                  fontWeight: isInteractive ? FontWeight.w600 : FontWeight.w400,
-                  color: colors.accent.withValues(alpha: isInteractive ? 0.95 : 0.7),
-                ),
+                  const SizedBox(height: 2),
+                  Text(
+                    subtitle,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: LunaTypography.label(
+                      colors.accent.withValues(alpha: isInteractive ? 0.95 : 0.72),
+                      fontSize: 9.5,
+                      fontWeight: isInteractive ? FontWeight.w600 : FontWeight.w400,
+                      height: 1.2,
+                    ),
+                  ),
+                ],
               ),
             ],
           ),
@@ -827,55 +1052,76 @@ class _MetricTile extends StatelessWidget {
 }
 
 class _PhasePill extends StatelessWidget {
-  final String emoji;
   final String label;
   final String range;
   final Color color;
+  final PhaseColors colors;
   final VoidCallback onTap;
 
   const _PhasePill({
-    required this.emoji,
     required this.label,
     required this.range,
     required this.color,
+    required this.colors,
     required this.onTap,
   });
 
   @override
   Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(10),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
-        child: Column(
-          children: [
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(emoji, style: const TextStyle(fontSize: 12)),
-                const SizedBox(width: 5),
-                Flexible(
-                  child: Text(
-                    label,
-                    style: GoogleFonts.dmSans(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                      color: color,
-                    ),
-                  ),
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(13),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          decoration: BoxDecoration(
+            color: colors.onSurface.withValues(alpha: 0.035),
+            borderRadius: BorderRadius.circular(13),
+            border: Border.all(color: colors.onSurface.withValues(alpha: 0.06)),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Container(
+                width: 8,
+                height: 8,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: color,
                 ),
-              ],
-            ),
-            const SizedBox(height: 2),
-            Text(
-              range,
-              style: GoogleFonts.dmSans(
-                fontSize: 9.5,
-                color: Colors.white.withValues(alpha: 0.42),
               ),
-            ),
-          ],
+              const SizedBox(width: 7),
+              Flexible(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: LunaTypography.label(
+                        colors.onSurface.withValues(alpha: 0.9),
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    Text(
+                      range,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: LunaTypography.label(
+                        colors.onSurface.withValues(alpha: 0.48),
+                        fontSize: 10,
+                        fontWeight: FontWeight.w400,
+                      ).copyWith(fontFeatures: LunaTypography.liningDigits),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -939,68 +1185,48 @@ class _TodayPulseCard extends ConsumerWidget {
     MoodLevel? mood,
     int? energy,
   }) {
-    if (!hasCycle) {
-      if (energy != null && energy <= 2) {
-        return 'Nervous system reset: taking things slow today lets your body restore natural vitality.';
-      } else if (energy != null && energy >= 4) {
-        return 'Natural momentum: channel your high vitality into creative focus and activities that inspire you.';
-      }
-      return 'Mindful check-in: tuning into your body is the first step toward understanding your natural rhythms.';
+    if (mood == MoodLevel.struggling || mood == MoodLevel.low) {
+      return hasCycle
+          ? 'Noted for today: lower mood during your ${PhaseConstants.getPhaseInfo(phase).name.toLowerCase()} days is logged alongside your cycle context.'
+          : 'Noted for today: checking in on harder days helps map your real baseline over time.';
     }
-
-    if (phase == CyclePhase.menstrual) {
-      if (energy != null && energy <= 2) {
-        return 'Systemic reset: lowest estrogen and progesterone naturally lower energy output. Resting today directly eases cramping.';
-      }
-      return 'Restorative renewal: your body is clearing the uterine lining and resetting its endocrine balance.';
-    } else if (phase == CyclePhase.follicular) {
-      return 'Estrogen ascendance: rising estradiol enhances cognitive clarity, focus, and natural energy.';
-    } else if (phase == CyclePhase.ovulatory) {
-      return 'Peak radiance: peak estrogen and testosterone support stamina, verbal confidence, and vitality.';
-    } else {
-      if (mood == MoodLevel.struggling || mood == MoodLevel.low) {
-        return 'Nervous system sensitivity: shifting progesterone temporarily alters GABA activity. Your feelings are neurochemically valid.';
-      }
-      return 'Progesterone phase: digestion slows for steady nutrient absorption and body temperature stays gently elevated.';
+    if (energy != null && energy <= 2) {
+      return 'Low energy logged today · treating lighter pacing as normal gives you clearer data over time.';
     }
+    if (energy != null && energy >= 4) {
+      return 'Higher energy logged today · saved to compare against your rhythm across upcoming cycles.';
+    }
+    return 'Today\'s check-in is saved to your personal log.';
   }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final hasLogged = todayEntry != null && todayEntry!.hasBiomarkerData;
+    final cardPad = LunaTokens.cardPadding(context);
 
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: colors.surface.withValues(alpha: 0.7),
-        borderRadius: BorderRadius.circular(24),
-        border: Border.all(
-          color: hasLogged
-              ? colors.accent.withValues(alpha: 0.25)
-              : colors.onSurface.withValues(alpha: 0.06),
-        ),
+      padding: EdgeInsets.all(cardPad),
+      decoration: LunaTokens.cardSurface(
+        colors,
+        borderColor: hasLogged
+            ? colors.accent.withValues(alpha: 0.25)
+            : colors.onSurface.withValues(alpha: 0.06),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           // Header row with status badge and unlog button
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              Expanded(
-                child: Text(
-                  'Daily Check-in',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: GoogleFonts.cormorantGaramond(
-                    fontSize: 20,
-                    fontWeight: FontWeight.w700,
-                    color: colors.onSurface,
-                  ),
-                ),
+              Text(
+                'Daily Check-in',
+                style: LunaTypography.cardTitle(colors.onSurface, fontSize: 20),
               ),
-              const SizedBox(width: 8),
               if (hasLogged)
                 Row(
                   mainAxisSize: MainAxisSize.min,
@@ -1023,10 +1249,10 @@ class _TodayPulseCard extends ConsumerWidget {
                           const SizedBox(width: 4),
                           Text(
                             'Logged',
-                            style: GoogleFonts.dmSans(
-                              fontSize: 10,
+                            style: LunaTypography.label(
+                              colors.accent,
+                              fontSize: 10.5,
                               fontWeight: FontWeight.w700,
-                              color: colors.accent,
                             ),
                           ),
                         ],
@@ -1042,8 +1268,8 @@ class _TodayPulseCard extends ConsumerWidget {
                           ScaffoldMessenger.of(context).showSnackBar(
                             SnackBar(
                               content:
-                                  const Text("Today's check-in unlogged 🌸"),
-                              backgroundColor: const Color(0xFF2A1F3D),
+                                  const Text("Today's check-in unlogged"),
+                              backgroundColor: colors.surface,
                               behavior: SnackBarBehavior.floating,
                               shape: RoundedRectangleBorder(
                                   borderRadius: BorderRadius.circular(12)),
@@ -1054,7 +1280,7 @@ class _TodayPulseCard extends ConsumerWidget {
                       },
                       borderRadius: BorderRadius.circular(12),
                       child: Container(
-                        padding: const EdgeInsets.all(4),
+                        padding: const EdgeInsets.all(5),
                         decoration: BoxDecoration(
                           color: colors.onSurface.withValues(alpha: 0.08),
                           shape: BoxShape.circle,
@@ -1062,7 +1288,7 @@ class _TodayPulseCard extends ConsumerWidget {
                         child: Icon(
                           Icons.close_rounded,
                           size: 13,
-                          color: colors.onSurface.withValues(alpha: 0.5),
+                          color: colors.onSurface.withValues(alpha: 0.55),
                         ),
                       ),
                     ),
@@ -1073,24 +1299,24 @@ class _TodayPulseCard extends ConsumerWidget {
                   padding:
                       const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                   decoration: BoxDecoration(
-                    color: Colors.amber.withValues(alpha: 0.12),
+                    color: colors.onSurface.withValues(alpha: 0.06),
                     borderRadius: BorderRadius.circular(12),
                   ),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      const Icon(
+                      Icon(
                         Icons.radio_button_unchecked_rounded,
                         size: 11,
-                        color: Colors.amberAccent,
+                        color: colors.onSurface.withValues(alpha: 0.62),
                       ),
-                      const SizedBox(width: 4),
+                      const SizedBox(width: 5),
                       Text(
                         'Awaiting check-in',
-                        style: GoogleFonts.dmSans(
-                          fontSize: 10,
-                          fontWeight: FontWeight.w700,
-                          color: Colors.amberAccent,
+                        style: LunaTypography.label(
+                          colors.onSurface.withValues(alpha: 0.68),
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w600,
                         ),
                       ),
                     ],
@@ -1104,79 +1330,93 @@ class _TodayPulseCard extends ConsumerWidget {
             hasLogged
                 ? 'Tap your selected mood again to unlog, or switch anytime:'
                 : 'How are you feeling today?',
-            style: GoogleFonts.dmSans(
+            style: LunaTypography.body(
+              colors.onSurface.withValues(alpha: 0.58),
               fontSize: 12.5,
-              color: colors.onSurface.withValues(alpha: 0.55),
             ),
           ),
           const SizedBox(height: 14),
 
-          // 6 Mood Emoji Selector (ALWAYS visible and interactive, circular style)
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: MoodLevel.values.map((m) {
-              final isSelected = hasLogged && todayEntry!.mood == m;
-              return InkWell(
-                onTap: () => _recordQuickMood(context, ref, m),
-                borderRadius: BorderRadius.circular(24),
-                child: AnimatedContainer(
-                  duration: const Duration(milliseconds: 200),
-                  width: isSelected ? 48 : 44,
-                  height: isSelected ? 48 : 44,
-                  decoration: BoxDecoration(
-                    color: isSelected
-                        ? colors.primary.withValues(alpha: 0.28)
-                        : colors.onSurface.withValues(alpha: 0.04),
-                    shape: BoxShape.circle,
-                    border: Border.all(
-                      color: isSelected
-                          ? colors.accent
-                          : colors.onSurface.withValues(alpha: 0.08),
-                      width: isSelected ? 1.8 : 1,
+          // 6 Mood Emoji Selector (fluid width via LayoutBuilder, constant geometry on selection)
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final count = MoodLevel.values.length;
+              final rawSize = ((constraints.maxWidth - 20) / count).floorToDouble();
+              final baseSize = rawSize.clamp(34.0, 44.0);
+              return Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: MoodLevel.values.map((m) {
+                  final isSelected = hasLogged && todayEntry!.mood == m;
+                  return Semantics(
+                    button: true,
+                    selected: isSelected,
+                    label: '${m.label} mood',
+                    child: InkWell(
+                      onTap: () => _recordQuickMood(context, ref, m),
+                      borderRadius: BorderRadius.circular(24),
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 200),
+                        width: baseSize,
+                        height: baseSize,
+                        decoration: BoxDecoration(
+                          color: isSelected
+                              ? colors.primary.withValues(alpha: 0.28)
+                              : colors.onSurface.withValues(alpha: 0.04),
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: isSelected
+                                ? colors.accent
+                                : colors.onSurface.withValues(alpha: 0.08),
+                            width: 1.4,
+                          ),
+                          boxShadow: isSelected
+                              ? [
+                                  BoxShadow(
+                                    color: colors.accent.withValues(alpha: 0.24),
+                                    blurRadius: 10,
+                                    spreadRadius: 1,
+                                  )
+                                ]
+                              : null,
+                        ),
+                        child: Center(
+                          child: Text(
+                            m.emoji,
+                            style: TextStyle(fontSize: baseSize < 40 ? 18 : 20),
+                          ),
+                        ),
+                      ),
                     ),
-                    boxShadow: isSelected
-                        ? [
-                            BoxShadow(
-                              color: colors.accent.withValues(alpha: 0.24),
-                              blurRadius: 10,
-                              spreadRadius: 1,
-                            )
-                          ]
-                        : null,
-                  ),
-                  child: Center(
-                    child: Text(
-                      m.emoji,
-                      style: TextStyle(fontSize: isSelected ? 24 : 21),
-                    ),
-                  ),
-                ),
+                  );
+                }).toList(),
               );
-            }).toList(),
+            },
           ),
 
           if (hasLogged) ...[
             const SizedBox(height: 14),
-            Row(
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 Text(
                   todayEntry!.mood?.label ?? 'Check-in Recorded',
-                  style: GoogleFonts.dmSans(
+                  style: LunaTypography.label(
+                    colors.accent,
                     fontSize: 14,
                     fontWeight: FontWeight.w700,
-                    color: colors.accent,
                   ),
                 ),
-                if (todayEntry!.energyLevel != null) ...[
+                if (todayEntry!.energyLevel != null)
                   Text(
-                    '  ·  Energy: ${todayEntry!.energyLevel}/5',
-                    style: GoogleFonts.dmSans(
+                    '· Energy: ${todayEntry!.energyLevel}/5',
+                    style: LunaTypography.label(
+                      colors.onSurface.withValues(alpha: 0.68),
                       fontSize: 12.5,
                       fontWeight: FontWeight.w500,
-                      color: colors.onSurface.withValues(alpha: 0.65),
-                    ),
+                    ).copyWith(fontFeatures: LunaTypography.liningDigits),
                   ),
-                ],
               ],
             ),
             if (todayEntry!.symptoms.isNotEmpty) ...[
@@ -1196,9 +1436,10 @@ class _TodayPulseCard extends ConsumerWidget {
                     ),
                     child: Text(
                       s,
-                      style: GoogleFonts.dmSans(
+                      style: LunaTypography.label(
+                        colors.onSurface.withValues(alpha: 0.78),
                         fontSize: 11,
-                        color: colors.onSurface.withValues(alpha: 0.75),
+                        fontWeight: FontWeight.w500,
                       ),
                     ),
                   );
@@ -1217,7 +1458,7 @@ class _TodayPulseCard extends ConsumerWidget {
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text('✨', style: TextStyle(fontSize: 15)),
+                  Icon(Icons.auto_awesome_rounded, size: 15, color: colors.accent),
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
@@ -1227,9 +1468,9 @@ class _TodayPulseCard extends ConsumerWidget {
                         mood: todayEntry!.mood,
                         energy: todayEntry!.energyLevel,
                       ),
-                      style: GoogleFonts.dmSans(
+                      style: LunaTypography.body(
+                        colors.onSurface.withValues(alpha: 0.78),
                         fontSize: 11.5,
-                        color: colors.onSurface.withValues(alpha: 0.75),
                         height: 1.45,
                       ),
                     ),
@@ -1253,14 +1494,15 @@ class _TodayPulseCard extends ConsumerWidget {
                   Flexible(
                     child: Text(
                       hasLogged
-                          ? 'Edit detailed check-in (energy, flow, symptoms) →'
-                          : 'Log in detail (energy, flow, symptoms) →',
-                      maxLines: 1,
+                          ? 'Edit detailed check-in →'
+                          : 'Log mood, energy, flow & symptoms →',
+                      maxLines: 2,
                       overflow: TextOverflow.ellipsis,
-                      style: GoogleFonts.dmSans(
+                      textAlign: TextAlign.center,
+                      style: LunaTypography.label(
+                        colors.accent,
                         fontSize: 12,
                         fontWeight: FontWeight.w600,
-                        color: colors.accent,
                       ),
                     ),
                   ),
@@ -1270,7 +1512,11 @@ class _TodayPulseCard extends ConsumerWidget {
           ),
         ],
       ),
-    ).animate().fadeIn(delay: 60.ms, duration: 400.ms);
+    ).lunaEntrance(
+      context,
+      play: LunaMotion.claimFirstEntrance(context, 'insights'),
+      delay: const Duration(milliseconds: 50),
+    );
   }
 }
 
@@ -1312,34 +1558,26 @@ class _EnergyRhythmCard extends StatelessWidget {
     }
 
     const dayLabels = ['Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa', 'Su'];
+    final cardPad = LunaTokens.cardPadding(context);
+    final compactW = LunaTokens.isCompactWidth(context);
 
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: colors.surface.withValues(alpha: 0.7),
-        borderRadius: BorderRadius.circular(24),
-        border: Border.all(color: colors.onSurface.withValues(alpha: 0.06)),
-      ),
+      padding: EdgeInsets.all(cardPad),
+      decoration: LunaTokens.cardSurface(colors, borderColor: colors.onSurface.withValues(alpha: 0.06)),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              Expanded(
-                child: Text(
-                  'Energy This Week',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: GoogleFonts.cormorantGaramond(
-                    fontSize: 20,
-                    fontWeight: FontWeight.w700,
-                    color: colors.onSurface,
-                  ),
-                ),
+              Text(
+                'Energy This Week',
+                style: LunaTypography.cardTitle(colors.onSurface, fontSize: 20),
               ),
-              const SizedBox(width: 8),
               Container(
                 padding:
                     const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
@@ -1349,11 +1587,11 @@ class _EnergyRhythmCard extends StatelessWidget {
                 ),
                 child: Text(
                   '1-5 Scale',
-                  style: GoogleFonts.dmSans(
-                    fontSize: 10,
+                  style: LunaTypography.label(
+                    colors.accent,
+                    fontSize: 10.5,
                     fontWeight: FontWeight.w600,
-                    color: colors.accent,
-                  ),
+                  ).copyWith(fontFeatures: LunaTypography.liningDigits),
                 ),
               ),
             ],
@@ -1361,121 +1599,117 @@ class _EnergyRhythmCard extends StatelessWidget {
           const SizedBox(height: 4),
           Text(
             'Your logged daily vitality levels',
-            style: GoogleFonts.dmSans(
+            style: LunaTypography.body(
+              colors.onSurface.withValues(alpha: 0.54),
               fontSize: 12,
-              color: colors.onSurface.withValues(alpha: 0.5),
             ),
           ),
-          const SizedBox(height: 20),
+          const SizedBox(height: 18),
 
           // 7 Days Clean Energy Bar Chart
-          SizedBox(
-            height: 96,
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: List.generate(7, (i) {
-                final date = weekDays[i];
-                final isToday = date.year == now.year &&
-                    date.month == now.month &&
-                    date.day == now.day;
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: List.generate(7, (i) {
+              final date = weekDays[i];
+              final isToday = date.year == now.year &&
+                  date.month == now.month &&
+                  date.day == now.day;
 
-                // Find log for this day
-                LogEntry? matchingLog;
-                for (final l in logs) {
-                  if (l.date.year == date.year &&
-                      l.date.month == date.month &&
-                      l.date.day == date.day) {
-                    matchingLog = l;
-                    break;
-                  }
+              // Find log for this day
+              LogEntry? matchingLog;
+              for (final l in logs) {
+                if (l.date.year == date.year &&
+                    l.date.month == date.month &&
+                    l.date.day == date.day) {
+                  matchingLog = l;
+                  break;
                 }
+              }
 
-                final hasLog =
-                    matchingLog != null && matchingLog.energyLevel != null;
-                final energy = hasLog ? matchingLog.energyLevel! : 0;
-                final barHeight = hasLog ? ((energy / 5.0) * 52.0 + 8.0) : 6.0;
+              final hasLog =
+                  matchingLog != null && matchingLog.energyLevel != null;
+              final energy = hasLog ? matchingLog.energyLevel! : 0;
+              final barHeight = hasLog ? ((energy / 5.0) * 52.0 + 8.0) : 6.0;
 
-                return Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 5),
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.end,
-                      children: [
-                        // Energy badge on top of bar
-                        Text(
-                          hasLog ? '$energy' : '-',
-                          style: GoogleFonts.dmSans(
-                            fontSize: 10,
-                            fontWeight:
-                                hasLog ? FontWeight.w700 : FontWeight.w400,
-                            color: hasLog
-                                ? colors.accent
-                                : colors.onSurface.withValues(alpha: 0.25),
-                          ),
-                        ),
-                        const SizedBox(height: 6),
+              return Expanded(
+                child: Padding(
+                  padding: EdgeInsets.symmetric(horizontal: compactW ? 3 : 5),
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    children: [
+                      Text(
+                        hasLog ? '$energy' : '-',
+                        style: LunaTypography.label(
+                          hasLog
+                              ? colors.accent
+                              : colors.onSurface.withValues(alpha: 0.25),
+                          fontSize: 10.5,
+                          fontWeight: hasLog ? FontWeight.w700 : FontWeight.w400,
+                        ).copyWith(fontFeatures: LunaTypography.liningDigits),
+                      ),
+                      const SizedBox(height: 6),
 
-                        // The Bar / Dot
-                        Container(
-                          height: barHeight,
-                          decoration: BoxDecoration(
-                            gradient: hasLog
-                                ? LinearGradient(
-                                    colors: [
-                                      colors.primary,
-                                      colors.accent,
-                                    ],
-                                    begin: Alignment.bottomCenter,
-                                    end: Alignment.topCenter,
+                      Container(
+                        height: barHeight,
+                        decoration: BoxDecoration(
+                          gradient: hasLog
+                              ? LinearGradient(
+                                  colors: [
+                                    colors.primary,
+                                    colors.accent,
+                                  ],
+                                  begin: Alignment.bottomCenter,
+                                  end: Alignment.topCenter,
+                                )
+                              : null,
+                          color: hasLog
+                              ? null
+                              : colors.onSurface.withValues(alpha: 0.07),
+                          borderRadius: BorderRadius.circular(6),
+                          boxShadow: hasLog && isToday
+                              ? [
+                                  BoxShadow(
+                                    color: colors.accent.withValues(alpha: 0.35),
+                                    blurRadius: 8,
+                                    spreadRadius: 1,
                                   )
-                                : null,
-                            color: hasLog
-                                ? null
-                                : colors.onSurface.withValues(alpha: 0.07),
-                            borderRadius: BorderRadius.circular(6),
-                            boxShadow: hasLog && isToday
-                                ? [
-                                    BoxShadow(
-                                      color:
-                                          colors.accent.withValues(alpha: 0.35),
-                                      blurRadius: 8,
-                                      spreadRadius: 1,
-                                    )
-                                  ]
-                                : null,
-                          ),
+                                ]
+                              : null,
                         ),
-                        const SizedBox(height: 8),
+                      ),
+                      const SizedBox(height: 8),
 
-                        // Day label & date number
-                        Text(
-                          dayLabels[i],
-                          style: GoogleFonts.dmSans(
-                            fontSize: 10.5,
-                            fontWeight:
-                                isToday ? FontWeight.w700 : FontWeight.w500,
-                            color: isToday
-                                ? colors.accent
-                                : colors.onSurface.withValues(alpha: 0.55),
-                          ),
+                      Text(
+                        dayLabels[i],
+                        style: LunaTypography.label(
+                          isToday
+                              ? colors.accent
+                              : colors.onSurface.withValues(alpha: 0.58),
+                          fontSize: 10.5,
+                          fontWeight: isToday ? FontWeight.w700 : FontWeight.w500,
                         ),
-                        Text(
-                          '${date.day}',
-                          style: GoogleFonts.dmSans(
-                            fontSize: 9.5,
-                            color: colors.onSurface.withValues(alpha: 0.3),
-                          ),
-                        ),
-                      ],
-                    ),
+                      ),
+                      Text(
+                        '${date.day}',
+                        style: LunaTypography.label(
+                          colors.onSurface.withValues(alpha: 0.35),
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w400,
+                        ).copyWith(fontFeatures: LunaTypography.liningDigits),
+                      ),
+                    ],
                   ),
-                );
-              }),
-            ),
+                ),
+              );
+            }),
           ),
         ],
       ),
-    ).animate().fadeIn(delay: 100.ms, duration: 400.ms);
+    ).lunaEntrance(
+      context,
+      play: LunaMotion.claimFirstEntrance(context, 'insights'),
+      delay: const Duration(milliseconds: 80),
+    );
   }
 }
 
@@ -1510,46 +1744,39 @@ class _MoodClimateCard extends StatelessWidget {
         ? null
         : moodCounts.entries.reduce((a, b) => a.value >= b.value ? a : b).key;
 
+    final cardPad = LunaTokens.cardPadding(context);
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: colors.surface.withValues(alpha: 0.7),
-        borderRadius: BorderRadius.circular(24),
-        border: Border.all(color: colors.onSurface.withValues(alpha: 0.06)),
-      ),
+      padding: EdgeInsets.all(cardPad),
+      decoration: LunaTokens.cardSurface(colors, borderColor: colors.onSurface.withValues(alpha: 0.06)),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              Expanded(
-                child: Text(
-                  'Emotional Climate',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: GoogleFonts.cormorantGaramond(
-                    fontSize: 20,
-                    fontWeight: FontWeight.w700,
-                    color: colors.onSurface,
-                  ),
-                ),
+              Text(
+                'Emotional Climate',
+                style: LunaTypography.cardTitle(colors.onSurface, fontSize: 20),
               ),
-              const SizedBox(width: 8),
               if (dominantMood != null)
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                   decoration: BoxDecoration(
                     color: colors.primary.withValues(alpha: 0.15),
-                    borderRadius: BorderRadius.circular(12),
+                    borderRadius: BorderRadius.circular(LunaTokens.radiusPill),
                   ),
                   child: Text(
                     '${dominantMood.emoji} ${dominantMood.label}',
-                    style: GoogleFonts.dmSans(
-                      fontSize: 10,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: LunaTypography.label(
+                      colors.accent,
+                      fontSize: 10.5,
                       fontWeight: FontWeight.w700,
-                      color: colors.accent,
                     ),
                   ),
                 ),
@@ -1559,42 +1786,11 @@ class _MoodClimateCard extends StatelessWidget {
 
           if (totalCount == 0) ...[
             Text(
-              (cycleState == null ||
-                      !cycleState!.isAnchored ||
-                      cycleState!.isPhaseCalibrating)
-                  ? 'Your emotional patterns become clearer as you log. Once Luna learns your personal cycle history, mood trends will align to your real hormone phases.'
-                  : 'Your emotional patterns become clearer as you log. In your ${PhaseConstants.getPhaseInfo(currentPhase).name} phase, hormones naturally modulate neurotransmitters like serotonin and dopamine.',
-              style: GoogleFonts.dmSans(
-                fontSize: 12,
-                color: colors.onSurface.withValues(alpha: 0.6),
+              'No mood check-ins recorded yet. Your emotional distribution will appear here once you log a few days.',
+              style: LunaTypography.body(
+                colors.onSurface.withValues(alpha: 0.64),
+                fontSize: 12.5,
                 height: 1.5,
-              ),
-            ),
-            const SizedBox(height: 12),
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: colors.onSurface.withValues(alpha: 0.03),
-                borderRadius: BorderRadius.circular(14),
-              ),
-              child: Row(
-                children: [
-                  const Text('✨', style: TextStyle(fontSize: 16)),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      (cycleState == null ||
-                              !cycleState!.isAnchored ||
-                              cycleState!.isPhaseCalibrating)
-                          ? 'Track 3+ check-ins to discover your personal mood rhythms.'
-                          : 'Track 3+ check-ins to map luteal sensitivity vs. follicular optimism.',
-                      style: GoogleFonts.dmSans(
-                        fontSize: 11,
-                        color: colors.onSurface.withValues(alpha: 0.5),
-                      ),
-                    ),
-                  ),
-                ],
               ),
             ),
           ] else if (totalCount == 1) ...[
@@ -1602,16 +1798,16 @@ class _MoodClimateCard extends StatelessWidget {
             Row(
               children: [
                 Container(
-                  width: 50,
-                  height: 50,
+                  width: 48,
+                  height: 48,
                   decoration: BoxDecoration(
                     color: colors.primary.withValues(alpha: 0.15),
-                    borderRadius: BorderRadius.circular(16),
+                    borderRadius: BorderRadius.circular(15),
                   ),
                   child: Center(
                     child: Text(
                       dominantMood!.emoji,
-                      style: const TextStyle(fontSize: 26),
+                      style: const TextStyle(fontSize: 24),
                     ),
                   ),
                 ),
@@ -1622,19 +1818,20 @@ class _MoodClimateCard extends StatelessWidget {
                     children: [
                       Text(
                         'First Mood Anchor Recorded',
-                        style: GoogleFonts.dmSans(
+                        style: LunaTypography.label(
+                          colors.onSurface,
                           fontSize: 14,
                           fontWeight: FontWeight.w700,
-                          color: colors.onSurface,
                         ),
                       ),
                       const SizedBox(height: 2),
                       Text(
                         'Feeling ${dominantMood.label} (100% of tracking)',
-                        style: GoogleFonts.dmSans(
+                        style: LunaTypography.label(
+                          colors.accent,
                           fontSize: 12,
-                          color: colors.accent,
-                        ),
+                          fontWeight: FontWeight.w500,
+                        ).copyWith(fontFeatures: LunaTypography.liningDigits),
                       ),
                     ],
                   ),
@@ -1644,9 +1841,9 @@ class _MoodClimateCard extends StatelessWidget {
             const SizedBox(height: 12),
             Text(
               'As you continue logging through your cycle, Luna compares your emotional baseline across all 4 hormonal phases.',
-              style: GoogleFonts.dmSans(
-                fontSize: 11,
-                color: colors.onSurface.withValues(alpha: 0.6),
+              style: LunaTypography.body(
+                colors.onSurface.withValues(alpha: 0.62),
+                fontSize: 11.5,
                 height: 1.45,
               ),
             ),
@@ -1690,15 +1887,15 @@ class _MoodClimateCard extends StatelessWidget {
                     ),
                     const SizedBox(width: 12),
                     SizedBox(
-                      width: 38,
+                      width: 40,
                       child: Text(
                         '${(pct * 100).round()}%',
                         textAlign: TextAlign.right,
-                        style: GoogleFonts.dmSans(
+                        style: LunaTypography.label(
+                          colors.onSurface.withValues(alpha: 0.65),
                           fontSize: 11,
                           fontWeight: FontWeight.w600,
-                          color: colors.onSurface.withValues(alpha: 0.6),
-                        ),
+                        ).copyWith(fontFeatures: LunaTypography.liningDigits),
                       ),
                     ),
                   ],
@@ -1708,7 +1905,11 @@ class _MoodClimateCard extends StatelessWidget {
           ],
         ],
       ),
-    ).animate().fadeIn(delay: 140.ms, duration: 400.ms);
+    ).lunaEntrance(
+      context,
+      play: LunaMotion.claimFirstEntrance(context, 'insights'),
+      delay: const Duration(milliseconds: 110),
+    );
   }
 }
 
@@ -1717,84 +1918,61 @@ class _MoodClimateCard extends StatelessWidget {
 // ─────────────────────────────────────────────────────────────────────────────
 class _PhaseIntelligenceSection extends StatelessWidget {
   final PhaseColors colors;
+  final List<LogEntry> logs;
   final CyclePhase currentPhase;
   final CycleState? cycleState;
 
   const _PhaseIntelligenceSection({
     required this.colors,
+    required this.logs,
     required this.currentPhase,
     required this.cycleState,
   });
 
   @override
   Widget build(BuildContext context) {
-    if (cycleState == null || cycleState!.dayOfCycle <= 0) {
+    final cardPad = LunaTokens.cardPadding(context);
+    final now = DateTime.now().toCalendarDate();
+    final cutoff30 = now.addCalendarDays(-29);
+    final cutoff14 = now.addCalendarDays(-13);
+
+    final bioLogs = logs.where((l) => l.hasBiomarkerData).toList()
+      ..sort((a, b) => b.date.compareTo(a.date));
+    final recent30 = bioLogs
+        .where((l) => !l.date.toCalendarDate().isBefore(cutoff30))
+        .toList();
+    final recent14 = recent30
+        .where((l) => !l.date.toCalendarDate().isBefore(cutoff14))
+        .toList();
+    final windowLogs = recent14.length >= 3
+        ? recent14
+        : (recent30.isNotEmpty ? recent30 : bioLogs);
+    final windowLabel = recent14.length >= 3
+        ? 'Last 14 days'
+        : (recent30.isNotEmpty ? 'Last 30 days' : 'All logged check-ins');
+
+    if (windowLogs.isEmpty) {
       return Container(
         width: double.infinity,
-        padding: const EdgeInsets.all(22),
-        decoration: BoxDecoration(
-          color: colors.surface.withValues(alpha: 0.7),
-          borderRadius: BorderRadius.circular(24),
-          border: Border.all(color: colors.onSurface.withValues(alpha: 0.06)),
+        padding: EdgeInsets.all(cardPad),
+        decoration: LunaTokens.cardSurface(
+          colors,
+          borderColor: colors.onSurface.withValues(alpha: 0.06),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
-              children: [
-                const Text('🔬', style: TextStyle(fontSize: 20)),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    'Phase Intelligence',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: GoogleFonts.cormorantGaramond(
-                      fontSize: 20,
-                      fontWeight: FontWeight.w700,
-                      color: colors.onSurface,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 10),
             Text(
-              'Once your cycle begins and you log your period start date, Luna unlocks personalized hormonal metabolism, sleep science, and workout rhythm for every phase.',
-              style: GoogleFonts.dmSans(
-                fontSize: 12.5,
-                color: colors.onSurface.withValues(alpha: 0.6),
-                height: 1.5,
-              ),
+              'What Your Check-ins Show',
+              style: LunaTypography.cardTitle(colors.onSurface, fontSize: 20),
             ),
-            const SizedBox(height: 14),
-            InkWell(
-              onTap: () => context.push('/log'),
-              borderRadius: BorderRadius.circular(14),
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                decoration: BoxDecoration(
-                  color: colors.primary.withValues(alpha: 0.14),
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: colors.primary.withValues(alpha: 0.3)),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Flexible(
-                      child: Text(
-                        'Record cycle start date →',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: GoogleFonts.dmSans(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: colors.accent,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
+            const SizedBox(height: 8),
+            Text(
+              'No check-ins recorded yet. Log mood, sleep, energy, or symptoms to build a real personal record here.',
+              style: LunaTypography.body(
+                colors.onSurface.withValues(alpha: 0.64),
+                fontSize: 12.5,
+                height: 1.48,
               ),
             ),
           ],
@@ -1802,169 +1980,213 @@ class _PhaseIntelligenceSection extends StatelessWidget {
       );
     }
 
-    if (cycleState!.isPhaseCalibrating) {
+    if (windowLogs.length < 3) {
+      final count = windowLogs.length;
+      final latest = windowLogs.first;
+      final dateTxt = DateFormat('MMM d').format(latest.date);
+      final latestBits = <String>[
+        if (latest.mood != null) latest.mood!.label,
+        if (latest.energyLevel != null) 'Energy ${latest.energyLevel}/5',
+        if (latest.sleepQuality != null) '${latest.sleepQuality!.label} sleep',
+        if (latest.symptoms.isNotEmpty) latest.symptoms.take(2).join(', '),
+      ];
       return Container(
         width: double.infinity,
-        padding: const EdgeInsets.all(20),
-        decoration: BoxDecoration(
-          color: colors.surface.withValues(alpha: 0.7),
-          borderRadius: BorderRadius.circular(24),
-          border: Border.all(color: colors.onSurface.withValues(alpha: 0.06)),
+        padding: EdgeInsets.all(cardPad),
+        decoration: LunaTokens.cardSurface(
+          colors,
+          borderColor: colors.onSurface.withValues(alpha: 0.06),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                const Text('🔬', style: TextStyle(fontSize: 22)),
-                const SizedBox(width: 8),
-                Expanded(
+                Text(
+                  'What Your Check-ins Show',
+                  style: LunaTypography.cardTitle(colors.onSurface, fontSize: 20),
+                ),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
+                  decoration: BoxDecoration(
+                    color: colors.accent.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
                   child: Text(
-                    'Learning Your Rhythm',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: GoogleFonts.cormorantGaramond(
-                      fontSize: 20,
-                      fontWeight: FontWeight.w700,
-                      color: colors.onSurface,
+                    '$windowLabel · $count ${count == 1 ? 'entry' : 'entries'}',
+                    style: LunaTypography.label(
+                      colors.accent,
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
                 ),
               ],
             ),
-            const SizedBox(height: 4),
+            const SizedBox(height: 8),
             Text(
-              'Cycle Day ${cycleState!.dayOfCycle} · Baseline Pending',
-              style: GoogleFonts.dmSans(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: colors.accent,
-              ),
-            ),
-            const SizedBox(height: 12),
-            Text(
-              'Luna is waiting for your logged period history before predicting follicular, ovulatory, or luteal hormone windows. Keep tracking your periods and symptoms so insights reflect your real pattern.',
-              style: GoogleFonts.dmSans(
+              latestBits.isNotEmpty
+                  ? 'Most recent ($dateTxt): ${latestBits.join(' · ')}. Log a couple more days to reveal recurring averages.'
+                  : '$count ${count == 1 ? 'check-in' : 'check-ins'} logged over $windowLabel · a few more days will highlight your real trends.',
+              style: LunaTypography.body(
+                colors.onSurface.withValues(alpha: 0.68),
                 fontSize: 12.5,
-                color: colors.onSurface.withValues(alpha: 0.72),
-                height: 1.5,
+                height: 1.48,
               ),
             ),
           ],
         ),
-      ).animate().fadeIn(delay: 180.ms, duration: 400.ms);
+      );
     }
 
-    final info = PhaseConstants.getPhaseInfo(currentPhase);
+    final energyVals = windowLogs
+        .map((e) => e.energyLevel)
+        .whereType<int>()
+        .toList();
+    final avgEnergy = energyVals.isEmpty
+        ? null
+        : (energyVals.reduce((a, b) => a + b) / energyVals.length);
 
-    String nutritionTip;
-    String sleepTip;
-    String workoutTip;
-
-    switch (currentPhase) {
-      case CyclePhase.menstrual:
-        nutritionTip = 'Iron replenishing & magnesium-dense foods. Dark chocolate (70%+), red lentils, warm bone broths, and ginger tea.';
-        sleepTip = 'Sleep needs increase by 1-2 hours. Uterine contractions demand cellular repair during deep non-REM delta wave sleep.';
-        workoutTip = 'Restorative movement only. Gentle walks, pelvic yoga, and slow stretching. Avoid strenuous HIIT to prevent cortisol elevation.';
-        break;
-      case CyclePhase.follicular:
-        nutritionTip = 'Insulin sensitivity is peak. Complex carbohydrates, sprouted seeds (flax & pumpkin), and fermented foods aid healthy estrogen metabolism.';
-        sleepTip = 'High melatonin sensitivity and stable core temperature promote restorative sleep and natural morning alertness.';
-        workoutTip = 'Estrogen acts as an anabolic driver. Ideal window for progressive strength training, learning new skills, and high cardio intensity.';
-        break;
-      case CyclePhase.ovulatory:
-        nutritionTip = 'Liver clearance support. Increase cruciferous vegetables (broccoli, cabbage), zinc, and extra hydration for peak cervical fluid.';
-        sleepTip = 'Energy is high and body temperature rises slightly with LH surge. Ensure 15 minutes of evening wind-down to ease neural stimulation.';
-        workoutTip = 'Maximum strength and high pain tolerance. Optimal time for personal records and high-intensity sprint training.';
-        break;
-      case CyclePhase.earlyLuteal:
-        nutritionTip = 'Progesterone elevates metabolic rate by 100-300 kcal/day. Prioritize magnesium, healthy fats (avocado, seeds), and steady protein.';
-        sleepTip = 'Core body temperature rises by ~0.5°C. Keep your bedroom cooler (18°C) to prevent night waking and support REM cycles.';
-        workoutTip = 'Shift towards steady-state endurance, moderate resistance, and Pilates. Longer rest periods between sets.';
-        break;
-      case CyclePhase.lateLuteal:
-        nutritionTip = 'Serotonin production depends on steady blood sugar. Eat complex carbs every 3-4 hours (sweet potato, oats) to prevent mood crashes.';
-        sleepTip = 'Progesterone drop can cause light, fragmented sleep. A warm magnesium bath and zero caffeine after 12pm greatly helps.';
-        workoutTip = 'Cortisol sensitivity is heightened. Avoid high-stress workouts. Embrace walking in nature, slow swimming, and gentle movement.';
-        break;
+    final moodFreq = <MoodLevel, int>{};
+    for (final l in windowLogs) {
+      if (l.mood != null) moodFreq[l.mood!] = (moodFreq[l.mood!] ?? 0) + 1;
     }
+    final topMood = moodFreq.isEmpty
+        ? null
+        : moodFreq.entries.reduce((a, b) => a.value >= b.value ? a : b);
+
+    final sleepFreq = <SleepQuality, int>{};
+    for (final l in windowLogs) {
+      if (l.sleepQuality != null) {
+        sleepFreq[l.sleepQuality!] = (sleepFreq[l.sleepQuality!] ?? 0) + 1;
+      }
+    }
+    final topSleep = sleepFreq.isEmpty
+        ? null
+        : sleepFreq.entries.reduce((a, b) => a.value >= b.value ? a : b);
+
+    final symFreq = <String, int>{};
+    for (final l in windowLogs) {
+      for (final s in LogEntry.canonicalizeSymptoms(l.symptoms)) {
+        symFreq[s] = (symFreq[s] ?? 0) + 1;
+      }
+    }
+    final topSym = symFreq.isEmpty
+        ? null
+        : symFreq.entries.reduce((a, b) => a.value >= b.value ? a : b);
+
+    final isCalibrating = cycleState?.isPhaseCalibrating ?? false;
 
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: colors.surface.withValues(alpha: 0.7),
-        borderRadius: BorderRadius.circular(24),
-        border: Border.all(color: colors.onSurface.withValues(alpha: 0.06)),
+      padding: EdgeInsets.all(cardPad),
+      decoration: LunaTokens.cardSurface(
+        colors,
+        borderColor: colors.onSurface.withValues(alpha: 0.06),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              Text(info.emoji, style: const TextStyle(fontSize: 22)),
-              const SizedBox(width: 8),
-              Expanded(
+              Text(
+                'What Your Check-ins Show',
+                style: LunaTypography.cardTitle(colors.onSurface, fontSize: 20),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
+                decoration: BoxDecoration(
+                  color: colors.accent.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(10),
+                ),
                 child: Text(
-                  'Phase Science: ${info.name}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: GoogleFonts.cormorantGaramond(
-                    fontSize: 20,
-                    fontWeight: FontWeight.w700,
-                    color: colors.onSurface,
-                  ),
+                  '$windowLabel · ${windowLogs.length} check-ins',
+                  style: LunaTypography.label(
+                    colors.accent,
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
+                  ).copyWith(fontFeatures: LunaTypography.liningDigits),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 4),
+          const SizedBox(height: 10),
           Text(
-            info.scienceTitle,
-            style: GoogleFonts.dmSans(
+            isCalibrating
+                ? 'Cycle day ${cycleState!.dayOfCycle} · Summarizing your logged entries while your baseline calibrates.'
+                : 'Based strictly on the ${windowLogs.length} check-ins you logged in this window:',
+            style: LunaTypography.body(
+              colors.onSurface.withValues(alpha: 0.62),
               fontSize: 12,
-              fontWeight: FontWeight.w600,
-              color: colors.accent,
+              height: 1.45,
             ),
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 12),
 
-          _ScienceTipTile(
-            icon: '🥗',
-            title: 'Metabolism & Nutrition',
-            body: nutritionTip,
-            colors: colors,
-          ),
-          const SizedBox(height: 10),
-
-          _ScienceTipTile(
-            icon: '😴',
-            title: 'Sleep & Circadian Rhythm',
-            body: sleepTip,
-            colors: colors,
-          ),
-          const SizedBox(height: 10),
-
-          _ScienceTipTile(
-            icon: '⚡',
-            title: 'Movement & Training',
-            body: workoutTip,
-            colors: colors,
-          ),
+          if (avgEnergy != null) ...[
+            _ScienceTipTile(
+              iconData: Icons.bolt_rounded,
+              title: 'Average Energy',
+              body:
+                  '${avgEnergy.toStringAsFixed(1)} / 5 across ${energyVals.length} energy ${energyVals.length == 1 ? 'log' : 'logs'}.',
+              colors: colors,
+            ),
+            const SizedBox(height: 8),
+          ],
+          if (topMood != null) ...[
+            _ScienceTipTile(
+              iconData: Icons.mood_rounded,
+              title: 'Most Frequent Mood',
+              body:
+                  '${topMood.key.emoji} ${topMood.key.label} (${topMood.value} of ${moodFreq.values.fold(0, (a, b) => a + b)} mood logs).',
+              colors: colors,
+            ),
+            const SizedBox(height: 8),
+          ],
+          if (topSleep != null) ...[
+            _ScienceTipTile(
+              iconData: Icons.bedtime_outlined,
+              title: 'Logged Sleep Pattern',
+              body:
+                  'Mostly "${topSleep.key.label}" (${topSleep.value} of ${sleepFreq.values.fold(0, (a, b) => a + b)} sleep notes).',
+              colors: colors,
+            ),
+            const SizedBox(height: 8),
+          ],
+          if (topSym != null)
+            _ScienceTipTile(
+              iconData: Icons.spa_outlined,
+              title: 'Most Noted Symptom',
+              body:
+                  '${topSym.key} recorded ${topSym.value} ${topSym.value == 1 ? 'time' : 'times'} during $windowLabel.',
+              colors: colors,
+            ),
         ],
       ),
-    ).animate().fadeIn(delay: 180.ms, duration: 400.ms);
+    ).lunaEntrance(
+      context,
+      play: LunaMotion.claimFirstEntrance(context, 'insights'),
+      delay: const Duration(milliseconds: 110),
+    );
   }
 }
 
 class _ScienceTipTile extends StatelessWidget {
-  final String icon;
+  final IconData iconData;
   final String title;
   final String body;
   final PhaseColors colors;
 
   const _ScienceTipTile({
-    required this.icon,
+    required this.iconData,
     required this.title,
     required this.body,
     required this.colors,
@@ -1976,13 +2198,21 @@ class _ScienceTipTile extends StatelessWidget {
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         color: colors.onSurface.withValues(alpha: 0.03),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: colors.onSurface.withValues(alpha: 0.04)),
+        borderRadius: BorderRadius.circular(LunaTokens.radiusInset),
+        border: Border.all(color: colors.onSurface.withValues(alpha: 0.05)),
       ),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(icon, style: const TextStyle(fontSize: 18)),
+          Container(
+            width: 30,
+            height: 30,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: colors.primary.withValues(alpha: 0.14),
+            ),
+            child: Icon(iconData, size: 15, color: colors.accent),
+          ),
           const SizedBox(width: 10),
           Expanded(
             child: Column(
@@ -1990,20 +2220,20 @@ class _ScienceTipTile extends StatelessWidget {
               children: [
                 Text(
                   title,
-                  style: GoogleFonts.dmSans(
-                    fontSize: 12,
+                  style: LunaTypography.label(
+                    colors.onSurface,
+                    fontSize: 12.5,
                     fontWeight: FontWeight.w700,
-                    color: colors.onSurface,
                   ),
                 ),
                 const SizedBox(height: 3),
                 Text(
                   body,
-                  style: GoogleFonts.dmSans(
-                    fontSize: 11,
-                    color: colors.onSurface.withValues(alpha: 0.65),
+                  style: LunaTypography.body(
+                    colors.onSurface.withValues(alpha: 0.68),
+                    fontSize: 11.5,
                     height: 1.45,
-                  ),
+                  ).copyWith(fontFeatures: LunaTypography.liningDigits),
                 ),
               ],
             ),
@@ -2070,41 +2300,36 @@ class _SymptomsSection extends StatelessWidget {
       }
     }
 
+    final cardPad = LunaTokens.cardPadding(context);
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: colors.surface.withValues(alpha: 0.7),
-        borderRadius: BorderRadius.circular(24),
-        border: Border.all(color: colors.onSurface.withValues(alpha: 0.06)),
-      ),
+      padding: EdgeInsets.all(cardPad),
+      decoration: LunaTokens.cardSurface(colors, borderColor: colors.onSurface.withValues(alpha: 0.06)),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              Expanded(
-                child: Text(
-                  'Symptom Intelligence',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: GoogleFonts.cormorantGaramond(
-                    fontSize: 20,
-                    fontWeight: FontWeight.w700,
-                    color: colors.onSurface,
-                  ),
-                ),
+              Text(
+                'Symptom Intelligence',
+                style: LunaTypography.cardTitle(colors.onSurface, fontSize: 20),
               ),
-              const SizedBox(width: 8),
               InkWell(
                 onTap: () => context.push('/log'),
-                child: Text(
-                  '+ Add today',
-                  style: GoogleFonts.dmSans(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w700,
-                    color: colors.accent,
+                borderRadius: BorderRadius.circular(10),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                  child: Text(
+                    '+ Add today',
+                    style: LunaTypography.label(
+                      colors.accent,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                    ),
                   ),
                 ),
               ),
@@ -2200,7 +2425,11 @@ class _SymptomsSection extends StatelessWidget {
           ),
         ],
       ),
-    ).animate().fadeIn(delay: 220.ms, duration: 400.ms);
+    ).lunaEntrance(
+      context,
+      play: LunaMotion.claimFirstEntrance(context, 'insights'),
+      delay: const Duration(milliseconds: 140),
+    );
   }
 }
 
@@ -2279,42 +2508,25 @@ class _PeriodHistorySection extends ConsumerWidget {
     final conflict = CycleEngine.inspectStartCandidate(pickedNorm, history);
     if (conflict.overlappingPeriod != null) {
       final overlap = conflict.overlappingPeriod!;
-      final choice = await showDialog<String>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          backgroundColor: colors.surface,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-          title: Text(
-            'Overlaps recorded period',
-            style: GoogleFonts.cormorantGaramond(
-              fontSize: 22,
-              fontWeight: FontWeight.w700,
-              color: colors.onSurface,
-            ),
-          ),
-          content: Text(
+      final choice = await showLunaChoiceDialog<String>(
+        context,
+        colors: colors,
+        title: 'Overlaps recorded period',
+        message:
             '${pickedNorm.day} ${_monthName(pickedNorm.month)} falls inside your recorded period (${overlap.startDate.day} ${_monthName(overlap.startDate.month)}–${overlap.endDate!.day} ${_monthName(overlap.endDate!.month)}). Log ongoing flow instead, or end that bleed the day before?',
-            style: GoogleFonts.dmSans(
-              fontSize: 13,
-              color: colors.onSurface.withValues(alpha: 0.72),
-              height: 1.45,
-            ),
+        actions: const [
+          LunaDialogAction(label: 'Cancel', value: null),
+          LunaDialogAction(
+            label: 'Log ongoing flow',
+            value: 'flow',
+            isSecondaryAccent: true,
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: Text('Cancel', style: TextStyle(color: colors.onSurface.withValues(alpha: 0.5))),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, 'flow'),
-              child: Text('Log ongoing flow', style: TextStyle(color: colors.accent)),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, 'split'),
-              child: Text('Start new cycle here', style: TextStyle(color: colors.primary, fontWeight: FontWeight.w700)),
-            ),
-          ],
-        ),
+          LunaDialogAction(
+            label: 'Start new cycle here',
+            value: 'split',
+            isPrimary: true,
+          ),
+        ],
       );
       if (!context.mounted || choice == null) return;
       if (choice == 'flow') {
@@ -2344,42 +2556,25 @@ class _PeriodHistorySection extends ConsumerWidget {
     if (conflict.nearbyLaterPeriod != null && conflict.nearbyEarlierPeriod == null) {
       final nextStart = conflict.nearbyLaterPeriod!;
       final gap = nextStart.startDate.calendarDaysDifference(pickedNorm);
-      final choice = await showDialog<String>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          backgroundColor: colors.surface,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-          title: Text(
-            'Move existing start or add new?',
-            style: GoogleFonts.cormorantGaramond(
-              fontSize: 22,
-              fontWeight: FontWeight.w700,
-              color: colors.onSurface,
-            ),
-          ),
-          content: Text(
+      final choice = await showLunaChoiceDialog<String>(
+        context,
+        colors: colors,
+        title: 'Move existing start or add new?',
+        message:
             'You already have a period starting ${nextStart.startDate.day} ${_monthName(nextStart.startDate.month)} ($gap days later). Did that cycle start on ${pickedNorm.day} ${_monthName(pickedNorm.month)} instead?',
-            style: GoogleFonts.dmSans(
-              fontSize: 13,
-              color: colors.onSurface.withValues(alpha: 0.72),
-              height: 1.45,
-            ),
+        actions: const [
+          LunaDialogAction(label: 'Cancel', value: null),
+          LunaDialogAction(
+            label: 'Separate start',
+            value: 'separate',
+            isSecondaryAccent: true,
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: Text('Cancel', style: TextStyle(color: colors.onSurface.withValues(alpha: 0.5))),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, 'separate'),
-              child: Text('Separate start', style: TextStyle(color: colors.accent)),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, 'move'),
-              child: Text('Move start here', style: TextStyle(color: colors.primary, fontWeight: FontWeight.w700)),
-            ),
-          ],
-        ),
+          LunaDialogAction(
+            label: 'Move start here',
+            value: 'move',
+            isPrimary: true,
+          ),
+        ],
       );
       if (!context.mounted || choice == null) return;
       if (choice == 'move') {
@@ -2401,48 +2596,25 @@ class _PeriodHistorySection extends ConsumerWidget {
     final daysDiff =
         closestAnchor != null ? pickedNorm.calendarDaysDifference(closestAnchor) : null;
     if (daysDiff != null && daysDiff >= 1 && daysDiff < 14) {
-      final choice = await showDialog<String>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          backgroundColor: colors.surface,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-          title: Text(
-            'New cycle or ongoing flow?',
-            style: GoogleFonts.cormorantGaramond(
-              fontSize: 22,
-              fontWeight: FontWeight.w700,
-              color: colors.onSurface,
-            ),
-          ),
-          content: Text(
+      final choice = await showLunaChoiceDialog<String>(
+        context,
+        colors: colors,
+        title: 'New cycle or ongoing flow?',
+        message:
             'That date is Day ${daysDiff + 1} of an active cycle. Did bleeding just continue, or did a new cycle start on ${pickedNorm.day} ${_monthName(pickedNorm.month)}?',
-            style: GoogleFonts.dmSans(
-              fontSize: 13,
-              color: colors.onSurface.withValues(alpha: 0.72),
-              height: 1.45,
-            ),
+        actions: const [
+          LunaDialogAction(label: 'Cancel', value: null),
+          LunaDialogAction(
+            label: 'Log ongoing flow',
+            value: 'flow',
+            isSecondaryAccent: true,
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: Text(
-                'Cancel',
-                style: TextStyle(color: colors.onSurface.withValues(alpha: 0.5)),
-              ),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, 'flow'),
-              child: Text('Log ongoing flow', style: TextStyle(color: colors.accent)),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, 'start'),
-              child: Text(
-                'New cycle start',
-                style: TextStyle(color: colors.primary, fontWeight: FontWeight.w700),
-              ),
-            ),
-          ],
-        ),
+          LunaDialogAction(
+            label: 'New cycle start',
+            value: 'start',
+            isPrimary: true,
+          ),
+        ],
       );
       if (!context.mounted || choice == null) return;
       if (choice == 'flow') {
@@ -2459,16 +2631,10 @@ class _PeriodHistorySection extends ConsumerWidget {
             .copyWith(flow: FlowLevel.medium);
         await ref.read(logEntriesProvider.notifier).addEntry(updated);
         if (context.mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(
-                'Bleeding flow recorded for Day ${daysDiff + 1} 🩸',
-                style: GoogleFonts.dmSans(color: Colors.white, fontWeight: FontWeight.w500),
-              ),
-              backgroundColor: const Color(0xFF2A1F3D),
-              behavior: SnackBarBehavior.floating,
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-            ),
+          showLunaSnackBar(
+            context,
+            colors: colors,
+            message: 'Bleeding flow recorded for Day ${daysDiff + 1}',
           );
         }
         return;
@@ -2477,16 +2643,11 @@ class _PeriodHistorySection extends ConsumerWidget {
 
     await ref.read(periodHistoryProvider.notifier).addPeriodStart(pickedNorm, source: 'insights');
     if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            'Period start logged: ${pickedNorm.day} ${_monthName(pickedNorm.month)} 🩸',
-            style: GoogleFonts.dmSans(color: Colors.white, fontWeight: FontWeight.w500),
-          ),
-          backgroundColor: const Color(0xFF2A1F3D),
-          behavior: SnackBarBehavior.floating,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-        ),
+      showLunaSnackBar(
+        context,
+        colors: colors,
+        message:
+            'Period start logged: ${pickedNorm.day} ${_monthName(pickedNorm.month)}',
       );
     }
   }
@@ -2533,16 +2694,11 @@ class _PeriodHistorySection extends ConsumerWidget {
         return;
       }
       if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              'Period date updated: ${picked.day} ${_monthName(picked.month)} 🌙',
-              style: GoogleFonts.dmSans(color: Colors.white, fontWeight: FontWeight.w500),
-            ),
-            backgroundColor: const Color(0xFF2A1F3D),
-            behavior: SnackBarBehavior.floating,
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-          ),
+        showLunaSnackBar(
+          context,
+          colors: colors,
+          message:
+              'Period date updated: ${picked.day} ${_monthName(picked.month)}',
         );
       }
     }
@@ -2560,48 +2716,39 @@ class _PeriodHistorySection extends ConsumerWidget {
         .where((p) => seenDays.add('${p.startDate.year}-${p.startDate.month}-${p.startDate.day}'))
         .toList();
 
+    final cardPad = LunaTokens.cardPadding(context);
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: colors.surface.withValues(alpha: 0.7),
-        borderRadius: BorderRadius.circular(24),
-        border: Border.all(color: colors.onSurface.withValues(alpha: 0.06)),
-      ),
+      padding: EdgeInsets.all(cardPad),
+      decoration: LunaTokens.cardSurface(colors, borderColor: colors.onSurface.withValues(alpha: 0.06)),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              Expanded(
-                child: Text(
-                  'Period History',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: GoogleFonts.cormorantGaramond(
-                    fontSize: 20,
-                    fontWeight: FontWeight.w700,
-                    color: colors.onSurface,
-                  ),
-                ),
+              Text(
+                'Period History',
+                style: LunaTypography.cardTitle(colors.onSurface, fontSize: 20),
               ),
-              const SizedBox(width: 8),
               InkWell(
                 onTap: () => _recordPeriodDate(context, ref),
-                borderRadius: BorderRadius.circular(12),
+                borderRadius: BorderRadius.circular(LunaTokens.radiusPill),
                 child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
                   decoration: BoxDecoration(
                     color: colors.primary.withValues(alpha: 0.16),
-                    borderRadius: BorderRadius.circular(12),
+                    borderRadius: BorderRadius.circular(LunaTokens.radiusPill),
                   ),
                   child: Text(
                     '+ Log Period',
-                    style: GoogleFonts.dmSans(
+                    style: LunaTypography.label(
+                      colors.accent,
                       fontSize: 12,
                       fontWeight: FontWeight.w600,
-                      color: colors.accent,
                     ),
                   ),
                 ),
@@ -2641,10 +2788,9 @@ class _PeriodHistorySection extends ConsumerWidget {
                           child: Center(
                             child: Text(
                               '${d.day}',
-                              style: GoogleFonts.cormorantGaramond(
+                              style: LunaTypography.cardTitle(
+                                colors.accent,
                                 fontSize: 16,
-                                fontWeight: FontWeight.w700,
-                                color: colors.accent,
                               ),
                             ),
                           ),
@@ -2656,18 +2802,21 @@ class _PeriodHistorySection extends ConsumerWidget {
                             children: [
                               Text(
                                 '${_monthName(d.month)} ${d.day}, ${d.year}',
-                                style: GoogleFonts.dmSans(
+                                style: LunaTypography.label(
+                                  colors.onSurface,
                                   fontSize: 13,
                                   fontWeight: FontWeight.w600,
-                                  color: colors.onSurface,
-                                ),
+                                ).copyWith(fontFeatures: LunaTypography.liningDigits),
                               ),
                               Text(
                                 gapText ?? (i == 0 ? 'Latest period start · Tap to edit' : 'Period start · Tap to edit'),
-                                style: GoogleFonts.dmSans(
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: LunaTypography.label(
+                                  colors.onSurface.withValues(alpha: 0.48),
                                   fontSize: 11,
-                                  color: colors.onSurface.withValues(alpha: 0.4),
-                                ),
+                                  fontWeight: FontWeight.w400,
+                                ).copyWith(fontFeatures: LunaTypography.liningDigits),
                               ),
                             ],
                           ),
@@ -2695,35 +2844,20 @@ class _PeriodHistorySection extends ConsumerWidget {
                             GestureDetector(
                               behavior: HitTestBehavior.opaque,
                               onTap: () async {
-                                final confirm = await showDialog<bool>(
-                                  context: context,
-                                  builder: (dlgCtx) => AlertDialog(
-                                    backgroundColor: colors.surface,
-                                    title: Text('Remove period record?',
-                                        style: GoogleFonts.cormorantGaramond(
-                                            color: colors.onSurface,
-                                            fontWeight: FontWeight.w700)),
-                                    content: Text(
-                                        'Remove ${_monthName(d.month)} ${d.day}, ${d.year} from period history? Your cycle calculations will update.',
-                                        style: GoogleFonts.dmSans(
-                                            color: colors.onSurface.withValues(alpha: 0.8),
-                                            fontSize: 13)),
-                                    actions: [
-                                      TextButton(
-                                        onPressed: () => Navigator.pop(dlgCtx, false),
-                                        child: Text('Cancel',
-                                            style: GoogleFonts.dmSans(
-                                                color: colors.onSurface.withValues(alpha: 0.6))),
-                                      ),
-                                      TextButton(
-                                        onPressed: () => Navigator.pop(dlgCtx, true),
-                                        child: Text('Remove',
-                                            style: GoogleFonts.dmSans(
-                                                color: const Color(0xFFD94F6E),
-                                                fontWeight: FontWeight.w700)),
-                                      ),
-                                    ],
-                                  ),
+                                final confirm = await showLunaChoiceDialog<bool>(
+                                  context,
+                                  colors: colors,
+                                  title: 'Remove period record?',
+                                  message:
+                                      'Remove ${_monthName(d.month)} ${d.day}, ${d.year} from period history? Your cycle calculations will update.',
+                                  actions: const [
+                                    LunaDialogAction(label: 'Cancel', value: false),
+                                    LunaDialogAction(
+                                      label: 'Remove',
+                                      value: true,
+                                      isDestructive: true,
+                                    ),
+                                  ],
                                 );
                                 if (confirm == true) {
                                   await ref.read(periodHistoryProvider.notifier).removePeriodEntry(p.id);
@@ -2762,7 +2896,11 @@ class _PeriodHistorySection extends ConsumerWidget {
           ],
         ],
       ),
-    ).animate().fadeIn(delay: 260.ms, duration: 400.ms);
+    ).lunaEntrance(
+      context,
+      play: LunaMotion.claimFirstEntrance(context, 'insights'),
+      delay: const Duration(milliseconds: 160),
+    );
   }
 }
 
@@ -2783,95 +2921,92 @@ class _DiscoveredPatternsCard extends StatelessWidget {
     final hasPatterns = patternProfile.patterns.isNotEmpty;
     final totalLogs = patternProfile.totalLogsAnalyzed;
     final progress = (totalLogs / 7).clamp(0.0, 1.0);
+    final cardPad = LunaTokens.cardPadding(context);
+
+    final statusPill = Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      decoration: BoxDecoration(
+        color: (hasPatterns ? colors.accent : colors.primary)
+            .withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(LunaTokens.radiusPill),
+        border: Border.all(
+          color: (hasPatterns ? colors.accent : colors.primary)
+              .withValues(alpha: 0.25),
+          width: 1,
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 6,
+            height: 6,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: hasPatterns ? colors.accent : colors.primary,
+            ),
+          ),
+          const SizedBox(width: 6),
+          Text(
+            hasPatterns
+                ? '${patternProfile.patterns.length} Identified'
+                : '$totalLogs/7 Check-ins',
+            style: LunaTypography.label(
+              hasPatterns ? colors.accent : colors.primary,
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+            ).copyWith(fontFeatures: LunaTypography.liningDigits),
+          ),
+        ],
+      ),
+    );
 
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: colors.surface.withValues(alpha: 0.7),
-        borderRadius: BorderRadius.circular(24),
-        border: Border.all(
-          color: colors.onSurface.withValues(alpha: 0.06),
-        ),
-      ),
+      padding: EdgeInsets.all(cardPad),
+      decoration: LunaTokens.cardSurface(colors, borderColor: colors.onSurface.withValues(alpha: 0.06)),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Header Row
+          // Header: gives Pattern Intelligence full width so it doesn't squeeze into 2 awkward lines next to badge
           Row(
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               Container(
-                width: 36,
-                height: 36,
+                width: 34,
+                height: 34,
                 decoration: BoxDecoration(
                   color: (hasPatterns ? colors.accent : colors.primary)
                       .withValues(alpha: 0.15),
                   shape: BoxShape.circle,
                 ),
-                child: const Center(
-                  child: Text('🧬', style: TextStyle(fontSize: 18)),
+                child: Icon(
+                  Icons.insights_rounded,
+                  size: 17,
+                  color: hasPatterns ? colors.accent : colors.primary,
                 ),
               ),
-              const SizedBox(width: 12),
+              const SizedBox(width: 11),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
                       'Pattern Intelligence',
-                      style: GoogleFonts.cormorantGaramond(
-                        fontSize: 20,
-                        fontWeight: FontWeight.w700,
-                        color: colors.onSurface,
-                        letterSpacing: -0.3,
-                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: LunaTypography.cardTitle(colors.onSurface, fontSize: 20),
                     ),
                     Text(
                       hasPatterns
                           ? 'Longitudinal biomarker discoveries'
                           : 'Personal pattern calibration',
-                      style: GoogleFonts.dmSans(
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: LunaTypography.label(
+                        colors.onSurface.withValues(alpha: 0.5),
                         fontSize: 11,
-                        color: colors.onSurface.withValues(alpha: 0.45),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                decoration: BoxDecoration(
-                  color: (hasPatterns ? colors.accent : colors.primary)
-                      .withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(
-                    color: (hasPatterns ? colors.accent : colors.primary)
-                        .withValues(alpha: 0.25),
-                    width: 1,
-                  ),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Container(
-                      width: 6,
-                      height: 6,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: hasPatterns ? colors.accent : colors.primary,
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    Text(
-                      hasPatterns
-                          ? '${patternProfile.patterns.length} Identified'
-                          : '$totalLogs/7 Check-ins',
-                      style: GoogleFonts.dmSans(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w600,
-                        color: hasPatterns ? colors.accent : colors.primary,
+                        fontWeight: FontWeight.w500,
                       ),
                     ),
                   ],
@@ -2879,15 +3014,17 @@ class _DiscoveredPatternsCard extends StatelessWidget {
               ),
             ],
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 10),
+          statusPill,
+          const SizedBox(height: 14),
 
           if (!hasPatterns) ...[
             // Calibration / Learning State (Calm, dignified, honest)
             Container(
-              padding: const EdgeInsets.all(16),
+              padding: const EdgeInsets.all(15),
               decoration: BoxDecoration(
                 color: colors.background.withValues(alpha: 0.4),
-                borderRadius: BorderRadius.circular(16),
+                borderRadius: BorderRadius.circular(LunaTokens.radiusInset),
                 border: Border.all(
                   color: colors.onSurface.withValues(alpha: 0.05),
                 ),
@@ -2899,9 +3036,9 @@ class _DiscoveredPatternsCard extends StatelessWidget {
                     totalLogs == 0
                         ? 'Luna tracks your mood, energy, and symptoms across cycle phases to identify your personal patterns with biological precision.'
                         : 'Luna needs at least 7 daily check-ins with symptoms or wellness data across different phases to detect your personal hormonal rhythm without guessing ($totalLogs of 7 logged with symptoms or mood).',
-                    style: GoogleFonts.dmSans(
+                    style: LunaTypography.body(
+                      colors.onSurface.withValues(alpha: 0.68),
                       fontSize: 12,
-                      color: colors.onSurface.withValues(alpha: 0.65),
                       height: 1.5,
                     ),
                   ),
@@ -2927,11 +3064,11 @@ class _DiscoveredPatternsCard extends StatelessWidget {
                       Expanded(
                         child: Text(
                           '$totalLogs of 7 wellness check-ins logged',
-                          style: GoogleFonts.dmSans(
+                          style: LunaTypography.label(
+                            colors.onSurface.withValues(alpha: 0.5),
                             fontSize: 11,
                             fontWeight: FontWeight.w500,
-                            color: colors.onSurface.withValues(alpha: 0.45),
-                          ),
+                          ).copyWith(fontFeatures: LunaTypography.liningDigits),
                         ),
                       ),
                       const SizedBox(width: 8),
@@ -2939,22 +3076,22 @@ class _DiscoveredPatternsCard extends StatelessWidget {
                         totalLogs < 7
                             ? '${7 - totalLogs} more needed'
                             : 'Analyzing trends',
-                        style: GoogleFonts.dmSans(
+                        style: LunaTypography.label(
+                          colors.accent,
                           fontSize: 11,
                           fontWeight: FontWeight.w600,
-                          color: colors.accent,
-                        ),
+                        ).copyWith(fontFeatures: LunaTypography.liningDigits),
                       ),
                     ],
                   ),
 
                   const SizedBox(height: 14),
                   Text(
-                    'Upcoming discoveries:',
-                    style: GoogleFonts.dmSans(
+                    'Upcoming discoveries',
+                    style: LunaTypography.label(
+                      colors.onSurface.withValues(alpha: 0.48),
                       fontSize: 11,
-                      fontWeight: FontWeight.w500,
-                      color: colors.onSurface.withValues(alpha: 0.4),
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
                   const SizedBox(height: 8),
@@ -2963,13 +3100,13 @@ class _DiscoveredPatternsCard extends StatelessWidget {
                     runSpacing: 6,
                     children: [
                       _PatternPreviewBadge(
-                          icon: '📉', label: 'Energy dips', colors: colors),
+                          iconData: Icons.trending_down_rounded, label: 'Energy dips', colors: colors),
                       _PatternPreviewBadge(
-                          icon: '⚡', label: 'Stamina peaks', colors: colors),
+                          iconData: Icons.bolt_rounded, label: 'Stamina peaks', colors: colors),
                       _PatternPreviewBadge(
-                          icon: '💜', label: 'Mood shifts', colors: colors),
+                          iconData: Icons.favorite_outline_rounded, label: 'Mood shifts', colors: colors),
                       _PatternPreviewBadge(
-                          icon: '🩸', label: 'Cramp patterns', colors: colors),
+                          iconData: Icons.water_drop_outlined, label: 'Cramp patterns', colors: colors),
                     ],
                   ),
                 ],
@@ -3003,17 +3140,21 @@ class _DiscoveredPatternsCard extends StatelessWidget {
           ],
         ],
       ),
-    ).animate().fadeIn(duration: 400.ms).slideY(begin: 0.05);
+    ).lunaEntrance(
+      context,
+      play: LunaMotion.claimFirstEntrance(context, 'insights'),
+      slideY: 0.03,
+    );
   }
 }
 
 class _PatternPreviewBadge extends StatelessWidget {
-  final String icon;
+  final IconData iconData;
   final String label;
   final PhaseColors colors;
 
   const _PatternPreviewBadge({
-    required this.icon,
+    required this.iconData,
     required this.label,
     required this.colors,
   });
@@ -3021,23 +3162,27 @@ class _PatternPreviewBadge extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5.5),
       decoration: BoxDecoration(
-        color: colors.onSurface.withValues(alpha: 0.04),
+        color: colors.onSurface.withValues(alpha: 0.045),
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: colors.onSurface.withValues(alpha: 0.05)),
+        border: Border.all(color: colors.onSurface.withValues(alpha: 0.06)),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Text(icon, style: const TextStyle(fontSize: 12)),
+          Icon(iconData, size: 13, color: colors.accent.withValues(alpha: 0.85)),
           const SizedBox(width: 6),
-          Text(
-            label,
-            style: GoogleFonts.dmSans(
-              fontSize: 11,
-              fontWeight: FontWeight.w500,
-              color: colors.onSurface.withValues(alpha: 0.6),
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: LunaTypography.label(
+                colors.onSurface.withValues(alpha: 0.68),
+                fontSize: 11,
+                fontWeight: FontWeight.w500,
+              ),
             ),
           ),
         ],
@@ -3070,8 +3215,8 @@ class _PatternTileState extends State<_PatternTile> {
     final isConfirmed = pattern.confidence.contains('Confirmed') || pattern.confidence.contains('High');
 
     return AnimatedContainer(
-      duration: const Duration(milliseconds: 250),
-      curve: Curves.easeInOut,
+      duration: LunaMotion.duration(context, LunaMotion.standard),
+      curve: LunaMotion.easeOut,
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
         color: colors.background.withValues(alpha: 0.55),
@@ -3217,14 +3362,14 @@ class _PatternTileState extends State<_PatternTile> {
                   children: [
                     Row(
                       children: [
-                        const Text('🧬', style: TextStyle(fontSize: 12)),
+                        Icon(Icons.insights_rounded, size: 13, color: colors.accent),
                         const SizedBox(width: 6),
                         Text(
                           'Endocrine Mechanism',
-                          style: GoogleFonts.dmSans(
+                          style: LunaTypography.label(
+                            colors.accent,
                             fontSize: 11,
                             fontWeight: FontWeight.w700,
-                            color: colors.accent,
                             letterSpacing: 0.2,
                           ),
                         ),

@@ -8,6 +8,7 @@ import '../models/log_entry.dart';
 import '../models/luna_memory_entry.dart';
 import '../models/period_entry.dart';
 import '../models/user_profile.dart';
+import 'chat_history_service.dart';
 import 'cycle_engine.dart';
 import 'storage_service.dart';
 
@@ -54,6 +55,7 @@ class _LocalSnapshotState {
   final List<LunaMemoryEntry> memories;
   final Map<String, dynamic> syncMeta;
   final List<Map<String, dynamic>> chatSession;
+  final List<Map<String, dynamic>> customScienceTiles;
   final bool unknownCycle;
   final bool unknownPeriod;
   final String diet;
@@ -69,6 +71,7 @@ class _LocalSnapshotState {
     required this.memories,
     required this.syncMeta,
     required this.chatSession,
+    this.customScienceTiles = const [],
     required this.unknownCycle,
     required this.unknownPeriod,
     required this.diet,
@@ -89,6 +92,7 @@ class _MergedVaultState {
   final String dietPreference;
   final bool onboardingComplete;
   final List<Map<String, dynamic>> chatSession;
+  final List<Map<String, dynamic>> customScienceTiles;
   final Map<String, dynamic> syncMeta;
   final Map<String, dynamic> notifications;
   final Map<String, int> refinement;
@@ -105,6 +109,7 @@ class _MergedVaultState {
     required this.dietPreference,
     required this.onboardingComplete,
     required this.chatSession,
+    this.customScienceTiles = const [],
     required this.syncMeta,
     required this.notifications,
     required this.refinement,
@@ -320,6 +325,7 @@ class CloudGroundTruthService {
           localDiet: localSnapshot.diet,
           localOnboarded: localSnapshot.onboardingComplete,
           localChat: localSnapshot.chatSession,
+          localCustomScience: localSnapshot.customScienceTiles,
           localNotifications: localSnapshot.notifications,
           localRefinement: localSnapshot.refinement,
           localMeta: adjustedLocalMeta,
@@ -385,6 +391,8 @@ class CloudGroundTruthService {
               'notifications': merged.notifications,
           },
           'chat_session': merged.chatSession,
+          if (merged.customScienceTiles.isNotEmpty)
+            'custom_science_tiles': merged.customScienceTiles,
           'snapshot_at': now.toIso8601String(),
         };
 
@@ -439,6 +447,7 @@ class CloudGroundTruthService {
                 'legacy_starts_migrated': true,
                 'diet_preference': merged.dietPreference,
                 'last_chat_session': jsonEncode(merged.chatSession),
+                'custom_science_tiles': jsonEncode(merged.customScienceTiles),
                 'cloud_sync_id': syncId.trim(),
                 'last_cloud_sync_time': now.toIso8601String(),
                 'sync_meta_v1': jsonEncode(merged.syncMeta),
@@ -657,6 +666,12 @@ class CloudGroundTruthService {
         'chat_count',
         legacyEmptyAllowed: true,
       );
+      final customScience = (snapshot['custom_science_tiles'] is List)
+          ? (snapshot['custom_science_tiles'] as List)
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList()
+          : const <Map<String, dynamic>>[];
       final diet = settings['diet_preference'] as String? ??
           baseline['diet_preference'] as String? ??
           'veg';
@@ -703,6 +718,7 @@ class CloudGroundTruthService {
         'legacy_starts_migrated': true,
         'diet_preference': diet,
         'last_chat_session': jsonEncode(chat),
+        'custom_science_tiles': jsonEncode(customScience),
         'cloud_sync_id': syncId.trim(),
         'last_cloud_sync_time': now.toIso8601String(),
         'sync_meta_v1': jsonEncode(normalizedMeta),
@@ -777,6 +793,7 @@ class CloudGroundTruthService {
     required String localDiet,
     required bool localOnboarded,
     required List<Map<String, dynamic>> localChat,
+    List<Map<String, dynamic>> localCustomScience = const [],
     required Map<String, dynamic> localNotifications,
     required Map<String, int> localRefinement,
     required Map<String, dynamic> localMeta,
@@ -803,6 +820,7 @@ class CloudGroundTruthService {
         dietPreference: localDiet,
         onboardingComplete: localOnboarded,
         chatSession: localChat,
+        customScienceTiles: localCustomScience,
         syncMeta: normedLocalMeta,
         notifications: localNotifications,
         refinement: localRefinement,
@@ -853,6 +871,10 @@ class CloudGroundTruthService {
           .toList();
       final remoteChat = ((snapshot['chat_session'] as List?) ?? const [])
           .map((e) => Map<String, dynamic>.from(e as Map))
+          .toList();
+      final remoteCustomScience = ((snapshot['custom_science_tiles'] as List?) ?? const [])
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
           .toList();
 
       final remoteUpdatedIso = _snapshotFallbackIso(
@@ -1260,6 +1282,7 @@ class CloudGroundTruthService {
           : {...remoteRef, ...localRefinement};
 
       final mergedChat = _mergeChatSessions(localChat, remoteChat);
+      final mergedScienceTiles = _mergeScienceTileMaps(localCustomScience, remoteCustomScience);
       if (useRemoteProfile ||
           mergedProfile.lastPeriodStart != localProfile.lastPeriodStart?.toCalendarDate() ||
           unknownCycle != localUnknownCycle ||
@@ -1267,7 +1290,8 @@ class CloudGroundTruthService {
           diet != localDiet ||
           onboarded != localOnboarded ||
           jsonEncode(mergedNotifications) != jsonEncode(localNotifications) ||
-          jsonEncode(mergedChat) != jsonEncode(localChat)) {
+          jsonEncode(mergedChat) != jsonEncode(localChat) ||
+          jsonEncode(mergedScienceTiles) != jsonEncode(localCustomScience)) {
         mergedRemoteChanges = true;
       }
 
@@ -1293,6 +1317,7 @@ class CloudGroundTruthService {
         dietPreference: diet,
         onboardingComplete: onboarded,
         chatSession: mergedChat,
+        customScienceTiles: mergedScienceTiles,
         syncMeta: mergedMeta,
         notifications: mergedNotifications,
         refinement: mergedRefinement,
@@ -1401,6 +1426,9 @@ class CloudGroundTruthService {
     final memories = tables['luna_memories']!.map(LunaMemoryEntry.fromMap).toList();
     final syncMeta = StorageService.getSyncMeta();
     final chatSession = StorageService.getLastChatSession();
+    final customScience = StorageService.getCustomScienceTiles()
+        .map((e) => e.toCustomMap())
+        .toList();
     final unknownCycle = StorageService.isCycleLengthUnknown();
     final unknownPeriod = StorageService.isPeriodLengthUnknown();
     final diet = StorageService.dietPreference;
@@ -1414,6 +1442,7 @@ class CloudGroundTruthService {
       'logs': logs.map((e) => e.toMap()).toList(),
       'memories': memories.map((e) => e.toMap()).toList(),
       'chat': chatSession,
+      'customScience': customScience,
       'unknownCycle': unknownCycle,
       'unknownPeriod': unknownPeriod,
       'diet': diet,
@@ -1428,6 +1457,7 @@ class CloudGroundTruthService {
       memories: memories,
       syncMeta: syncMeta,
       chatSession: chatSession,
+      customScienceTiles: customScience,
       unknownCycle: unknownCycle,
       unknownPeriod: unknownPeriod,
       diet: diet,
@@ -1724,30 +1754,38 @@ class CloudGroundTruthService {
     return best;
   }
 
+  static List<Map<String, dynamic>> _mergeScienceTileMaps(
+    List<Map<String, dynamic>> localTiles,
+    List<Map<String, dynamic>> remoteTiles,
+  ) {
+    if (localTiles.isEmpty) return remoteTiles;
+    if (remoteTiles.isEmpty) return localTiles;
+    final seen = <String>{};
+    final merged = <Map<String, dynamic>>[];
+    for (final t in [...localTiles, ...remoteTiles]) {
+      final id = t['id']?.toString() ?? '';
+      final qKey = (t['question']?.toString() ?? '').trim().toLowerCase();
+      final key = id.isNotEmpty ? 'id:$id' : 'q:$qKey';
+      if (seen.add(key)) {
+        if (qKey.isEmpty || seen.add('q:$qKey')) {
+          merged.add(t);
+        }
+      }
+    }
+    return merged;
+  }
+
   static List<Map<String, dynamic>> _mergeChatSessions(
     List<Map<String, dynamic>> localChat,
     List<Map<String, dynamic>> remoteChat,
   ) {
-    if (localChat.isEmpty) return remoteChat;
-    if (remoteChat.isEmpty) return localChat;
-    final seen = <String>{};
-    final combined = <Map<String, dynamic>>[];
-    for (final msg in [...localChat, ...remoteChat]) {
-      final key = '${msg['time'] ?? ''}|${msg['isUser'] ?? ''}|${msg['text'] ?? ''}';
-      if (seen.add(key)) {
-        combined.add(msg);
-      }
-    }
-    if (combined.every((m) => m['time'] is String && DateTime.tryParse(m['time'] as String) != null)) {
-      combined.sort((a, b) => DateTime.parse(a['time'] as String)
-          .toUtc()
-          .compareTo(DateTime.parse(b['time'] as String).toUtc()));
-    } else if (remoteChat.length > localChat.length) {
-      return remoteChat.length > 60 ? remoteChat.sublist(remoteChat.length - 60) : remoteChat;
-    } else {
-      return localChat.length > 60 ? localChat.sublist(localChat.length - 60) : localChat;
-    }
-    return combined.length > 60 ? combined.sublist(combined.length - 60) : combined;
+    if (localChat.isEmpty) return ChatHistoryService.migrateAndNormalize(remoteChat);
+    if (remoteChat.isEmpty) return ChatHistoryService.migrateAndNormalize(localChat);
+    final normalized = ChatHistoryService.migrateAndNormalize([...localChat, ...remoteChat]);
+    return ChatHistoryService.trimPreservingWholeDays(
+      normalized,
+      maxMessages: ChatHistoryService.maxPersistedMessages,
+    );
   }
 
   static String _periodHash(PeriodEntry p) => jsonEncode(p.toMap());

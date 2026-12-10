@@ -19,6 +19,7 @@ import '../../core/services/notification_service.dart';
 import '../../core/services/portable_backup_service.dart';
 import '../../core/services/storage_service.dart';
 import '../../core/services/vault_merge_planner.dart';
+import '../../core/theme/luna_tokens.dart';
 
 /// Test hooks for platform file-picker and OS share channels.
 class VaultFileActions {
@@ -119,15 +120,24 @@ class _VaultSheetFrame extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    final bottomSafe = MediaQuery.paddingOf(context).bottom;
+    final gutter = LunaTokens.pageGutter(context);
     return Container(
       constraints: BoxConstraints(
-        maxHeight: MediaQuery.of(context).size.height * 0.88,
+        maxHeight: MediaQuery.sizeOf(context).height * 0.9,
       ),
-      padding: EdgeInsets.fromLTRB(22, 16, 22, 24 + bottomInset),
+      padding: EdgeInsets.fromLTRB(
+        gutter,
+        14,
+        gutter,
+        20 + (bottomInset > 0 ? bottomInset : bottomSafe),
+      ),
       decoration: BoxDecoration(
         color: colors.surface,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
+        borderRadius: const BorderRadius.vertical(
+          top: Radius.circular(LunaTokens.radiusHero),
+        ),
         border: Border.all(color: colors.primary.withValues(alpha: 0.22)),
       ),
       child: Column(
@@ -139,27 +149,23 @@ class _VaultSheetFrame extends StatelessWidget {
               width: 38,
               height: 4,
               decoration: BoxDecoration(
-                color: colors.onSurface.withValues(alpha: 0.2),
-                borderRadius: BorderRadius.circular(2),
+                color: colors.onSurface.withValues(alpha: 0.22),
+                borderRadius: BorderRadius.circular(LunaTokens.radiusPill),
               ),
             ),
           ),
-          const SizedBox(height: 18),
+          const SizedBox(height: 16),
           Text(
             title,
-            style: GoogleFonts.cormorantGaramond(
-              fontSize: 23,
-              fontWeight: FontWeight.w700,
-              color: colors.onSurface,
-            ),
+            style: LunaTypography.cardTitle(colors.onSurface, fontSize: 23),
           ),
           if (subtitle != null) ...[
             const SizedBox(height: 4),
             Text(
               subtitle!,
-              style: GoogleFonts.dmSans(
+              style: LunaTypography.body(
+                colors.onSurface.withValues(alpha: 0.66),
                 fontSize: 13,
-                color: colors.onSurface.withValues(alpha: 0.62),
                 height: 1.45,
               ),
             ),
@@ -202,70 +208,77 @@ class _VaultOptionTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tint = destructive
-        ? const Color(0xFFD94F6E)
+        ? const Color(0xFFE07D7D)
         : (highlight ? colors.accent : colors.primary);
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(18),
-      child: Container(
-        margin: const EdgeInsets.only(bottom: 10),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
-        decoration: BoxDecoration(
-          color: highlight
-              ? colors.primary.withValues(alpha: 0.14)
-              : colors.background.withValues(alpha: 0.45),
-          borderRadius: BorderRadius.circular(18),
-          border: Border.all(
-            color: highlight
-                ? colors.primary.withValues(alpha: 0.45)
-                : colors.onSurface.withValues(alpha: 0.08),
-          ),
-        ),
-        child: Row(
-          children: [
-            Container(
-              width: 36,
-              height: 36,
-              decoration: BoxDecoration(
-                color: tint.withValues(alpha: 0.14),
-                borderRadius: BorderRadius.circular(11),
-              ),
-              child: Icon(icon, size: 18, color: tint),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    title,
-                    style: GoogleFonts.dmSans(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
-                      color: destructive
-                          ? const Color(0xFFD94F6E)
-                          : colors.onSurface,
-                    ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    subtitle,
-                    style: GoogleFonts.dmSans(
-                      fontSize: 12,
-                      color: colors.onSurface.withValues(alpha: 0.56),
-                      height: 1.35,
-                    ),
-                  ),
-                ],
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Material(
+        color: highlight
+            ? colors.primary.withValues(alpha: 0.14)
+            : colors.background.withValues(alpha: 0.48),
+        borderRadius: BorderRadius.circular(LunaTokens.radiusInset),
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(LunaTokens.radiusInset),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(LunaTokens.radiusInset),
+              border: Border.all(
+                color: highlight
+                    ? colors.primary.withValues(alpha: 0.42)
+                    : colors.onSurface.withValues(alpha: 0.08),
               ),
             ),
-            trailing ??
-                Icon(
-                  Icons.chevron_right_rounded,
-                  size: 18,
-                  color: colors.onSurface.withValues(alpha: 0.3),
+            child: Row(
+              children: [
+                Container(
+                  width: 36,
+                  height: 36,
+                  decoration: BoxDecoration(
+                    color: tint.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(11),
+                  ),
+                  child: Icon(icon, size: 18, color: tint),
                 ),
-          ],
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        title,
+                        style: LunaTypography.body(
+                          destructive
+                              ? const Color(0xFFE07D7D)
+                              : colors.onSurface,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          height: 1.3,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        subtitle,
+                        style: LunaTypography.body(
+                          colors.onSurface.withValues(alpha: 0.6),
+                          fontSize: 12,
+                          height: 1.38,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 6),
+                trailing ??
+                    Icon(
+                      Icons.chevron_right_rounded,
+                      size: 18,
+                      color: colors.onSurface.withValues(alpha: 0.36),
+                    ),
+              ],
+            ),
+          ),
         ),
       ),
     );
@@ -416,15 +429,15 @@ class _CountChip extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
       decoration: BoxDecoration(
         color: colors.primary.withValues(alpha: 0.14),
-        borderRadius: BorderRadius.circular(20),
+        borderRadius: BorderRadius.circular(LunaTokens.radiusPill),
       ),
       child: Text(
         label,
-        style: GoogleFonts.dmSans(
+        style: LunaTypography.label(
+          colors.accent,
           fontSize: 11.5,
           fontWeight: FontWeight.w600,
-          color: colors.accent,
-        ),
+        ).copyWith(fontFeatures: LunaTypography.liningDigits),
       ),
     );
   }
@@ -1103,85 +1116,93 @@ class _StrategyChoiceCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        margin: const EdgeInsets.only(bottom: 10),
-        padding: const EdgeInsets.all(14),
-        decoration: BoxDecoration(
-          color: selected
-              ? colors.primary.withValues(alpha: 0.14)
-              : colors.background.withValues(alpha: 0.45),
-          borderRadius: BorderRadius.circular(18),
-          border: Border.all(
-            color: selected
-                ? colors.primary.withValues(alpha: 0.6)
-                : colors.onSurface.withValues(alpha: 0.08),
-          ),
-        ),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Icon(
-              selected
-                  ? Icons.radio_button_checked_rounded
-                  : Icons.radio_button_off_rounded,
-              size: 20,
-              color: selected
-                  ? colors.accent
-                  : colors.onSurface.withValues(alpha: 0.35),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Wrap(
-                    spacing: 8,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      Text(
-                        title,
-                        style: GoogleFonts.dmSans(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w700,
-                          color: colors.onSurface,
-                        ),
-                      ),
-                      if (badge != null)
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 2,
-                          ),
-                          decoration: BoxDecoration(
-                            color: colors.primary.withValues(alpha: 0.22),
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          child: Text(
-                            badge!,
-                            style: GoogleFonts.dmSans(
-                              fontSize: 10,
-                              fontWeight: FontWeight.w700,
-                              color: colors.accent,
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    subtitle,
-                    style: GoogleFonts.dmSans(
-                      fontSize: 12,
-                      color: colors.onSurface.withValues(alpha: 0.6),
-                      height: 1.4,
-                    ),
-                  ),
-                ],
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Material(
+        color: selected
+            ? colors.primary.withValues(alpha: 0.14)
+            : colors.background.withValues(alpha: 0.48),
+        borderRadius: BorderRadius.circular(LunaTokens.radiusInset),
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(LunaTokens.radiusInset),
+          child: Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(LunaTokens.radiusInset),
+              border: Border.all(
+                color: selected
+                    ? colors.primary.withValues(alpha: 0.58)
+                    : colors.onSurface.withValues(alpha: 0.08),
               ),
             ),
-          ],
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(
+                  selected
+                      ? Icons.radio_button_checked_rounded
+                      : Icons.radio_button_off_rounded,
+                  size: 20,
+                  color: selected
+                      ? colors.accent
+                      : colors.onSurface.withValues(alpha: 0.4),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text(
+                            title,
+                            style: LunaTypography.body(
+                              colors.onSurface,
+                              fontSize: 14,
+                              fontWeight: FontWeight.w700,
+                              height: 1.25,
+                            ),
+                          ),
+                          if (badge != null)
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: colors.primary.withValues(alpha: 0.22),
+                                borderRadius:
+                                    BorderRadius.circular(LunaTokens.radiusPill),
+                              ),
+                              child: Text(
+                                badge!,
+                                style: LunaTypography.eyebrow(
+                                  colors.accent,
+                                  fontSize: 10,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        subtitle,
+                        style: LunaTypography.body(
+                          colors.onSurface.withValues(alpha: 0.65),
+                          fontSize: 12.5,
+                          height: 1.4,
+                        ).copyWith(fontFeatures: LunaTypography.liningDigits),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
         ),
       ),
     );
@@ -1341,7 +1362,7 @@ Future<void> showExportPortableBackupSheet(
         backgroundColor: colors.surface,
         content: Text(
           'Encrypted .luna backup ready.',
-          style: GoogleFonts.dmSans(color: colors.onSurface),
+          style: LunaTypography.body(colors.onSurface, fontSize: 13.5),
         ),
       ),
     );
@@ -1352,7 +1373,7 @@ Future<void> showExportPortableBackupSheet(
         backgroundColor: colors.surface,
         content: Text(
           'Could not export backup ($e).',
-          style: GoogleFonts.dmSans(color: const Color(0xFFD94F6E)),
+          style: LunaTypography.body(const Color(0xFFE07D7D), fontSize: 13.5),
         ),
       ),
     );
@@ -1375,7 +1396,7 @@ Future<void> showImportPortableBackupSheet(
         backgroundColor: colors.surface,
         content: Text(
           'Could not open file ($e).',
-          style: GoogleFonts.dmSans(color: const Color(0xFFD94F6E)),
+          style: LunaTypography.body(const Color(0xFFE07D7D), fontSize: 13.5),
         ),
       ),
     );
@@ -1405,7 +1426,7 @@ Future<void> showImportPortableBackupSheet(
         backgroundColor: colors.surface,
         content: Text(
           e.message,
-          style: GoogleFonts.dmSans(color: const Color(0xFFD94F6E)),
+          style: LunaTypography.body(const Color(0xFFE07D7D), fontSize: 13.5),
         ),
       ),
     );
@@ -1703,7 +1724,11 @@ class _PasswordPromptDialogState extends State<_PasswordPromptDialog> {
           },
           child: Text(
             widget.confirmLabel,
-            style: GoogleFonts.dmSans(fontWeight: FontWeight.w700),
+            style: LunaTypography.label(
+              widget.colors.accent,
+              fontSize: 13,
+              fontWeight: FontWeight.w700,
+            ),
           ),
         ),
       ],
@@ -1760,8 +1785,9 @@ class _AccountPortabilitySheetState extends State<_AccountPortabilitySheet> {
         backgroundColor: widget.colors.surface,
         content: Text(
           text,
-          style: GoogleFonts.dmSans(
-            color: error ? const Color(0xFFD94F6E) : widget.colors.onSurface,
+          style: LunaTypography.body(
+            error ? const Color(0xFFE07D7D) : widget.colors.onSurface,
+            fontSize: 13.5,
           ),
         ),
       ),

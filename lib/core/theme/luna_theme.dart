@@ -97,28 +97,32 @@ class LunaTheme {
   }
 
   static TextTheme _buildTextTheme(Color onSurface) {
+    const lining = <FontFeature>[
+      FontFeature.liningFigures(),
+      FontFeature.tabularFigures(),
+    ];
     return TextTheme(
       displayLarge: GoogleFonts.cormorantGaramond(
         fontSize: 48,
         fontWeight: FontWeight.w700,
         color: onSurface,
         letterSpacing: -0.5,
-      ),
+      ).copyWith(fontFeatures: lining),
       displayMedium: GoogleFonts.cormorantGaramond(
         fontSize: 36,
         fontWeight: FontWeight.w600,
         color: onSurface,
-      ),
+      ).copyWith(fontFeatures: lining),
       displaySmall: GoogleFonts.cormorantGaramond(
         fontSize: 28,
         fontWeight: FontWeight.w600,
         color: onSurface,
-      ),
+      ).copyWith(fontFeatures: lining),
       headlineLarge: GoogleFonts.cormorantGaramond(
         fontSize: 24,
         fontWeight: FontWeight.w600,
         color: onSurface,
-      ),
+      ).copyWith(fontFeatures: lining),
       headlineMedium: GoogleFonts.dmSans(
         fontSize: 20,
         fontWeight: FontWeight.w700,

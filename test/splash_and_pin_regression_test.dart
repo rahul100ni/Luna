@@ -11,6 +11,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:luna_app/core/constants/phase_constants.dart';
 import 'package:luna_app/core/models/user_profile.dart';
+import 'package:luna_app/core/services/admin_auth_service.dart';
 import 'package:luna_app/core/services/admin_pin_service.dart';
 import 'package:luna_app/core/services/cloud_ground_truth_service.dart';
 import 'package:luna_app/core/services/deepseek_service.dart';
@@ -110,34 +111,104 @@ Widget _wrapRouter(Widget initialScreen) {
   return ProviderScope(child: MaterialApp.router(routerConfig: router));
 }
 
-MockClient _versionsMockClient() {
+MockClient _centralAdminMockClient({
+  String activePassword = 'LunaPassword!26',
+  int maxFailed = 5,
+}) {
+  int failedAttempts = 0;
+  bool locked = false;
+  int pwdVer = 1;
   return MockClient((req) async {
-    if (req.url.path.endsWith('/luna/versions.json') && req.method == 'GET') {
+    if (req.url.path.endsWith('/versions') ||
+        req.url.path.endsWith('/luna/versions.json')) {
+      final list = [
+        {
+          'id': 'v_latest',
+          'version': 'v1.2.25',
+          'notes': 'Latest stable build',
+          'url': 'https://example.com/Luna-arm64-v8a.apk',
+          'date': '2026-04-01T10:00:00Z',
+        },
+        {
+          'id': 'v_prev',
+          'version': 'v1.2.24',
+          'notes': 'Current release',
+          'url': 'https://example.com/Luna-1.2.24-arm64-v8a.apk',
+          'date': '2026-03-15T10:00:00Z',
+        },
+      ];
       return http.Response(
-        jsonEncode({
-          'v_latest': {
-            'version': 'v1.2.0',
-            'description': 'Latest stable build',
-            'url': 'https://example.com/Luna-arm64-v8a.apk',
-            'date': '2026-04-01T10:00:00Z',
-          },
-          'v_prev': {
-            'version': 'v1.1.28',
-            'description': 'Current release',
-            'url': 'https://example.com/Luna-1.1.28-arm64-v8a.apk',
-            'date': '2026-03-15T10:00:00Z',
-          },
-        }),
+        req.url.path.endsWith('/versions')
+            ? jsonEncode({'versions': list})
+            : jsonEncode({
+                'v_latest': {
+                  'version': 'v1.2.25',
+                  'description': 'Latest stable build',
+                  'url': 'https://example.com/Luna-arm64-v8a.apk',
+                  'date': '2026-04-01T10:00:00Z',
+                },
+                'v_prev': {
+                  'version': 'v1.2.24',
+                  'description': 'Current release',
+                  'url': 'https://example.com/Luna-1.2.24-arm64-v8a.apk',
+                  'date': '2026-03-15T10:00:00Z',
+                },
+              }),
         200,
       );
     }
-    if (req.url.path.endsWith('/luna/telemetry/events.json') ||
-        req.url.path.endsWith('/luna/config/apiKey.json')) {
-      return http.Response('null', 200);
+    if (req.url.path.endsWith('/admin/status')) {
+      return http.Response(
+        jsonEncode({'configured': true, 'passwordVersion': pwdVer}),
+        200,
+      );
+    }
+    if (req.url.path.endsWith('/admin/login')) {
+      if (locked) {
+        return http.Response(
+          jsonEncode({'error': 'Too many attempts', 'retryAfterSeconds': 120}),
+          429,
+        );
+      }
+      final body = jsonDecode(req.body) as Map<String, dynamic>;
+      if (body['password'] == activePassword) {
+        failedAttempts = 0;
+        return http.Response(
+          jsonEncode({
+            'adminToken': 'tok_v$pwdVer',
+            'expiresAt': DateTime.now().toUtc().add(const Duration(hours: 1)).toIso8601String(),
+            'passwordVersion': pwdVer,
+          }),
+          200,
+        );
+      }
+      failedAttempts++;
+      if (failedAttempts >= maxFailed) {
+        locked = true;
+        return http.Response(
+          jsonEncode({'error': 'Too many attempts', 'retryAfterSeconds': 120}),
+          429,
+        );
+      }
+      return http.Response(
+        jsonEncode({'error': 'Invalid admin password · ${maxFailed - failedAttempts} left'}),
+        401,
+      );
+    }
+    if (req.url.path.endsWith('/admin/telemetry')) {
+      return http.Response(jsonEncode({'events': {}}), 200);
+    }
+    if (req.url.path.endsWith('/admin/config/ai')) {
+      return http.Response(
+        jsonEncode({'hasApiKey': true, 'maskedKey': 'sk-t...1234'}),
+        200,
+      );
     }
     return http.Response('null', 404);
   });
 }
+
+MockClient _versionsMockClient() => _centralAdminMockClient();
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -161,6 +232,7 @@ void main() {
     GoogleVaultService.resetForTest();
     GoogleAuthBridge.resetForTest();
     VaultFileActions.resetForTest();
+    AdminAuthService.resetForTest();
     pinStore = _MemoryPinStore();
     AdminPinService.resetForTest(pinStore);
     AdminPinService.iterationsOverride = 1000;
@@ -172,6 +244,7 @@ void main() {
     GoogleVaultService.resetForTest();
     GoogleAuthBridge.resetForTest();
     VaultFileActions.resetForTest();
+    AdminAuthService.resetForTest();
     AdminPinService.resetForTest();
     await StorageService.closeForTest();
     if (await tempDir.exists()) {
@@ -325,11 +398,11 @@ void main() {
   group('Issue 2 — Admin PIN Gate Scope & Full PIN Lifecycle', () {
     Future<void> openVersionManagerFromSettings(WidgetTester tester) async {
       await tester.scrollUntilVisible(
-        find.text('Luna v1.1.28'),
+        find.text('Luna v1.2.24'),
         250,
         scrollable: find.byType(Scrollable).first,
       );
-      final footer = find.text('Luna v1.1.28');
+      final footer = find.text('Luna v1.2.24');
       await tester.ensureVisible(footer);
       await tester.pump();
       for (var i = 0; i < 5; i++) {
@@ -349,21 +422,19 @@ void main() {
       await _settle(tester, steps: 6);
     }
 
-    Future<void> enterDigits(WidgetTester tester, String digits) async {
-      for (final ch in digits.split('')) {
-        await tester.tap(
-          find.descendant(
-            of: find.byType(Dialog),
-            matching: find.text(ch),
-          ),
-        );
-        await _settle(tester, steps: 2);
-      }
-      await _settle(tester, steps: 5);
+    Future<void> submitAdminPassword(WidgetTester tester, String pwd) async {
+      await tester.enterText(
+        find.byKey(const ValueKey('central-admin-password-field')),
+        pwd,
+      );
+      await tester.pump();
+      await tester.ensureVisible(find.text('Unlock Admin'));
+      await tester.tap(find.text('Unlock Admin'));
+      await _settle(tester, steps: 6);
     }
 
     testWidgets(
-      'Public VersionManagerScreen opens from Settings with NO PIN when Admin PIN is enabled, and public releases remain accessible',
+      'Public VersionManagerScreen opens from Settings without Admin login, and public releases remain accessible',
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(360, 740));
         addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -379,7 +450,6 @@ void main() {
               createdAt: DateTime(2026, 1, 1),
             ),
           );
-          await AdminPinService.setPin('1234');
         });
 
         await http.runWithClient(() async {
@@ -388,31 +458,35 @@ void main() {
 
           await openVersionManagerFromSettings(tester);
 
-          // MUST open VersionManagerScreen immediately without any PIN dialog!
+          // MUST open VersionManagerScreen immediately without any Admin dialog!
           expect(find.byType(VersionManagerScreen), findsOneWidget);
-          expect(find.text('Admin Access'), findsNothing);
+          expect(find.text('Central Admin Access'), findsNothing);
           expect(find.text('ADMIN'), findsNothing);
 
-          // Public release list & install/browser controls must be usable & refresh works without PIN.
-          expect(find.text('v1.2.0'), findsOneWidget);
+          // Public release list & install/browser controls stay usable without Admin credentials.
+          expect(find.text('v1.2.25'), findsOneWidget);
           expect(find.text('Latest stable build'), findsOneWidget);
           expect(find.text('LATEST'), findsOneWidget);
           expect(find.text('Install APK'), findsWidgets);
           expect(find.text('Browser'), findsWidgets);
           await tester.tap(find.byIcon(Icons.refresh_rounded));
           await _settle(tester, steps: 6);
-          expect(find.text('Admin Access'), findsNothing);
-          expect(find.text('v1.2.0'), findsOneWidget);
+          expect(find.text('Central Admin Access'), findsNothing);
+          expect(find.text('v1.2.25'), findsOneWidget);
           expect(tester.takeException(), isNull);
         }, () => _versionsMockClient());
       },
     );
 
     testWidgets(
-      '5-tap Admin unlock inside VersionManagerScreen enforces PIN, rejects wrong/cancel, allows close without PIN, persists across restart, and supports change + disable',
+      '5-tap Admin unlock enforces central password, blocks offline/wrong/cancel, requires re-auth after restart & lock',
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(360, 740));
         addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final client = _centralAdminMockClient(activePassword: 'CentralSecret!2026');
+        AdminAuthService.gatewayBaseUrlOverride = 'https://admin.example.test';
+        AdminAuthService.clientOverride = client;
 
         await tester.runAsync(() async {
           await StorageService.setOnboardingComplete();
@@ -425,7 +499,6 @@ void main() {
               createdAt: DateTime(2026, 1, 1),
             ),
           );
-          await AdminPinService.setPin('2468');
         });
 
         await http.runWithClient(() async {
@@ -433,18 +506,24 @@ void main() {
           await _settle(tester);
           await openVersionManagerFromSettings(tester);
           expect(find.byType(VersionManagerScreen), findsOneWidget);
-          expect(find.text('Admin Access'), findsNothing);
+          expect(find.text('Central Admin Access'), findsNothing);
 
-          // 1. 5-tap title inside VersionManagerScreen -> must prompt PIN
+          // 1. 5-tap title inside VersionManagerScreen -> must prompt Central Admin password
           await tapLunaUpdatesFiveTimes(tester);
-          expect(find.text('Admin Access'), findsOneWidget);
+          expect(find.text('Central Admin Access'), findsOneWidget);
 
-          // 2. Wrong PIN keeps dialog open & Admin Mode locked
-          await enterDigits(tester, '9999');
-          expect(find.textContaining('Incorrect PIN'), findsOneWidget);
+          // 2. Wrong password keeps dialog open & Admin Mode locked
+          await submitAdminPassword(tester, 'wrong-secret');
+          expect(find.textContaining('Invalid admin password'), findsOneWidget);
           expect(find.text('ADMIN'), findsNothing);
 
           // 3. Cancel closes dialog without unlocking Admin Mode
+          await tester.ensureVisible(
+            find.descendant(
+              of: find.byType(Dialog),
+              matching: find.text('Cancel'),
+            ),
+          );
           await tester.tap(
             find.descendant(
               of: find.byType(Dialog),
@@ -452,59 +531,23 @@ void main() {
             ),
           );
           await _settle(tester, steps: 4);
-          expect(find.text('Admin Access'), findsNothing);
+          expect(find.text('Central Admin Access'), findsNothing);
           expect(find.text('ADMIN'), findsNothing);
-          expect(find.text('v1.2.0'), findsOneWidget);
+          expect(find.text('v1.2.25'), findsOneWidget);
 
-          // 4. Correct 4-digit PIN unlocks Admin Mode
+          // 4. Correct central password unlocks Admin Mode (session stored only in memory)
           await tapLunaUpdatesFiveTimes(tester);
-          expect(find.text('Admin Access'), findsOneWidget);
-          await enterDigits(tester, '2468');
-          expect(find.text('Admin Access'), findsNothing);
+          expect(find.text('Central Admin Access'), findsOneWidget);
+          await submitAdminPassword(tester, 'CentralSecret!2026');
+          expect(find.text('Central Admin Access'), findsNothing);
           expect(find.text('ADMIN'), findsOneWidget);
 
-          // 5. Closing Admin Mode via 5-tap does NOT require PIN
+          // 5. Closing Admin Mode via 5-tap locks volatile session
           await tapLunaUpdatesFiveTimes(tester);
-          expect(find.text('Admin Access'), findsNothing);
           expect(find.text('ADMIN'), findsNothing);
+          expect(AdminAuthService.isUnlocked, isFalse);
 
-          // 6. Unlock again and change from 4-digit to 6-digit PIN
-          await tapLunaUpdatesFiveTimes(tester);
-          await enterDigits(tester, '2468');
-          expect(find.text('ADMIN'), findsOneWidget);
-
-          ScaffoldMessenger.of(
-            tester.element(find.byType(VersionManagerScreen)),
-          ).clearSnackBars();
-          await tester.pump();
-          await tester.scrollUntilVisible(
-            find.text('Change PIN'),
-            200,
-            scrollable: find.byType(Scrollable).first,
-          );
-          await Scrollable.ensureVisible(
-            tester.element(find.text('Change PIN')),
-            alignment: 0.4,
-          );
-          await tester.pump();
-          await tester.tap(find.text('Change PIN'));
-          await _settle(tester, steps: 4);
-
-          expect(find.text('Current PIN'), findsOneWidget);
-          await enterDigits(tester, '2468');
-
-          expect(find.text('New Admin PIN'), findsOneWidget);
-          await tester.tap(find.text('6 digits'));
-          await _settle(tester, steps: 2);
-          await enterDigits(tester, '654321');
-
-          expect(find.text('Confirm PIN'), findsOneWidget);
-          await enterDigits(tester, '111111');
-          expect(find.text('PINs did not match'), findsOneWidget);
-          await enterDigits(tester, '654321');
-          expect(find.text('6-DIGIT PIN'), findsOneWidget);
-
-          // 7. Simulate app restart (dispose widget tree, re-init StorageService, keep SecureKeyStore)
+          // 6. Simulated restart still requires password again (never unlocked via empty local storage!)
           await tester.pumpWidget(const SizedBox.shrink());
           await _settle(tester, steps: 4);
           await tester.runAsync(() async {
@@ -515,59 +558,31 @@ void main() {
           await tester.pumpWidget(_wrapRouter(const SettingsScreen()));
           await _settle(tester);
           await openVersionManagerFromSettings(tester);
-          expect(find.byType(VersionManagerScreen), findsOneWidget);
-          expect(find.text('Admin Access'), findsNothing);
-
           await tapLunaUpdatesFiveTimes(tester);
-          expect(find.text('Admin Access'), findsOneWidget);
-          expect(find.textContaining('6-digit'), findsOneWidget);
-          await enterDigits(tester, '654321');
-          expect(find.text('ADMIN'), findsOneWidget);
-
-          // 8. Disable PIN inside Admin Mode (wrong PIN reports remaining attempts; right PIN disables)
-          ScaffoldMessenger.of(
-            tester.element(find.byType(VersionManagerScreen)),
-          ).clearSnackBars();
-          await tester.pump();
-          await tester.scrollUntilVisible(
-            find.text('Disable PIN'),
-            200,
-            scrollable: find.byType(Scrollable).first,
-          );
-          await Scrollable.ensureVisible(
-            tester.element(find.text('Disable PIN')),
-            alignment: 0.4,
-          );
-          await tester.pump();
-          await tester.tap(find.text('Disable PIN'));
-          await _settle(tester, steps: 4);
-
-          await enterDigits(tester, '000000');
-          expect(find.textContaining('Incorrect PIN · 4 left'), findsOneWidget);
-          await enterDigits(tester, '654321');
-          expect(find.text('OFF'), findsOneWidget);
-
-          // 9. With PIN disabled, closing & 5-tapping unlocks Admin Mode with NO PIN dialog
-          await tapLunaUpdatesFiveTimes(tester);
-          expect(find.text('ADMIN'), findsNothing);
-          await tapLunaUpdatesFiveTimes(tester);
-          expect(find.text('Admin Access'), findsNothing);
+          expect(find.text('Central Admin Access'), findsOneWidget);
+          await submitAdminPassword(tester, 'CentralSecret!2026');
           expect(find.text('ADMIN'), findsOneWidget);
           expect(tester.takeException(), isNull);
-        }, () => _versionsMockClient());
+        }, () => client);
       },
     );
 
     testWidgets(
-      'Repeated wrong PIN attempts lock out after 5 failures and PIN dialog renders cleanly at 320x568 with 1.35x text scaling',
+      'Repeated wrong central passwords trigger 429 rate limit and dialog renders cleanly at 320x568 with 1.35x text scaling',
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(320, 568));
         addTearDown(() => tester.binding.setSurfaceSize(null));
 
         await tester.runAsync(() async {
           await StorageService.setOnboardingComplete();
-          await AdminPinService.setPin('135790');
         });
+
+        final client = _centralAdminMockClient(
+          activePassword: 'StrongAdminPassword!1',
+          maxFailed: 5,
+        );
+        AdminAuthService.gatewayBaseUrlOverride = 'https://admin.example.test';
+        AdminAuthService.clientOverride = client;
 
         await http.runWithClient(() async {
           await tester.pumpWidget(
@@ -589,27 +604,33 @@ void main() {
           await _settle(tester);
 
           await tapLunaUpdatesFiveTimes(tester);
-          expect(find.text('Admin Access'), findsOneWidget);
+          expect(find.text('Central Admin Access'), findsOneWidget);
 
           for (var attempt = 0; attempt < 4; attempt++) {
-            await enterDigits(tester, '000000');
+            await submitAdminPassword(tester, 'bad-attempt');
             expect(
-              find.text('Incorrect PIN · ${4 - attempt} left'),
+              find.text('Invalid admin password · ${4 - attempt} left'),
               findsOneWidget,
             );
           }
 
-          // 5th wrong attempt triggers cooldown lockout
-          await enterDigits(tester, '000000');
+          // 5th wrong attempt triggers server 429 cooldown lockout
+          await submitAdminPassword(tester, 'bad-attempt');
           expect(find.textContaining('Too many attempts'), findsOneWidget);
           expect(find.text('ADMIN'), findsNothing);
 
-          // Even the right PIN is blocked during cooldown
-          await enterDigits(tester, '135790');
+          // Even correct password is rejected during server rate limit cooldown
+          await submitAdminPassword(tester, 'StrongAdminPassword!1');
           expect(find.textContaining('Too many attempts'), findsOneWidget);
           expect(find.text('ADMIN'), findsNothing);
 
-          // Cancel, clear lockout for UI scaling verification, unlock Admin Mode, and verify zero overflow in Admin cards at 320x568 @ 1.35x.
+          // Fresh unlocked client verifies clean rendering inside Admin cards at 320x568 @ 1.35x
+          await tester.ensureVisible(
+            find.descendant(
+              of: find.byType(Dialog),
+              matching: find.text('Cancel'),
+            ),
+          );
           await tester.tap(
             find.descendant(
               of: find.byType(Dialog),
@@ -617,12 +638,14 @@ void main() {
             ),
           );
           await _settle(tester, steps: 4);
-          await tester.runAsync(() => AdminPinService.setPin('135790'));
+          AdminAuthService.clientOverride = _centralAdminMockClient(
+            activePassword: 'StrongAdminPassword!1',
+          );
           await tapLunaUpdatesFiveTimes(tester);
-          await enterDigits(tester, '135790');
+          await submitAdminPassword(tester, 'StrongAdminPassword!1');
           expect(find.text('ADMIN'), findsOneWidget);
           expect(tester.takeException(), isNull);
-        }, () => _versionsMockClient());
+        }, () => client);
       },
     );
   });

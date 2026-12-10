@@ -1,14 +1,13 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:google_fonts/google_fonts.dart';
 import '../../core/constants/phase_constants.dart';
 import '../../core/providers/cycle_provider.dart';
 import '../../core/providers/theme_provider.dart';
 import '../../core/services/deepseek_service.dart';
 import '../../core/services/storage_service.dart';
 import '../../core/services/cloud_ground_truth_service.dart';
+import '../../core/theme/luna_tokens.dart';
 
 class CycleNutritionSheet extends ConsumerStatefulWidget {
   const CycleNutritionSheet({super.key});
@@ -34,22 +33,31 @@ class _CycleNutritionSheetState extends ConsumerState<CycleNutritionSheet> {
   NutritionPrescription? _prescription;
 
   int _loadingMsgIndex = 0;
+  int _variation = 0;
+  int? _expandedMealIndex;
   Timer? _loadingTimer;
 
   static const _loadingMessages = [
-    'Analyzing hormonal metabolism...',
-    'Calibrating glycemic response...',
-    'Checking prostaglandin triggers...',
-    'Selecting hormone-supportive nutrients...',
+    'Matching your craving...',
+    'Checking your dietary preference...',
+    'Picking balanced meal ideas...',
+    'Pulling ingredients together...',
   ];
 
-  static const _cravings = [
-    {'id': 'fast_food', 'label': 'Fast Food', 'emoji': '🍔', 'desc': 'Burgers, fries, pizza'},
-    {'id': 'warm_soupy', 'label': 'Warm & Soupy', 'emoji': '🍲', 'desc': 'Ramen, stews, warm dal'},
-    {'id': 'fresh_salad', 'label': 'Fresh & Crisp', 'emoji': '🥗', 'desc': 'Bowls, wraps, salads'},
-    {'id': 'sweet_treat', 'label': 'Sweet Tooth', 'emoji': '🍫', 'desc': 'Chocolate, desserts'},
-    {'id': 'home_cooked', 'label': 'Home-Cooked', 'emoji': '🍛', 'desc': 'Hearty balanced meal'},
-    {'id': 'quick_snack', 'label': 'Quick & Lazy', 'emoji': '⚡', 'desc': '< 5 min prep snack'},
+  static const List<Map<String, dynamic>> _diets = [
+    {'id': 'veg', 'label': 'Pure Veg', 'icon': Icons.eco_outlined},
+    {'id': 'vegan', 'label': 'Vegan', 'icon': Icons.spa_outlined},
+    {'id': 'egg', 'label': 'Eggetarian', 'icon': Icons.egg_outlined},
+    {'id': 'non_veg', 'label': 'Non-Veg', 'icon': Icons.set_meal_outlined},
+  ];
+
+  static const List<Map<String, dynamic>> _cravings = [
+    {'id': 'fast_food', 'label': 'Fast Food', 'icon': Icons.fastfood_outlined, 'desc': 'Burgers, fries, pizza'},
+    {'id': 'warm_soupy', 'label': 'Warm & Soupy', 'icon': Icons.soup_kitchen_outlined, 'desc': 'Ramen, stews, warm dal'},
+    {'id': 'fresh_salad', 'label': 'Fresh & Crisp', 'icon': Icons.eco_outlined, 'desc': 'Bowls, wraps, salads'},
+    {'id': 'sweet_treat', 'label': 'Sweet Tooth', 'icon': Icons.cookie_outlined, 'desc': 'Chocolate, desserts'},
+    {'id': 'home_cooked', 'label': 'Home-Cooked', 'icon': Icons.dinner_dining_outlined, 'desc': 'Hearty balanced meal'},
+    {'id': 'quick_snack', 'label': 'Quick & Lazy', 'icon': Icons.bolt_rounded, 'desc': 'Under 5 min prep'},
   ];
 
   @override
@@ -64,10 +72,14 @@ class _CycleNutritionSheetState extends ConsumerState<CycleNutritionSheet> {
     super.dispose();
   }
 
-  Future<void> _fetchAdvice() async {
+  Future<void> _fetchAdvice({bool resetVariation = false}) async {
+    if (resetVariation) {
+      _variation = 0;
+    }
     setState(() {
       _isLoading = true;
       _loadingMsgIndex = 0;
+      _expandedMealIndex = null;
     });
 
     _loadingTimer?.cancel();
@@ -101,6 +113,7 @@ class _CycleNutritionSheetState extends ConsumerState<CycleNutritionSheet> {
       symptoms: todayLog?.symptoms,
       patternProfile: patternProfile,
       isPhaseCalibrating: isCalibrating,
+      variation: _variation,
     );
 
     _loadingTimer?.cancel();
@@ -122,124 +135,161 @@ class _CycleNutritionSheetState extends ConsumerState<CycleNutritionSheet> {
     final hasCycleAnchor =
         hasAnchor && (cycleState?.isAnchored ?? false) && (cycleState?.dayOfCycle ?? 0) > 0;
 
+    final compact = LunaTokens.isCompactWidth(context);
+    final maxH = MediaQuery.sizeOf(context).height * (compact ? 0.92 : 0.88);
     return Container(
-      height: MediaQuery.of(context).size.height * 0.88,
+      height: maxH,
       decoration: BoxDecoration(
         color: colors.surface,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(32)),
-        border: Border.all(color: colors.primary.withValues(alpha: 0.2), width: 1.5),
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(LunaTokens.radiusHero)),
+        border: Border.all(color: colors.primary.withValues(alpha: 0.22), width: 1.2),
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withValues(alpha: 0.5),
-            blurRadius: 30,
-            spreadRadius: 10,
+            color: Colors.black.withValues(alpha: 0.45),
+            blurRadius: 28,
+            spreadRadius: 8,
           ),
         ],
       ),
-      child: Column(
-        children: [
-          // Drag handle
-          Center(
-            child: Container(
-              margin: const EdgeInsets.only(top: 12, bottom: 6),
-              width: 44,
-              height: 4,
-              decoration: BoxDecoration(
-                color: colors.onSurface.withValues(alpha: 0.2),
-                borderRadius: BorderRadius.circular(2),
+      child: SafeArea(
+        top: false,
+        child: Column(
+          children: [
+            // Drag handle
+            Center(
+              child: Container(
+                margin: const EdgeInsets.only(top: 12, bottom: 6),
+                width: 40,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: colors.onSurface.withValues(alpha: 0.22),
+                  borderRadius: BorderRadius.circular(LunaTokens.radiusPill),
+                ),
               ),
             ),
-          ),
 
-          // Header
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
-            child: Row(
-              children: [
-                Container(
-                  padding: const EdgeInsets.all(8),
-                  decoration: BoxDecoration(
-                    color: colors.primary.withValues(alpha: 0.18),
-                    shape: BoxShape.circle,
+            // Header
+            Padding(
+              padding: EdgeInsets.fromLTRB(
+                LunaTokens.pageGutter(context),
+                6,
+                LunaTokens.pageGutter(context) - 8,
+                10,
+              ),
+              child: Row(
+                children: [
+                  Container(
+                    width: 40,
+                    height: 40,
+                    decoration: BoxDecoration(
+                      color: colors.primary.withValues(alpha: 0.16),
+                      shape: BoxShape.circle,
+                      border: Border.all(color: colors.primary.withValues(alpha: 0.25)),
+                    ),
+                    child: Icon(
+                      Icons.restaurant_menu_rounded,
+                      color: colors.accent,
+                      size: 19,
+                    ),
                   ),
-                  child: const Text('🍽️', style: TextStyle(fontSize: 20)),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'What Should I Eat Today?',
-                        style: GoogleFonts.cormorantGaramond(
-                          fontSize: 22,
-                          fontWeight: FontWeight.w700,
-                          color: colors.onSurface,
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'What Should I Eat Today?',
+                          style: LunaTypography.cardTitle(
+                            colors.onSurface,
+                            fontSize: compact ? 20 : 22,
+                          ),
                         ),
-                      ),
-                      Text(
-                        !hasCycleAnchor
-                            ? 'Cycle Blueprint · Nutritional Alignment'
-                            : isCalibrating
-                                ? 'Day ${cycleState?.dayOfCycle ?? ''} · Baseline Calibrating'
-                                : 'Day ${cycleState?.dayOfCycle ?? ''} · Metabolic Sync',
-                        style: GoogleFonts.dmSans(
-                          fontSize: 11,
-                          color: colors.accent,
-                          fontWeight: FontWeight.w600,
+                        const SizedBox(height: 1),
+                        Text(
+                          !hasCycleAnchor
+                              ? 'Cycle Blueprint · Nutritional Alignment'
+                              : isCalibrating
+                                  ? 'Day ${cycleState?.dayOfCycle ?? ''} · Baseline Calibrating'
+                                  : 'Day ${cycleState?.dayOfCycle ?? ''} · Metabolic Sync',
+                          style: LunaTypography.label(
+                            colors.accent,
+                            fontSize: 11.5,
+                          ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
-                ),
-                IconButton(
-                  icon: Icon(Icons.close_rounded,
-                      color: colors.onSurface.withValues(alpha: 0.4), size: 22),
-                  onPressed: () => Navigator.of(context).pop(),
-                ),
-              ],
+                  IconButton(
+                    icon: Icon(
+                      Icons.close_rounded,
+                      color: colors.onSurface.withValues(alpha: 0.5),
+                      size: 21,
+                    ),
+                    tooltip: 'Close',
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                ],
+              ),
             ),
-          ),
 
-          const Divider(height: 1, thickness: 1),
+            Divider(height: 1, thickness: 1, color: colors.onSurface.withValues(alpha: 0.08)),
 
-          // Body
-          Expanded(
-            child: _isLoading
-                ? _buildLoadingState(colors)
-                : _prescription != null
-                    ? _buildResultsState(colors)
-                    : _buildSelectorState(colors),
-          ),
-        ],
+            // Body
+            Expanded(
+              child: _isLoading
+                  ? _buildLoadingState(colors)
+                  : _prescription != null
+                      ? _buildResultsState(colors)
+                      : _buildSelectorState(colors),
+            ),
+          ],
+        ),
       ),
     );
   }
 
   // ── Step 1: Diet and Craving Selection ─────────────────────────────────────────
   Widget _buildSelectorState(PhaseColors colors) {
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(20, 16, 20, 32),
+    final gutter = LunaTokens.pageGutter(context);
+    final compact = LunaTokens.isCompactWidth(context);
+    final largeText = LunaTokens.isLargeText(context);
+    final singleCol = MediaQuery.sizeOf(context).width < 340 || largeText;
+
+    return Column(
       children: [
+        Expanded(
+          child: ListView(
+            key: const ValueKey('nutrition-selector-list'),
+            padding: EdgeInsets.fromLTRB(gutter, 16, gutter, 16),
+            children: [
         // Intro banner
         Container(
           padding: const EdgeInsets.all(14),
           decoration: BoxDecoration(
-            color: colors.primary.withValues(alpha: 0.12),
-            borderRadius: BorderRadius.circular(18),
-            border: Border.all(color: colors.primary.withValues(alpha: 0.25)),
+            color: colors.primary.withValues(alpha: 0.1),
+            borderRadius: BorderRadius.circular(LunaTokens.radiusInset),
+            border: Border.all(color: colors.primary.withValues(alpha: 0.22)),
           ),
           child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text('🧬', style: TextStyle(fontSize: 20)),
-              const SizedBox(width: 10),
+              Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: colors.primary.withValues(alpha: 0.16),
+                ),
+                child: Icon(Icons.biotech_rounded, color: colors.accent, size: 18),
+              ),
+              const SizedBox(width: 12),
               Expanded(
                 child: Text(
-                  'Luna adapts your exact cravings into hormone-safe fuel and reveals what to avoid right now.',
-                  style: GoogleFonts.dmSans(
-                    fontSize: 12,
-                    color: colors.onSurface.withValues(alpha: 0.8),
-                    height: 1.4,
+                  'Luna pairs what you are craving with satisfying, cycle-aware meals tailored to your diet.',
+                  style: LunaTypography.body(
+                    colors.onSurface.withValues(alpha: 0.82),
+                    fontSize: 12.5,
+                    height: 1.45,
                   ),
                 ),
               ),
@@ -252,175 +302,299 @@ class _CycleNutritionSheetState extends ConsumerState<CycleNutritionSheet> {
         // Section 1: Dietary Preference
         Text(
           'YOUR DIETARY PREFERENCE',
-          style: GoogleFonts.dmSans(
-            fontSize: 11,
-            fontWeight: FontWeight.w700,
-            color: colors.accent,
-            letterSpacing: 1,
-          ),
+          style: LunaTypography.eyebrow(colors.accent, fontSize: 10.5),
         ),
         const SizedBox(height: 10),
-        Row(
-          children: [
-            _buildDietOption('veg', '🥬 Pure Veg', colors),
-            const SizedBox(width: 8),
-            _buildDietOption('egg', '🥚 Eggetarian', colors),
-            const SizedBox(width: 8),
-            _buildDietOption('non_veg', '🍗 Non-Veg', colors),
-          ],
-        ),
+        if (singleCol)
+          Column(
+            children: [
+              for (int i = 0; i < _diets.length; i++) ...[
+                _buildDietOption(_diets[i], colors, expanded: false),
+                if (i < _diets.length - 1) const SizedBox(height: 8),
+              ],
+            ],
+          )
+        else
+          Column(
+            children: [
+              Row(
+                children: [
+                  _buildDietOption(_diets[0], colors),
+                  const SizedBox(width: 10),
+                  _buildDietOption(_diets[1], colors),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  _buildDietOption(_diets[2], colors),
+                  const SizedBox(width: 10),
+                  _buildDietOption(_diets[3], colors),
+                ],
+              ),
+            ],
+          ),
 
-        const SizedBox(height: 24),
+        const SizedBox(height: 22),
 
         // Section 2: What are you in the mood for?
         Text(
           'WHAT DO YOU FEEL LIKE HAVING?',
-          style: GoogleFonts.dmSans(
-            fontSize: 11,
-            fontWeight: FontWeight.w700,
-            color: colors.accent,
-            letterSpacing: 1,
-          ),
+          style: LunaTypography.eyebrow(colors.accent, fontSize: 10.5),
         ),
         const SizedBox(height: 12),
 
-        // Grid of cravings
-        GridView.builder(
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
-          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: 2,
-            mainAxisSpacing: 10,
-            crossAxisSpacing: 10,
-            childAspectRatio: 2.2,
-          ),
-          itemCount: _cravings.length,
-          itemBuilder: (context, index) {
-            final item = _cravings[index];
-            final isSelected = _selectedCraving == item['id'];
-
-            return GestureDetector(
-              onTap: () => setState(() => _selectedCraving = item['id']!),
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 200),
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                decoration: BoxDecoration(
-                  color: isSelected
-                      ? colors.primary.withValues(alpha: 0.24)
-                      : colors.onSurface.withValues(alpha: 0.05),
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(
-                    color: isSelected
-                        ? colors.accent
-                        : colors.onSurface.withValues(alpha: 0.08),
-                    width: isSelected ? 1.5 : 1,
+        // Adaptive intrinsic craving cards (zero aspect-ratio clipping on 1.5x or 320dp)
+        if (singleCol)
+          Column(
+            children: [
+              for (int i = 0; i < _cravings.length; i++) ...[
+                _buildCravingTile(_cravings[i], colors, compact),
+                if (i < _cravings.length - 1) const SizedBox(height: 10),
+              ],
+            ],
+          )
+        else
+          Column(
+            children: [
+              for (int i = 0; i < _cravings.length; i += 2) ...[
+                IntrinsicHeight(
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Expanded(child: _buildCravingTile(_cravings[i], colors, compact)),
+                      const SizedBox(width: 10),
+                      if (i + 1 < _cravings.length)
+                        Expanded(child: _buildCravingTile(_cravings[i + 1], colors, compact))
+                      else
+                        const Spacer(),
+                    ],
                   ),
                 ),
-                child: Row(
-                  children: [
-                    Text(item['emoji']!, style: const TextStyle(fontSize: 24)),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Text(
-                            item['label']!,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: GoogleFonts.dmSans(
-                              fontSize: 13,
-                              fontWeight: isSelected ? FontWeight.w700 : FontWeight.w600,
-                              color: isSelected ? colors.onSurface : colors.onSurface.withValues(alpha: 0.75),
-                            ),
-                          ),
-                          Text(
-                            item['desc']!,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: GoogleFonts.dmSans(
-                              fontSize: 10,
-                              color: colors.onSurface.withValues(alpha: 0.4),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          },
-        ),
-
-        const SizedBox(height: 28),
-
-        // Submit Button
-        ElevatedButton(
-          onPressed: _fetchAdvice,
-          style: ElevatedButton.styleFrom(
-            backgroundColor: colors.primary,
-            foregroundColor: Colors.white,
-            padding: const EdgeInsets.symmetric(vertical: 16),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-            elevation: 2,
-          ),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              const Icon(Icons.auto_awesome_rounded, size: 18),
-              const SizedBox(width: 8),
-              Text(
-                'Ask Luna What To Eat ✨',
-                style: GoogleFonts.dmSans(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: 0.3,
-                ),
-              ),
+                if (i + 2 < _cravings.length) const SizedBox(height: 10),
+              ],
             ],
+          ),
+            ],
+          ),
+        ),
+        Container(
+          width: double.infinity,
+          padding: EdgeInsets.fromLTRB(gutter, 10, gutter, 14),
+          decoration: BoxDecoration(
+            color: colors.surface,
+            border: Border(
+              top: BorderSide(color: colors.onSurface.withValues(alpha: 0.08)),
+            ),
+          ),
+          child: ElevatedButton(
+            onPressed: _fetchAdvice,
+            style: ElevatedButton.styleFrom(
+              backgroundColor: colors.primary,
+              foregroundColor: Colors.white,
+              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 15),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(LunaTokens.radiusButton),
+              ),
+              elevation: 0,
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                const Icon(Icons.auto_awesome_rounded, size: 18),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    'Ask Luna What To Eat ✨',
+                    textAlign: TextAlign.center,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: LunaTypography.body(
+                      Colors.white,
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w600,
+                      height: 1.25,
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ],
     );
   }
 
-  Widget _buildDietOption(String id, String label, PhaseColors colors) {
-    final isSelected = _selectedDiet == id;
-    return Expanded(
-      child: GestureDetector(
-        onTap: () {
-          setState(() => _selectedDiet = id);
-          StorageService.setDietPreference(id);
-          CloudGroundTruthService.syncIfConnected();
-        },
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 180),
-          padding: const EdgeInsets.symmetric(vertical: 10),
-          decoration: BoxDecoration(
-            color: isSelected
-                ? colors.primary.withValues(alpha: 0.24)
-                : colors.onSurface.withValues(alpha: 0.04),
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(
-              color: isSelected ? colors.accent : colors.onSurface.withValues(alpha: 0.08),
-              width: isSelected ? 1.5 : 1,
+  Widget _buildCravingTile(
+    Map<String, dynamic> item,
+    PhaseColors colors,
+    bool compact,
+  ) {
+    final id = item['id'] as String;
+    final isSelected = _selectedCraving == id;
+    final icon = item['icon'] as IconData;
+
+    return Material(
+      color: Colors.transparent,
+      child: Semantics(
+        button: true,
+        selected: isSelected,
+        label: item['label'] as String,
+        child: InkWell(
+          onTap: () => setState(() {
+            _selectedCraving = id;
+            _variation = 0;
+          }),
+          borderRadius: BorderRadius.circular(LunaTokens.radiusInset),
+          child: AnimatedContainer(
+            duration: LunaMotion.duration(context, LunaMotion.fast),
+            padding: EdgeInsets.symmetric(
+              horizontal: compact ? 11 : 13,
+              vertical: 12,
             ),
-          ),
-          child: Center(
-            child: Text(
-              label,
-              style: GoogleFonts.dmSans(
-                fontSize: 11.5,
-                fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
-                color: isSelected ? colors.accent : colors.onSurface.withValues(alpha: 0.65),
+            decoration: BoxDecoration(
+              color: isSelected
+                  ? colors.primary.withValues(alpha: 0.2)
+                  : colors.background.withValues(alpha: 0.45),
+              borderRadius: BorderRadius.circular(LunaTokens.radiusInset),
+              border: Border.all(
+                color: isSelected
+                    ? colors.accent
+                    : colors.onSurface.withValues(alpha: 0.08),
+                width: 1.5,
               ),
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Container(
+                  width: 36,
+                  height: 36,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: isSelected
+                        ? colors.primary.withValues(alpha: 0.24)
+                        : colors.onSurface.withValues(alpha: 0.06),
+                  ),
+                  child: Icon(
+                    icon,
+                    size: 18,
+                    color: isSelected
+                        ? colors.accent
+                        : colors.onSurface.withValues(alpha: 0.72),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Text(
+                        item['label'] as String,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: LunaTypography.body(
+                          isSelected
+                              ? colors.onSurface
+                              : colors.onSurface.withValues(alpha: 0.86),
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          height: 1.25,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        item['desc'] as String,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: LunaTypography.label(
+                          colors.onSurface.withValues(alpha: 0.56),
+                          fontSize: 11,
+                          fontWeight: FontWeight.w400,
+                          height: 1.3,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ),
           ),
         ),
       ),
     );
+  }
+
+  Widget _buildDietOption(
+    Map<String, dynamic> diet,
+    PhaseColors colors, {
+    bool expanded = true,
+  }) {
+    final id = diet['id'] as String;
+    final label = diet['label'] as String;
+    final icon = diet['icon'] as IconData;
+    final isSelected = _selectedDiet == id;
+
+    final tile = Semantics(
+      button: true,
+      selected: isSelected,
+      label: label,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: () {
+            setState(() {
+              _selectedDiet = id;
+              _variation = 0;
+            });
+            StorageService.setDietPreference(id);
+            CloudGroundTruthService.syncIfConnected();
+          },
+          borderRadius: BorderRadius.circular(14),
+          child: AnimatedContainer(
+            duration: LunaMotion.duration(context, LunaMotion.fast),
+            width: expanded ? null : double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+            decoration: BoxDecoration(
+              color: isSelected
+                  ? colors.primary.withValues(alpha: 0.2)
+                  : colors.background.withValues(alpha: 0.45),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(
+                color: isSelected ? colors.accent : colors.onSurface.withValues(alpha: 0.08),
+                width: 1.5,
+              ),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(
+                  icon,
+                  size: 16,
+                  color: isSelected ? colors.accent : colors.onSurface.withValues(alpha: 0.65),
+                ),
+                const SizedBox(width: 7),
+                Flexible(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: LunaTypography.label(
+                      isSelected ? colors.accent : colors.onSurface.withValues(alpha: 0.78),
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+
+    return expanded ? Expanded(child: tile) : tile;
   }
 
   // ── Loading Animation ─────────────────────────────────────────────────────────
@@ -437,39 +611,36 @@ class _CycleNutritionSheetState extends ConsumerState<CycleNutritionSheet> {
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
                 gradient: RadialGradient(
-                  colors: [colors.primary.withValues(alpha: 0.4), Colors.transparent],
+                  colors: [colors.primary.withValues(alpha: 0.36), Colors.transparent],
                 ),
               ),
               child: Center(
                 child: SizedBox(
-                  width: 38,
-                  height: 38,
+                  width: 36,
+                  height: 36,
                   child: CircularProgressIndicator(
-                    strokeWidth: 2.8,
+                    strokeWidth: 2.6,
                     valueColor: AlwaysStoppedAnimation<Color>(colors.accent),
                   ),
                 ),
               ),
             ),
-            const SizedBox(height: 24),
+            const SizedBox(height: 22),
             Text(
-              "Consulting Luna's Endocrine Kitchen",
-              style: GoogleFonts.cormorantGaramond(
-                fontSize: 20,
-                fontWeight: FontWeight.w700,
-                color: colors.onSurface,
-              ),
+              "Consulting Luna's Kitchen",
+              textAlign: TextAlign.center,
+              style: LunaTypography.cardTitle(colors.onSurface, fontSize: 21),
             ),
             const SizedBox(height: 8),
             AnimatedSwitcher(
-              duration: const Duration(milliseconds: 300),
+              duration: LunaMotion.duration(context, LunaMotion.gentle),
               child: Text(
                 _loadingMessages[_loadingMsgIndex],
                 key: ValueKey(_loadingMsgIndex),
                 textAlign: TextAlign.center,
-                style: GoogleFonts.dmSans(
+                style: LunaTypography.body(
+                  colors.accent,
                   fontSize: 13,
-                  color: colors.accent,
                   fontWeight: FontWeight.w500,
                 ),
               ),
@@ -480,323 +651,361 @@ class _CycleNutritionSheetState extends ConsumerState<CycleNutritionSheet> {
     );
   }
 
-  // ── Step 2: AI Results Display ────────────────────────────────────────────────
+  String _dietBadgeLabel(String id) {
+    for (final d in _diets) {
+      if (d['id'] == id) return (d['label'] as String).toUpperCase();
+    }
+    return id.toUpperCase().replaceAll('_', ' ');
+  }
+
+  // ── Step 2: Scannable, Appetizing Meal Ideas ──────────────────────────────
   Widget _buildResultsState(PhaseColors colors) {
     final p = _prescription!;
-    final isCalibrating = ref.watch(cycleStateProvider)?.isPhaseCalibrating ?? false;
+    final gutter = LunaTokens.pageGutter(context);
+    final cardPad = LunaTokens.cardPadding(context);
+    final cravingLabel = _cravings.firstWhere(
+      (c) => c['id'] == _selectedCraving,
+      orElse: () => {'label': _selectedCraving},
+    )['label'] as String;
+    final meals = p.meals;
+    final primaryMeal = p.primaryMeal;
+    final alternatives = p.alternatives;
 
     return ListView(
-      padding: const EdgeInsets.fromLTRB(20, 16, 20, 36),
+      key: ValueKey('nutrition-results-list-$_selectedDiet-$_selectedCraving-$_variation'),
+      padding: EdgeInsets.fromLTRB(gutter, 14, gutter, 32),
       children: [
-        // Hormone & Craving Header Card
-        Container(
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              colors: [
-                colors.primary.withValues(alpha: 0.25),
-                colors.surface.withValues(alpha: 0.9),
-              ],
-            ),
-            borderRadius: BorderRadius.circular(20),
-            border: Border.all(color: colors.primary.withValues(alpha: 0.3)),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                    decoration: BoxDecoration(
-                      color: colors.accent.withValues(alpha: 0.18),
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: Text(
-                      _selectedDiet.toUpperCase().replaceAll('_', ' '),
-                      style: GoogleFonts.dmSans(
-                        fontSize: 9.5,
-                        fontWeight: FontWeight.w700,
-                        color: colors.accent,
-                        letterSpacing: 0.8,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      'Craving: ${_cravings.firstWhere((c) => c['id'] == _selectedCraving, orElse: () => {'label': _selectedCraving})['label']}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: GoogleFonts.dmSans(
-                        fontSize: 11,
-                        color: colors.onSurface.withValues(alpha: 0.6),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 10),
-              Text(
-                p.cravingTranslation,
-                style: GoogleFonts.dmSans(
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w600,
-                  color: colors.onSurface,
-                  height: 1.45,
-                ),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                p.phaseContext,
-                style: GoogleFonts.dmSans(
-                  fontSize: 12,
-                  color: colors.onSurface.withValues(alpha: 0.6),
-                  height: 1.4,
-                ),
-              ),
-            ],
-          ),
-        ).animate().fadeIn(duration: 350.ms).slideY(begin: 0.05),
-
-        const SizedBox(height: 22),
-
-        // Section: 🟢 WHAT IS BENEFICIAL FOR YOU
-        Row(
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: [
             Container(
-              padding: const EdgeInsets.all(5),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
               decoration: BoxDecoration(
-                color: const Color(0xFF4CAF87).withValues(alpha: 0.18),
-                shape: BoxShape.circle,
+                color: colors.accent.withValues(alpha: 0.16),
+                borderRadius: BorderRadius.circular(LunaTokens.radiusPill),
               ),
-              child: const Icon(Icons.check_circle_outline_rounded,
-                  color: Color(0xFF4CAF87), size: 16),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
               child: Text(
-                isCalibrating
-                    ? 'BALANCED FUEL WHILE CALIBRATING'
-                    : 'BENEFICIAL FOR YOUR HORMONES RIGHT NOW',
-                style: GoogleFonts.dmSans(
-                  fontSize: 10.5,
-                  fontWeight: FontWeight.w700,
-                  color: const Color(0xFF4CAF87),
-                  letterSpacing: 0.8,
+                _dietBadgeLabel(_selectedDiet),
+                style: LunaTypography.eyebrow(colors.accent, fontSize: 10),
+              ),
+            ),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
+              decoration: BoxDecoration(
+                color: colors.background.withValues(alpha: 0.45),
+                borderRadius: BorderRadius.circular(LunaTokens.radiusPill),
+                border: Border.all(color: colors.onSurface.withValues(alpha: 0.08)),
+              ),
+              child: Text(
+                cravingLabel,
+                style: LunaTypography.label(
+                  colors.onSurface.withValues(alpha: 0.8),
+                  fontSize: 11,
+                  fontWeight: FontWeight.w500,
                 ),
               ),
             ),
           ],
         ),
-        const SizedBox(height: 10),
-
-        ...p.beneficial.map((b) => _buildBeneficialCard(b, colors)),
-
-        const SizedBox(height: 22),
-
-        // Section: 🔴 WHAT YOU MUST AVOID RIGHT NOW
-        Row(
-          children: [
-            Container(
-              padding: const EdgeInsets.all(5),
-              decoration: BoxDecoration(
-                color: const Color(0xFFE07070).withValues(alpha: 0.18),
-                shape: BoxShape.circle,
-              ),
-              child: const Icon(Icons.do_not_disturb_alt_rounded,
-                  color: Color(0xFFE07070), size: 16),
+        if (p.headlineNote.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          Text(
+            p.headlineNote,
+            style: LunaTypography.body(
+              colors.onSurface.withValues(alpha: 0.82),
+              fontSize: 13.5,
+              height: 1.45,
             ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                'MUST AVOID TODAY & BIOLOGICAL WHY',
-                style: GoogleFonts.dmSans(
-                  fontSize: 10.5,
-                  fontWeight: FontWeight.w700,
-                  color: const Color(0xFFE07070),
-                  letterSpacing: 0.8,
-                ),
+          ),
+        ],
+        const SizedBox(height: 16),
+
+        if (primaryMeal != null)
+          _buildMealIdeaCard(
+            index: 0,
+            meal: primaryMeal,
+            isHero: true,
+            colors: colors,
+            cardPad: cardPad,
+          ).lunaEntrance(
+            context,
+            play: !LunaMotion.isReduced(context),
+          )
+        else if (meals.isEmpty)
+          Container(
+            padding: EdgeInsets.all(cardPad),
+            decoration: LunaTokens.cardSurface(colors),
+            child: Text(
+              'Tap Try another idea or pick a different craving to load meal ideas.',
+              style: LunaTypography.body(
+                colors.onSurface.withValues(alpha: 0.72),
+                fontSize: 13,
               ),
             ),
+          ),
+
+        if (alternatives.isNotEmpty) ...[
+          const SizedBox(height: 18),
+          Text(
+            'OTHER DISTINCT IDEAS',
+            style: LunaTypography.eyebrow(
+              colors.onSurface.withValues(alpha: 0.56),
+              fontSize: 10,
+              letterSpacing: 0.9,
+            ),
+          ),
+          const SizedBox(height: 10),
+          for (int i = 0; i < alternatives.length; i++) ...[
+            _buildMealIdeaCard(
+              index: i + 1,
+              meal: alternatives[i],
+              isHero: false,
+              colors: colors,
+              cardPad: cardPad - 2,
+            ),
+            if (i < alternatives.length - 1) const SizedBox(height: 10),
           ],
-        ),
-        const SizedBox(height: 10),
-
-        ...p.mustAvoid.map((a) => _buildAvoidCard(a, colors)),
+        ],
 
         const SizedBox(height: 20),
 
-        // Section: 💡 SMART CRAVING SWAP
-        if (p.smartSwap.isNotEmpty)
-          Container(
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              color: const Color(0xFFF2B43A).withValues(alpha: 0.12),
-              borderRadius: BorderRadius.circular(18),
-              border: Border.all(
-                color: const Color(0xFFF2B43A).withValues(alpha: 0.35),
-                width: 1.2,
-              ),
+        ElevatedButton.icon(
+          onPressed: _isLoading
+              ? null
+              : () {
+                  setState(() => _variation++);
+                  _fetchAdvice();
+                },
+          icon: const Icon(Icons.auto_awesome_rounded, size: 17),
+          label: const Text('Try another idea'),
+          style: ElevatedButton.styleFrom(
+            backgroundColor: colors.primary,
+            foregroundColor: Colors.white,
+            elevation: 0,
+            minimumSize: const Size(double.infinity, 48),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(LunaTokens.radiusButton),
             ),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text('💡', style: TextStyle(fontSize: 20)),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        "LUNA'S SMART CRAVING SWAP",
-                        style: GoogleFonts.dmSans(
-                          fontSize: 10,
-                          fontWeight: FontWeight.w700,
-                          color: const Color(0xFFF2B43A),
-                          letterSpacing: 0.8,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        p.smartSwap,
-                        style: GoogleFonts.dmSans(
-                          fontSize: 12.5,
-                          color: colors.onSurface.withValues(alpha: 0.9),
-                          height: 1.45,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ).animate().fadeIn(delay: 200.ms),
-
-        const SizedBox(height: 24),
-
-        // Button to try another craving
-        OutlinedButton(
-          onPressed: () => setState(() => _prescription = null),
-          style: OutlinedButton.styleFrom(
-            side: BorderSide(color: colors.primary.withValues(alpha: 0.4)),
-            padding: const EdgeInsets.symmetric(vertical: 14),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
           ),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(Icons.tune_rounded, size: 16, color: colors.accent),
-              const SizedBox(width: 8),
-              Text(
-                'Explore Another Craving',
-                style: GoogleFonts.dmSans(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
-                  color: colors.accent,
-                ),
+        ),
+        const SizedBox(height: 8),
+
+        Center(
+          child: TextButton.icon(
+            onPressed: _isLoading
+                ? null
+                : () => setState(() {
+                      _prescription = null;
+                      _expandedMealIndex = null;
+                    }),
+            icon: Icon(Icons.tune_rounded, size: 15, color: colors.accent),
+            label: Text(
+              'Explore Another Craving',
+              style: LunaTypography.label(
+                colors.accent,
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
               ),
-            ],
+            ),
           ),
         ),
       ],
     );
   }
 
-  Widget _buildBeneficialCard(BeneficialFood food, PhaseColors colors) {
-    return Container(
-      margin: const EdgeInsets.only(bottom: 10),
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: colors.surface.withValues(alpha: 0.85),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(
-          color: const Color(0xFF4CAF87).withValues(alpha: 0.25),
-          width: 1,
-        ),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text('✨', style: TextStyle(fontSize: 13)),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  food.name,
-                  style: GoogleFonts.cormorantGaramond(
-                    fontSize: 17,
-                    fontWeight: FontWeight.w700,
-                    color: colors.onSurface,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          Padding(
-            padding: const EdgeInsets.only(left: 21),
-            child: Text(
-              food.benefit,
-              style: GoogleFonts.dmSans(
-                fontSize: 12,
-                color: colors.onSurface.withValues(alpha: 0.7),
-                height: 1.45,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
+  Widget _buildMealIdeaCard({
+    required int index,
+    required NutritionMealIdea meal,
+    required bool isHero,
+    required PhaseColors colors,
+    required double cardPad,
+  }) {
+    final isExpanded = _expandedMealIndex == index;
+    final hasDetails = meal.ingredients.isNotEmpty ||
+        meal.prepSteps.isNotEmpty ||
+        meal.deeperNote.isNotEmpty;
 
-  Widget _buildAvoidCard(AvoidFood avoid, PhaseColors colors) {
-    return Container(
-      margin: const EdgeInsets.only(bottom: 10),
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: colors.surface.withValues(alpha: 0.85),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(
-          color: const Color(0xFFE07070).withValues(alpha: 0.25),
-          width: 1,
-        ),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text('🚫', style: TextStyle(fontSize: 13)),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  avoid.item,
-                  style: GoogleFonts.cormorantGaramond(
-                    fontSize: 17,
-                    fontWeight: FontWeight.w700,
-                    color: colors.onSurface,
+    return Semantics(
+      button: hasDetails,
+      expanded: isExpanded,
+      label: meal.name,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(isHero ? 20 : 18),
+          onTap: !hasDetails
+              ? null
+              : () => setState(() {
+                    _expandedMealIndex = isExpanded ? null : index;
+                  }),
+          child: AnimatedSize(
+            duration: LunaMotion.duration(context, LunaMotion.standard),
+            curve: LunaMotion.easeOut,
+            alignment: Alignment.topCenter,
+            child: Container(
+              padding: EdgeInsets.all(cardPad),
+              decoration: isHero
+                  ? BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: [
+                          colors.primary.withValues(alpha: 0.2),
+                          colors.background.withValues(alpha: 0.65),
+                        ],
+                      ),
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(
+                        color: colors.primary.withValues(alpha: 0.28),
+                        width: 1.25,
+                      ),
+                    )
+                  : BoxDecoration(
+                      color: colors.background.withValues(alpha: 0.45),
+                      borderRadius: BorderRadius.circular(18),
+                      border: Border.all(
+                        color: colors.onSurface.withValues(alpha: 0.08),
+                        width: 1.25,
+                      ),
+                    ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (isHero) ...[
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: colors.primary.withValues(alpha: 0.22),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Text(
+                        'TOP PICK',
+                        style: LunaTypography.eyebrow(
+                          colors.accent,
+                          fontSize: 9.5,
+                          letterSpacing: 0.8,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                  ],
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              meal.name,
+                              style: isHero
+                                  ? LunaTypography.cardTitle(
+                                      colors.onSurface,
+                                      fontSize: 19,
+                                      height: 1.24,
+                                    )
+                                  : LunaTypography.label(
+                                      colors.onSurface,
+                                      fontSize: 14.5,
+                                      fontWeight: FontWeight.w600,
+                                      height: 1.3,
+                                    ),
+                            ),
+                            if (meal.fitReason.isNotEmpty) ...[
+                              const SizedBox(height: 6),
+                              Text(
+                                meal.fitReason,
+                                style: LunaTypography.body(
+                                  colors.onSurface.withValues(alpha: 0.74),
+                                  fontSize: isHero ? 13 : 12.5,
+                                  height: 1.45,
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                      if (hasDetails) ...[
+                        const SizedBox(width: 8),
+                        Icon(
+                          isExpanded
+                              ? Icons.keyboard_arrow_up_rounded
+                              : Icons.keyboard_arrow_down_rounded,
+                          size: 20,
+                          color: colors.accent.withValues(alpha: 0.85),
+                        ),
+                      ],
+                    ],
                   ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          Padding(
-            padding: const EdgeInsets.only(left: 21),
-            child: Text(
-              avoid.biologicalReason,
-              style: GoogleFonts.dmSans(
-                fontSize: 12,
-                color: colors.onSurface.withValues(alpha: 0.7),
-                height: 1.45,
+                  if (hasDetails && !isExpanded) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      'Ingredients & quick prep',
+                      style: LunaTypography.label(
+                        colors.accent.withValues(alpha: 0.85),
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ],
+                  if (isExpanded && hasDetails) ...[
+                    const SizedBox(height: 12),
+                    Divider(height: 1, color: colors.onSurface.withValues(alpha: 0.08)),
+                    if (meal.ingredients.isNotEmpty) ...[
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: meal.ingredients
+                            .map((ing) => Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 9, vertical: 4),
+                                  decoration: BoxDecoration(
+                                    color: colors.onSurface.withValues(alpha: 0.06),
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                  child: Text(
+                                    ing,
+                                    style: LunaTypography.label(
+                                      colors.onSurface.withValues(alpha: 0.82),
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  ),
+                                ))
+                            .toList(),
+                      ),
+                    ],
+                    if (meal.prepSteps.isNotEmpty) ...[
+                      const SizedBox(height: 10),
+                      Text(
+                        meal.prepSteps,
+                        style: LunaTypography.body(
+                          colors.onSurface.withValues(alpha: 0.86),
+                          fontSize: 12.5,
+                          height: 1.48,
+                        ),
+                      ),
+                    ],
+                    if (meal.deeperNote.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        meal.deeperNote,
+                        style: LunaTypography.body(
+                          colors.accent.withValues(alpha: 0.85),
+                          fontSize: 12,
+                          height: 1.45,
+                        ),
+                      ),
+                    ],
+                  ],
+                ],
               ),
             ),
           ),
-        ],
+        ),
       ),
     );
   }

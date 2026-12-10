@@ -2,12 +2,15 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:go_router/go_router.dart';
+import 'package:intl/intl.dart';
 import 'package:uuid/uuid.dart';
+import '../../core/theme/luna_tokens.dart';
 import '../../core/constants/phase_constants.dart';
 import '../../core/models/log_entry.dart';
 import '../../core/models/luna_memory_entry.dart';
@@ -15,12 +18,14 @@ import '../../core/models/period_entry.dart';
 import '../../core/providers/cycle_provider.dart';
 import '../../core/providers/theme_provider.dart';
 import '../../core/services/cloud_ground_truth_service.dart';
+import '../../core/services/chat_history_service.dart';
 import '../../core/services/cycle_engine.dart';
 import '../../core/services/deepseek_service.dart';
 import '../../core/services/luna_ai_orchestrator.dart';
 import '../../core/services/period_date_extractor.dart';
 import '../../core/services/storage_service.dart';
 import '../../shared/widgets/bottom_nav.dart';
+import '../../shared/widgets/luna_dialogs.dart';
 
 String _monthName(int m) {
   const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -76,6 +81,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     return true;
   }
 
+  int _chatEpoch = 0;
   MoodLevel? _selectedMood;
   // Tracks the mood pre-populated from today's existing entry on load.
   // Used to detect whether the user actively changed their mood selection
@@ -86,16 +92,20 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
   final _textController = TextEditingController();
   final _chatController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
+  bool _awaitingReplyAutoScroll = false;
+  bool _showScrollToLatest = false;
   LunaResponse? _response;
   bool _loading = false;
   bool _chatLoading = false;
   bool _chatMode = false;
   bool _showScienceCard = false;
+  bool _showAllSymptoms = false;
   String? _lastAutoLogSummary;
   _AutoLogResult? _lastAutoLogResult;
   bool _isCheckInLogExpanded = false;
   final Set<int> _expandedChatLogIndices = {};
   List<_ChatMessage> _chatHistory = [];
+  String? _activeDayKey;
   List<String> _dynamicChips = [];
   DateTime? _pendingPeriodDate;
   DateTime? _pendingStopDate;
@@ -122,21 +132,64 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     'Tender',
   ];
 
+  List<String> _orderedSymptoms(CyclePhase? phase) {
+    final primary = (phase == CyclePhase.menstrual || phase == CyclePhase.lateLuteal)
+        ? const ['Cramps', 'Fatigue', 'Headache', 'Bloating', 'Backache', 'Tender']
+        : const ['Headache', 'Fatigue', 'Brain fog', 'Anxious', 'Irritable', 'Cravings'];
+    final rest = _quickSymptoms.where((s) => !primary.contains(s));
+    return [...primary, ...rest];
+  }
+
+  bool _isPersistingOwnChat = false;
+
+  void _onExternalChatSessionChanged() {
+    if (!mounted || _isPersistingOwnChat) return;
+    _loadChatHistory(preferTodayWhenResumed: true);
+    if (widget.resume == 'true' || widget.resume == '1') {
+      if (!_chatMode) {
+        setState(() => _chatMode = true);
+      }
+      _awaitingReplyAutoScroll = true;
+      _scrollToBottom(force: true);
+    }
+  }
+
+  void _handleChatScroll() {
+    if (!mounted || !_scrollController.hasClients) return;
+    final nearBottom = _isNearBottom();
+    if (!nearBottom && _awaitingReplyAutoScroll) {
+      _awaitingReplyAutoScroll = false;
+    }
+    if (_showScrollToLatest != !nearBottom) {
+      setState(() => _showScrollToLatest = !nearBottom);
+    }
+  }
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _scrollController.addListener(_handleChatScroll);
+    StorageService.chatSessionVersion.addListener(_onExternalChatSessionChanged);
     _pulseController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 1800),
-    )..repeat(reverse: true);
+    );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && !LunaMotion.isReduced(context)) {
+        _pulseController.repeat(reverse: true);
+      }
+    });
 
     if (widget.resume == 'true' || widget.resume == '1') {
       _chatMode = true;
     }
 
     // Bug 10 fix: restore last chat session from persistence
-    _loadChatHistory();
+    _loadChatHistory(
+      notify: false,
+      preferTodayWhenResumed: widget.resume == 'true' || widget.resume == '1',
+    );
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final todayEntry = ref.read(todayLogProvider);
@@ -184,13 +237,15 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
         ? 'Hey -- yesterday you mentioned you were expecting ${snippet.toLowerCase().trimRight()}. How are you actually feeling today?'
         : 'Hey -- you mentioned yesterday that you expected to feel ${snippet.toLowerCase().trimRight()}. How did that go?';
 
+    final nowDt = DateTime.now();
     if (mounted) {
       setState(() {
         _chatHistory.add(_ChatMessage(
           text: greeting,
           isUser: false,
-          time: DateTime.now(),
+          time: nowDt,
         ));
+        _activeDayKey ??= ChatHistoryService.localDayKey(nowDt);
       });
       _persistChatHistory(markDirty: false);
     }
@@ -375,8 +430,24 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     }
   }
 
-  void _loadChatHistory() {
+  @override
+  void didUpdateWidget(covariant LunaAiScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final resumingNow = widget.resume == 'true' || widget.resume == '1';
+    if (resumingNow && (oldWidget.resume != widget.resume || !_chatMode)) {
+      _loadChatHistory(preferTodayWhenResumed: true);
+      setState(() => _chatMode = true);
+      _awaitingReplyAutoScroll = true;
+      _scrollToBottom(force: true);
+    }
+  }
+
+  void _loadChatHistory({
+    bool notify = true,
+    bool preferTodayWhenResumed = false,
+  }) {
     final raw = StorageService.getLastChatSession();
+    final todayKey = ChatHistoryService.localDayKey(DateTime.now());
     if (raw.isNotEmpty) {
       try {
         final messages = raw.map(_ChatMessage.fromMap).toList();
@@ -396,25 +467,73 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
             break;
           }
         }
-        setState(() {
+        final resumable = ChatHistoryService.getResumablePreview(raw);
+        final hasTodayMsgs = messages.any(
+          (m) => ChatHistoryService.localDayKey(m.time) == todayKey,
+        );
+        final lastDayKey = (preferTodayWhenResumed && hasTodayMsgs)
+            ? todayKey
+            : (resumable?.dayKey ??
+                (messages.isNotEmpty
+                    ? ChatHistoryService.localDayKey(messages.last.time)
+                    : todayKey));
+        void applyLoaded() {
           _chatHistory = messages;
+          _activeDayKey = lastDayKey;
           _pendingPeriodDate = pending;
           _pendingAiItems = pendingActions;
-        });
+        }
+        if (notify && mounted) {
+          setState(applyLoaded);
+        } else {
+          applyLoaded();
+        }
       } catch (_) {}
+    } else {
+      _activeDayKey = todayKey;
     }
   }
 
   void _persistChatHistory({bool? markDirty}) {
-    final hasUserTurn = _chatHistory.any((m) => m.isUser);
-    StorageService.saveLastChatSession(
-      _chatHistory.map((m) => m.toMap()).toList(),
-      markDirty: markDirty ?? hasUserTurn,
-    );
+    final rawList = _chatHistory.map((m) => m.toMap()).toList();
+    final hasUserTurn = ChatHistoryService.hasGenuineUserTurn(rawList);
+    _isPersistingOwnChat = true;
+    try {
+      StorageService.saveLastChatSession(
+        rawList,
+        markDirty: markDirty ?? hasUserTurn,
+      );
+    } finally {
+      _isPersistingOwnChat = false;
+    }
+  }
+
+  List<ChatDayThread> get _dayThreads {
+    final rawList = _chatHistory.map((m) => m.toMap()).toList();
+    return ChatHistoryService.groupByLocalDay(rawList, genuineOnly: true);
+  }
+
+  bool get _hasResumableHistory {
+    final rawList = _chatHistory.map((m) => m.toMap()).toList();
+    return ChatHistoryService.hasGenuineUserTurn(rawList);
+  }
+
+  List<({int globalIndex, _ChatMessage msg})> get _visibleChatItems {
+    final todayKey = ChatHistoryService.localDayKey(DateTime.now());
+    final activeKey = _activeDayKey ?? todayKey;
+    final items = <({int globalIndex, _ChatMessage msg})>[];
+    for (int i = 0; i < _chatHistory.length; i++) {
+      final m = _chatHistory[i];
+      if (ChatHistoryService.localDayKey(m.time) == activeKey) {
+        items.add((globalIndex: i, msg: m));
+      }
+    }
+    return items;
   }
 
   @override
   void dispose() {
+    StorageService.chatSessionVersion.removeListener(_onExternalChatSessionChanged);
     WidgetsBinding.instance.removeObserver(this);
     _textController.dispose();
     _chatController.dispose();
@@ -622,16 +741,28 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
             ? '${_selectedMood!.emoji} ${_selectedMood!.label}'
             : 'Hey Luna';
 
+    final now = DateTime.now();
+    final turnId = const Uuid().v4();
     setState(() {
-      // Append new check-in exchange to existing history instead of replacing it.
-      // This preserves prior conversations so the user can always scroll back.
+      // Append new check-in exchange under today's local day thread.
+      _activeDayKey = ChatHistoryService.localDayKey(now);
       _chatHistory = [
         ..._chatHistory,
-        _ChatMessage(text: userMsg, isUser: true, time: DateTime.now()),
+        _ChatMessage(
+          text: userMsg,
+          isUser: true,
+          time: now,
+          turnId: turnId,
+          deliveryState: 'sent',
+          actionsExecuted: true,
+        ),
         _ChatMessage(
           text: _response!.validation,
           isUser: false,
-          time: DateTime.now(),
+          time: now,
+          turnId: turnId,
+          deliveryState: 'sent',
+          actionsExecuted: true,
           autoLogNote: _lastAutoLogSummary,
           autoLogDate: _lastAutoLogResult?.date ?? _lastCheckInRollback.primaryDate,
           autoLogPreviousEntry: _lastAutoLogResult?.previousEntry,
@@ -651,7 +782,8 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     // Persist the initial conversation seed
     _persistChatHistory();
 
-    _scrollToBottom();
+    _awaitingReplyAutoScroll = true;
+    _scrollToBottom(force: true);
   }
 
   Future<_TurnStorageSnapshot> _captureTurnStorageSnapshot() async {
@@ -823,7 +955,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
       }
 
       final prompt =
-          'Just checking — you already logged your period starting ${_formatPeriodDate(prevStart)}. '
+          'Just checking: you already logged your period starting ${_formatPeriodDate(prevStart)}. '
           "You're saying ${_formatPeriodDate(normTarget)} now. Should I update it to ${_formatPeriodDate(normTarget)}?";
       changed = true;
       if (!clarifications.contains(prompt)) {
@@ -1039,20 +1171,13 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     _persistChatHistory();
     if (mounted) {
       final label = msg.autoLogDate != null
-          ? 'Reverted log for ${_formatPeriodDate(msg.autoLogDate!)} ↺'
-          : 'Reverted changes ↺';
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            label,
-            style: GoogleFonts.dmSans(color: Colors.white, fontWeight: FontWeight.w500),
-          ),
-          backgroundColor: const Color(0xFF2A1F3D),
-          behavior: SnackBarBehavior.floating,
-          margin: _chatMode ? const EdgeInsets.fromLTRB(16, 0, 16, 80) : null,
-          duration: const Duration(seconds: 2),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-        ),
+          ? 'Reverted log for ${_formatPeriodDate(msg.autoLogDate!)}'
+          : 'Reverted changes';
+      showLunaSnackBar(
+        context,
+        colors: ref.read(phaseColorsProvider),
+        message: label,
+        margin: _chatMode ? const EdgeInsets.fromLTRB(16, 0, 16, 80) : null,
       );
     }
   }
@@ -1206,20 +1331,145 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     _scrollToBottom();
   }
 
+  Future<void> _retryFailedTurn(int failedIndex) async {
+    if (_chatLoading || failedIndex < 0 || failedIndex >= _chatHistory.length) {
+      return;
+    }
+    final failedMsg = _chatHistory[failedIndex];
+    if (failedMsg.isUser || failedMsg.deliveryState != 'failed') return;
+
+    // Locate the paired user message immediately preceding (or matching turnId).
+    _ChatMessage? pairedUser;
+    for (int i = failedIndex - 1; i >= 0; i--) {
+      final candidate = _chatHistory[i];
+      if (candidate.isUser &&
+          (failedMsg.turnId == null || candidate.turnId == failedMsg.turnId)) {
+        pairedUser = candidate;
+        break;
+      }
+    }
+    if (pairedUser == null) return;
+
+    final profile = ref.read(profileProvider);
+    final cycleState = ref.read(cycleStateProvider);
+    final todayEntry = ref.read(todayLogProvider);
+    final patternProfile = ref.read(patternProfileProvider);
+    final gapAnalysis = ref.read(cycleGapAnalysisProvider);
+    if (profile == null || cycleState == null) return;
+
+    final conversationMessages = <Map<String, String>>[];
+    for (int i = 0; i < failedIndex; i++) {
+      final m = _chatHistory[i];
+      if (m.deliveryState == 'failed') continue;
+      conversationMessages.add({
+        'role': m.isUser ? 'user' : 'assistant',
+        'content': m.text,
+      });
+    }
+
+    final shouldScroll = _isNearBottom();
+    _awaitingReplyAutoScroll = shouldScroll;
+    setState(() {
+      _chatLoading = true;
+      _chatHistory[failedIndex] = failedMsg.copyWith(
+        deliveryState: 'sending',
+        errorText: '',
+      );
+    });
+    if (shouldScroll) _scrollToBottom(force: true);
+
+    final hasCycleAnchor = cycleState.isAnchored && cycleState.dayOfCycle > 0;
+    final allSymptoms = {..._selectedSymptoms, ...?todayEntry?.symptoms}.toList();
+
+    final replyRes = await DeepSeekService.getChatMessageWithStatus(
+      userName: profile.name,
+      hasCycleAnchor: hasCycleAnchor,
+      phase: cycleState.phase,
+      dayOfCycle: cycleState.dayOfCycle,
+      cycleLength: profile.averageCycleLength,
+      mood: _selectedMood ?? todayEntry?.mood,
+      energyLevel: todayEntry?.energyLevel,
+      symptoms: allSymptoms,
+      patternProfile: patternProfile,
+      gapAnalysis: gapAnalysis,
+      messages: conversationMessages,
+      isPhaseCalibrating: cycleState.isPhaseCalibrating,
+    );
+
+    if (!mounted) return;
+    final currentIdx = (failedMsg.turnId != null)
+        ? _chatHistory.indexWhere(
+            (m) => !m.isUser && m.turnId == failedMsg.turnId,
+          )
+        : failedIndex;
+    if (currentIdx < 0 || currentIdx >= _chatHistory.length) {
+      setState(() => _chatLoading = false);
+      return;
+    }
+
+    if (!replyRes.ok) {
+      setState(() {
+        _chatHistory[currentIdx] = _chatHistory[currentIdx].copyWith(
+          deliveryState: 'failed',
+          errorText: replyRes.errorReason ?? 'Still couldn\'t reach Luna. Tap retry.',
+        );
+        _chatLoading = false;
+      });
+      _persistChatHistory();
+      return;
+    }
+
+    final cleanResponse =
+        LunaAiOrchestrator.stripControlTagsFromResponse(replyRes.text);
+
+    // Note: deterministic actions already executed on first send (`actionsExecuted == true`),
+    // so retry NEVER replays auto-log, period mutations, or memories!
+    setState(() {
+      _chatHistory[currentIdx] = _chatHistory[currentIdx].copyWith(
+        text: cleanResponse.isNotEmpty
+            ? cleanResponse
+            : 'I\'m right here with you. How are you feeling now?',
+        time: DateTime.now(),
+        deliveryState: 'sent',
+        errorText: '',
+        actionsExecuted: true,
+      );
+      _chatLoading = false;
+    });
+    _persistChatHistory();
+    if (_awaitingReplyAutoScroll || _isNearBottom()) _scrollToBottom(force: true);
+    _awaitingReplyAutoScroll = false;
+    await _updateDynamicChips();
+  }
+
   Future<void> _sendChatMessage([String? prefilledText]) async {
     final text = prefilledText ?? _chatController.text.trim();
     if (text.isEmpty || _chatLoading) return;
+    final sendEpoch = _chatEpoch;
     if (prefilledText == null) {
       _chatController.clear();
     }
 
-    // On first message of a new chat, lock the session date.
-    // This prevents symptom logs drifting to the next calendar day if
-    // the user sends a message near midnight and Luna responds after midnight.
-    if (_chatHistory.isEmpty) {
-      _sessionDate = DateTime.now();
+    final nowSend = DateTime.now();
+    final todayKey = ChatHistoryService.localDayKey(nowSend);
+    final viewingOlderDay = _activeDayKey != null && _activeDayKey != todayKey;
+    // Always preserve context of the thread the user was actively reading when
+    // asking a follow-up, then record the new exchange under today's local date.
+    final contextMessagesSnapshot = viewingOlderDay
+        ? _visibleChatItems
+            .map((item) => item.msg)
+            .where((m) => m.deliveryState != 'failed')
+            .toList()
+        : _chatHistory.where((m) => m.deliveryState != 'failed').toList();
+
+    // Lock session date for today's follow-ups cleanly.
+    if (!viewingOlderDay && _chatHistory.isEmpty) {
+      _sessionDate = nowSend;
+    } else if (viewingOlderDay) {
+      _sessionDate = nowSend;
     }
     final sessionDate = _sessionDate;
+    final turnId = const Uuid().v4();
     final executor = WidgetRefLunaActionExecutor(ref);
 
     // ── Legacy Pending Stop / Period Confirmation Interception ─────────────
@@ -1341,7 +1591,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
               .whereType<String>(),
         ];
         String replyText = (didCancel && extraReport == null)
-            ? 'Got it — I kept your existing records just as they are.'
+            ? 'Got it, I kept your existing records just as they are.'
             : (allVerifiedSummaries.isNotEmpty
                 ? '${allVerifiedSummaries.join('. ')}.'
                 : (extraReport?.plan.readAnswers.join(' ').isNotEmpty == true
@@ -1390,7 +1640,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
                 mergedEffects.firstOrNull;
         final periodEffect = mergedEffects.where((e) => e.isPeriodChange).firstOrNull;
         final memId = mergedEffects.where((e) => e.memoryId != null).firstOrNull?.memoryId;
-        if (!mounted) return;
+        if (!mounted || sendEpoch != _chatEpoch) return;
         setState(() {
           _chatHistory.add(_ChatMessage(
             text: replyText,
@@ -1487,12 +1737,23 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     // Never consumes real companion memory slots.
     await _captureMessageMeta(text);
 
+    final userMsgTime = DateTime.now();
     setState(() {
-      _chatHistory
-          .add(_ChatMessage(text: text, isUser: true, time: DateTime.now()));
+      _activeDayKey = ChatHistoryService.localDayKey(userMsgTime);
+      _chatHistory.add(
+        _ChatMessage(
+          text: text,
+          isUser: true,
+          time: userMsgTime,
+          turnId: turnId,
+          deliveryState: 'sent',
+          actionsExecuted: true,
+        ),
+      );
       _chatLoading = true;
     });
-    _scrollToBottom();
+    _awaitingReplyAutoScroll = true;
+    _scrollToBottom(force: true);
 
     // Stage A: Deterministic multi-intent, multi-date planning & verified execution.
     final beforeChatTurn = await _captureTurnStorageSnapshot();
@@ -1525,12 +1786,13 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     final allSymptoms =
         {..._selectedSymptoms, ...?todayEntry?.symptoms}.toList();
 
-    final conversationMessages = _chatHistory
-        .map((m) => {
-              'role': m.isUser ? 'user' : 'assistant',
-              'content': m.text,
-            })
-        .toList();
+    final conversationMessages = [
+      ...contextMessagesSnapshot.map((m) => {
+            'role': m.isUser ? 'user' : 'assistant',
+            'content': m.text,
+          }),
+      {'role': 'user', 'content': text},
+    ];
 
     if (preReport.systemFeedback.isNotEmpty) {
       conversationMessages.add({
@@ -1539,7 +1801,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
       });
     }
 
-    final response = await DeepSeekService.getChatMessage(
+    final replyRes = await DeepSeekService.getChatMessageWithStatus(
       userName: profile.name,
       hasCycleAnchor: hasCycleAnchor,
       phase: cycleState.phase,
@@ -1553,18 +1815,24 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
       messages: conversationMessages,
       isPhaseCalibrating: cycleState.isPhaseCalibrating,
     );
+    final response = replyRes.text;
 
     // Stage B: Safely corroborate & apply non-conflicting LLM-only supplements (e.g. Hinglish).
-    final llmActions = LunaAiOrchestrator.parseStructuredLlmTag(response);
-    var cleanResponse =
-        LunaAiOrchestrator.stripControlTagsFromResponse(response);
-    final postReport = await _orchestrator.mergeAndExecuteLlmSupplement(
-      userText: text,
-      referenceDate: sessionDate,
-      llmActions: llmActions,
-      priorReport: preReport,
-      executor: executor,
-    );
+    final llmActions = replyRes.ok
+        ? LunaAiOrchestrator.parseStructuredLlmTag(response)
+        : const <Map<String, dynamic>>[];
+    var cleanResponse = replyRes.ok
+        ? LunaAiOrchestrator.stripControlTagsFromResponse(response)
+        : '';
+    final postReport = replyRes.ok
+        ? await _orchestrator.mergeAndExecuteLlmSupplement(
+            userText: text,
+            referenceDate: sessionDate,
+            llmActions: llmActions,
+            priorReport: preReport,
+            executor: executor,
+          )
+        : null;
     final chatTurnRollback = await _computeTurnRollback(beforeChatTurn);
 
     final allEffects = <AiAppliedLogEffect>[
@@ -1576,18 +1844,45 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
       ...?postReport?.pendingItems,
     ];
 
+    final hasDeterministicOutcome = prePlan.readAnswers.isNotEmpty ||
+        allEffects.isNotEmpty ||
+        allPending.isNotEmpty ||
+        preReport.rejectedItems.isNotEmpty;
+
+    // If AI reply genuinely failed AND no deterministic action/read satisfied the turn,
+    // surface a clear Retry state rather than faking a delivered conversational reply.
+    if (!replyRes.ok && !hasDeterministicOutcome) {
+      if (!mounted || sendEpoch != _chatEpoch) return;
+      setState(() {
+        _chatHistory.add(
+          _ChatMessage(
+            text: replyRes.errorReason ?? 'Could not reach Luna right now.',
+            isUser: false,
+            time: DateTime.now(),
+            turnId: turnId,
+            deliveryState: 'failed',
+            errorText: replyRes.errorReason ?? 'Connection issue. Tap retry.',
+            actionsExecuted: true,
+          ),
+        );
+        _chatLoading = false;
+      });
+      _persistChatHistory();
+      if (_awaitingReplyAutoScroll || _isNearBottom()) {
+        _scrollToBottom(force: true);
+      }
+      _awaitingReplyAutoScroll = false;
+      return;
+    }
+
     final isGenericFallback = cleanResponse.isEmpty ||
         cleanResponse.startsWith('I hear you, and your body is giving you clear signals right now.') ||
         cleanResponse.startsWith("I'm right here with you, always. Even while my cloud connection");
-    if (isGenericFallback &&
-        (prePlan.readAnswers.isNotEmpty ||
-            allEffects.isNotEmpty ||
-            allPending.isNotEmpty ||
-            preReport.rejectedItems.isNotEmpty)) {
+    if ((isGenericFallback || !replyRes.ok) && hasDeterministicOutcome) {
       final parts = <String>[
         if (prePlan.readAnswers.isNotEmpty) prePlan.readAnswers.join(' '),
         if (allEffects.isNotEmpty)
-          'Got it — I saved: ${allEffects.map((e) => e.summary).toSet().join('; ')}.',
+          'Got it, I saved: ${allEffects.map((e) => e.summary).toSet().join('; ')}.',
         if (preReport.rejectedItems.isNotEmpty)
           preReport.rejectedItems
               .map((r) => r.failureReason)
@@ -1628,13 +1923,16 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
         ? (chatTurnRollback.hasChanges ? chatTurnRollback.periodSummary : null)
         : allEffects.map((e) => e.summary).toSet().join(' · ');
 
-    if (!mounted) return;
+    if (!mounted || sendEpoch != _chatEpoch) return;
     setState(() {
       _chatHistory.add(
         _ChatMessage(
           text: cleanResponse,
           isUser: false,
           time: DateTime.now(),
+          turnId: turnId,
+          deliveryState: 'sent',
+          actionsExecuted: true,
           autoLogNote: noteSummary,
           autoLogDate: primaryLogEffect?.date ?? chatTurnRollback.primaryDate,
           autoLogPreviousEntry: primaryLogEffect?.previousEntry,
@@ -1649,7 +1947,11 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
       _chatLoading = false;
     });
     _persistChatHistory();
-    _scrollToBottom();
+    // Preserve reading position if the user scrolled up to read older history while waiting.
+    if (_awaitingReplyAutoScroll || _isNearBottom()) {
+      _scrollToBottom(force: true);
+    }
+    _awaitingReplyAutoScroll = false;
     await _updateDynamicChips();
   }
 
@@ -2444,13 +2746,26 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     );
   }
 
-  void _scrollToBottom() {
+  bool _isNearBottom() {
+    if (!_scrollController.hasClients) return true;
+    final pos = _scrollController.position;
+    return pos.pixels >= pos.maxScrollExtent - 96;
+  }
+
+  void _scrollToBottom({bool force = false}) {
+    final shouldFollow = force || _isNearBottom();
+    if (!shouldFollow) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_scrollController.hasClients) {
+      if (!mounted || !_scrollController.hasClients) return;
+      final target = _scrollController.position.maxScrollExtent;
+      final dur = LunaMotion.duration(context, LunaMotion.standard);
+      if (dur == Duration.zero) {
+        _scrollController.jumpTo(target);
+      } else {
         _scrollController.animateTo(
-          _scrollController.position.maxScrollExtent,
-          duration: const Duration(milliseconds: 300),
-          curve: Curves.easeOut,
+          target,
+          duration: dur,
+          curve: LunaMotion.easeOut,
         );
       }
     });
@@ -2481,9 +2796,9 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
           }
         },
         child: AnimatedSwitcher(
-          duration: const Duration(milliseconds: 220),
-          switchInCurve: Curves.easeOutCubic,
-          switchOutCurve: Curves.easeInCubic,
+          duration: LunaMotion.duration(context, LunaMotion.standard),
+          switchInCurve: LunaMotion.easeOut,
+          switchOutCurve: LunaMotion.easeIn,
           child: _chatMode
               ? KeyedSubtree(
                   key: const ValueKey('luna_chat_mode'),
@@ -2527,681 +2842,1405 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
                   ),
 
                   SafeArea(
-                    child: Column(
-                      children: [
-                        // Header
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(8, 8, 20, 0),
-                          child: Row(
-                            children: [
-                              IconButton(
-                                icon: Icon(Icons.arrow_back_ios_rounded,
-                                    color: colors.onSurface.withValues(alpha: 0.5), size: 20),
-                                onPressed: () {
-                                  if (context.canPop()) {
-                                    context.pop();
-                                  } else {
-                                    context.go('/home');
-                                  }
-                                },
-                              ),
-                              const Spacer(),
-                              Column(children: [
-                                Text('🌙 Luna',
-                                    style: GoogleFonts.cormorantGaramond(
-                                        fontSize: 22, fontWeight: FontWeight.w700, color: colors.onSurface)),
-                                Text('Your companion',
-                                    style: GoogleFonts.dmSans(
-                                        fontSize: 11, color: colors.onSurface.withValues(alpha: 0.4), letterSpacing: 0.5)),
-                              ]),
-                              const Spacer(),
-                              const SizedBox(width: 48),
-                            ],
-                          ),
-                        ),
+                    bottom: false,
+                    child: LayoutBuilder(
+                      builder: (context, viewportConstraints) {
+                        final gutter = LunaTokens.pageGutter(context);
+                        final compactW = viewportConstraints.maxWidth < 340;
+                        final compactH = viewportConstraints.maxHeight < 580;
+                        final textScale =
+                            MediaQuery.textScalerOf(context).scale(14) / 14.0;
+                        final moodCols = (textScale >= 1.25 || compactW) ? 2 : 3;
+                        final moodRatio = moodCols == 2
+                            ? (textScale >= 1.35 ? 2.55 : 2.85)
+                            : (compactH ? 1.88 : 1.62);
+                        final orbSize = compactH ? 42.0 : 48.0;
+                        final navClearance = LunaTokens.navBottomClearance(context);
+                        final availH = (viewportConstraints.maxHeight -
+                                navClearance -
+                                (compactH ? 8 : 14))
+                            .clamp(0.0, double.infinity);
+                        final keyboardOpen =
+                            MediaQuery.viewInsetsOf(context).bottom > 0;
+                        final hasHistoryCard =
+                            _getLastChatSnippet().isNotEmpty;
+                        final extraBreath = (compactH || keyboardOpen)
+                            ? 0.0
+                            : (availH - (hasHistoryCard ? 600.0 : 510.0))
+                                .clamp(0.0, 56.0);
+                        final playCheckInEntrance =
+                            LunaMotion.claimFirstEntrance(context, 'luna_checkin');
+                        final contextLine = (cycleState != null &&
+                                cycleState.isAnchored &&
+                                cycleState.dayOfCycle > 0)
+                            ? (cycleState.isPhaseCalibrating
+                                ? 'Day ${cycleState.dayOfCycle} · Calibrating Rhythm'
+                                : 'Day ${cycleState.dayOfCycle} · ${cycleState.phaseInfo.name} · ${cycleState.phaseInfo.tagline}')
+                            : (StorageService.isCycleLengthUnknown()
+                                ? 'Cycle Blueprint Pending'
+                                : '${profile?.averageCycleLength ?? 28}-day baseline active');
 
-                        Expanded(
-                          child: SingleChildScrollView(
-                            padding: const EdgeInsets.fromLTRB(20, 16, 20, 110),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        // Luna orb + greeting
-                        Center(
-                          child: Column(children: [
-                            AnimatedBuilder(
-                              animation: _pulseController,
-                              builder: (context, child) {
-                                return Container(
-                                  width: 90, height: 90,
-                                  decoration: BoxDecoration(
-                                    shape: BoxShape.circle,
-                                    gradient: RadialGradient(colors: [
-                                      colors.primary.withValues(alpha: 0.9),
-                                      colors.secondary.withValues(alpha: 0.5),
-                                    ]),
-                                    boxShadow: [BoxShadow(
-                                      color: colors.primary.withValues(alpha: 0.35 + _pulseController.value * 0.2),
-                                      blurRadius: 30 + _pulseController.value * 15,
-                                      spreadRadius: 2,
-                                    )],
+                        return SingleChildScrollView(
+                          padding: EdgeInsets.fromLTRB(
+                            gutter,
+                            compactH ? 8 : 14,
+                            gutter,
+                            navClearance,
+                          ),
+                          child: ConstrainedBox(
+                            constraints: BoxConstraints(
+                              minHeight: (viewportConstraints.maxHeight -
+                                      navClearance -
+                                      (compactH ? 8 : 14))
+                                  .clamp(0.0, double.infinity),
+                            ),
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.start,
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                              // Unified compact companion header (keeps mood/composer above the fold)
+                              Row(
+                                crossAxisAlignment: CrossAxisAlignment.center,
+                                children: [
+                                  if ((GoRouter.maybeOf(context)?.canPop() ??
+                                      Navigator.of(context).canPop())) ...[
+                                    Semantics(
+                                      button: true,
+                                      label: 'Back',
+                                      child: InkWell(
+                                        onTap: () {
+                                          final router = GoRouter.maybeOf(context);
+                                          if (router != null && router.canPop()) {
+                                            router.pop();
+                                          } else {
+                                            Navigator.of(context).maybePop();
+                                          }
+                                        },
+                                        borderRadius: BorderRadius.circular(12),
+                                        child: Padding(
+                                          padding: const EdgeInsets.all(6),
+                                          child: Icon(
+                                            Icons.arrow_back_ios_new_rounded,
+                                            color: colors.onSurface.withValues(alpha: 0.6),
+                                            size: 18,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 4),
+                                  ],
+                                  AnimatedBuilder(
+                                    animation: _pulseController,
+                                    builder: (context, child) {
+                                      return Container(
+                                        width: orbSize,
+                                        height: orbSize,
+                                        decoration: BoxDecoration(
+                                          shape: BoxShape.circle,
+                                          gradient: RadialGradient(colors: [
+                                            colors.primary.withValues(alpha: 0.9),
+                                            colors.secondary.withValues(alpha: 0.5),
+                                          ]),
+                                          boxShadow: [
+                                            BoxShadow(
+                                              color: colors.primary.withValues(
+                                                alpha: 0.28 + _pulseController.value * 0.16,
+                                              ),
+                                              blurRadius: 16 + _pulseController.value * 8,
+                                              spreadRadius: 1,
+                                            ),
+                                          ],
+                                        ),
+                                        child: const Icon(
+                                          Icons.nights_stay_rounded,
+                                          size: 20,
+                                          color: Colors.white,
+                                        ),
+                                      );
+                                    },
                                   ),
-                                  child: const Center(child: Text('🌙', style: TextStyle(fontSize: 40))),
-                                );
-                              },
-                            ),
-                            const SizedBox(height: 16),
-                            Text(
-                              'Hey ${profile?.name ?? 'gorgeous'} 🌸',
-                              style: GoogleFonts.cormorantGaramond(
-                                  fontSize: 26, fontWeight: FontWeight.w700, color: colors.onSurface),
-                            ),
-                            const SizedBox(height: 6),
-                            Text(
-                              (cycleState != null && cycleState.isAnchored && cycleState.dayOfCycle > 0)
-                                  ? (cycleState.isPhaseCalibrating
-                                      ? 'Day ${cycleState.dayOfCycle} · Calibrating Rhythm · Learning your baseline'
-                                      : 'Day ${cycleState.dayOfCycle} · ${cycleState.phaseInfo.name} · ${cycleState.phaseInfo.tagline}')
-                                  : (StorageService.isCycleLengthUnknown()
-                                      ? 'Cycle Blueprint Pending · Log your period start to begin'
-                                      : 'Cycle Blueprint Active · ${profile?.averageCycleLength ?? 28}-day model'),
-                              textAlign: TextAlign.center,
-                              style: GoogleFonts.dmSans(
-                                  fontSize: 13, color: colors.onSurface.withValues(alpha: 0.5), height: 1.5),
-                            ),
-                            if (patternProfile.hasSufficientData) ...[
-                              const SizedBox(height: 10),
-                              Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
-                                decoration: BoxDecoration(
-                                  color: colors.primary.withValues(alpha: 0.15),
-                                  borderRadius: BorderRadius.circular(16),
-                                  border: Border.all(
-                                    color: colors.primary.withValues(alpha: 0.35),
-                                    width: 1,
+                                  const SizedBox(width: 12),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          'Hey ${_formatDisplayName(profile?.name)}',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: LunaTypography.displaySerif(
+                                            colors.onSurface,
+                                            fontSize: (compactW || moodCols == 2) ? 21 : 25,
+                                            height: 1.05,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          contextLine,
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: LunaTypography.label(
+                                            colors.onSurface.withValues(alpha: 0.56),
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w500,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Semantics(
+                                    button: true,
+                                    label: 'Open chat',
+                                    child: InkWell(
+                                      onTap: () {
+                                        setState(() {
+                                          _chatMode = true;
+                                          _activeDayKey ??= ChatHistoryService.localDayKey(DateTime.now());
+                                        });
+                                        _awaitingReplyAutoScroll = true;
+    _scrollToBottom(force: true);
+                                      },
+                                      borderRadius: BorderRadius.circular(12),
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 6,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: colors.surface.withValues(alpha: 0.72),
+                                          borderRadius: BorderRadius.circular(12),
+                                          border: Border.all(
+                                            color: colors.onSurface.withValues(alpha: 0.08),
+                                            width: 1.0,
+                                          ),
+                                        ),
+                                        child: Text(
+                                          'Chat',
+                                          style: LunaTypography.label(
+                                            colors.accent,
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ).lunaEntrance(
+                                context,
+                                play: playCheckInEntrance,
+                                duration: LunaMotion.standard,
+                              ),
+
+                              if (patternProfile.hasSufficientData) ...[
+                                const SizedBox(height: 10),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 4.5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: colors.primary.withValues(alpha: 0.14),
+                                    borderRadius: BorderRadius.circular(LunaTokens.radiusPill),
+                                    border: Border.all(
+                                      color: colors.primary.withValues(alpha: 0.28),
+                                    ),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        Icons.psychology_alt_outlined,
+                                        size: 13,
+                                        color: colors.accent,
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Flexible(
+                                        child: Text(
+                                          'Pattern Memory · ${patternProfile.totalLogsAnalyzed} check-ins',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: LunaTypography.label(
+                                            colors.accent,
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                 ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
+                              ],
+
+                              if (_hasResumableHistory &&
+                                  _response == null &&
+                                  !_loading) ...[
+                                const SizedBox(height: 12),
+                                Material(
+                                  color: Colors.transparent,
+                                  child: InkWell(
+                                    onTap: () {
+                                      final preview = ChatHistoryService.getResumablePreview(
+                                        _chatHistory.map((m) => m.toMap()).toList(),
+                                      );
+                                      setState(() {
+                                        if (preview != null) {
+                                          _activeDayKey = preview.dayKey;
+                                        }
+                                        _chatMode = true;
+                                      });
+                                      _awaitingReplyAutoScroll = true;
+    _scrollToBottom(force: true);
+                                    },
+                                    borderRadius: BorderRadius.circular(16),
+                                    child: Container(
+                                      width: double.infinity,
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 14,
+                                        vertical: 11,
+                                      ),
+                                      decoration: LunaTokens.cardSurface(
+                                        colors,
+                                        borderColor:
+                                            colors.primary.withValues(alpha: 0.22),
+                                        radius: 16,
+                                      ),
+                                      child: Row(
+                                        crossAxisAlignment: moodCols == 2
+                                            ? CrossAxisAlignment.start
+                                            : CrossAxisAlignment.center,
+                                        children: [
+                                          Padding(
+                                            padding: EdgeInsets.only(
+                                              top: moodCols == 2 ? 2 : 0,
+                                            ),
+                                            child: Icon(
+                                              Icons.chat_bubble_outline_rounded,
+                                              size: 17,
+                                              color: colors.accent,
+                                            ),
+                                          ),
+                                          const SizedBox(width: 10),
+                                          Expanded(
+                                            child: Column(
+                                              crossAxisAlignment: CrossAxisAlignment.start,
+                                              children: [
+                                                Text(
+                                                  'Continue conversation',
+                                                  maxLines: 1,
+                                                  overflow: TextOverflow.ellipsis,
+                                                  style: LunaTypography.label(
+                                                    colors.accent,
+                                                    fontSize: 11.5,
+                                                    fontWeight: FontWeight.w600,
+                                                  ),
+                                                ),
+                                                const SizedBox(height: 2),
+                                                Text(
+                                                  _getLastChatSnippet(),
+                                                  maxLines: moodCols == 2 ? 2 : 1,
+                                                  overflow: TextOverflow.ellipsis,
+                                                  style: LunaTypography.label(
+                                                    colors.onSurface.withValues(alpha: 0.78),
+                                                    fontSize: 12.5,
+                                                    fontWeight: FontWeight.w400,
+                                                  ),
+                                                ),
+                                                if (moodCols == 2) ...[
+                                                  const SizedBox(height: 4),
+                                                  Text(
+                                                    'Jump back in →',
+                                                    style: LunaTypography.label(
+                                                      colors.accent,
+                                                      fontSize: 11.5,
+                                                      fontWeight: FontWeight.w600,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ],
+                                            ),
+                                          ),
+                                          if (moodCols != 2) ...[
+                                            const SizedBox(width: 8),
+                                            Text(
+                                              'Jump back in →',
+                                              style: LunaTypography.label(
+                                                colors.accent,
+                                                fontSize: 11.5,
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                            ),
+                                          ],
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ).lunaEntrance(
+                                  context,
+                                  play: playCheckInEntrance,
+                                  delay: const Duration(milliseconds: 50),
+                                ),
+                              ],
+                            ],
+                          ),
+
+                          SizedBox(
+                            height: (compactH ? 14.0 : 18.0) + extraBreath * 0.42,
+                          ),
+
+                              AnimatedSwitcher(
+                                duration: LunaMotion.duration(context, LunaMotion.gentle),
+                                reverseDuration: LunaMotion.duration(context, LunaMotion.fast),
+                                switchInCurve: LunaMotion.easeOut,
+                                switchOutCurve: LunaMotion.easeIn,
+                                layoutBuilder: (currentChild, previousChildren) => Stack(
+                                  alignment: Alignment.topCenter,
                                   children: [
-                                    const Text('🧠', style: TextStyle(fontSize: 12)),
-                                    const SizedBox(width: 6),
-                                    Flexible(
-                                      child: Text(
-                                        'Neural Memory Active · ${patternProfile.totalLogsAnalyzed} check-ins',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: GoogleFonts.dmSans(
-                                          fontSize: 11,
-                                          fontWeight: FontWeight.w600,
-                                          color: colors.accent,
+                                    ...previousChildren,
+                                    if (currentChild != null) currentChild,
+                                  ],
+                                ),
+                                child: switch ((_loading, _response != null)) {
+                                  (false, false) => KeyedSubtree(
+                                      key: const ValueKey('checkin_form'),
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            'How are you feeling right now?',
+                                            style: LunaTypography.cardTitle(
+                                              colors.onSurface,
+                                              fontSize: compactW ? 19.5 : 21,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ).lunaEntrance(
+                                            context,
+                                            play: playCheckInEntrance,
+                                            delay: const Duration(milliseconds: 50),
+                                          ),
+                                          const SizedBox(height: 3),
+                                          Text(
+                                            'Be honest: Luna is here for you.',
+                                            style: LunaTypography.label(
+                                              colors.onSurface.withValues(alpha: 0.5),
+                                              fontSize: 12.5,
+                                              fontWeight: FontWeight.w400,
+                                            ),
+                                          ).lunaEntrance(
+                                            context,
+                                            play: playCheckInEntrance,
+                                            delay: const Duration(milliseconds: 70),
+                                          ),
+                                const SizedBox(height: 12),
+
+                                // Expressive Mood Grid (sleek horizontal pills at 2-col compact/large font, crisp 3x2 otherwise)
+                                GridView.count(
+                                  crossAxisCount: moodCols,
+                                  shrinkWrap: true,
+                                  physics: const NeverScrollableScrollPhysics(),
+                                  crossAxisSpacing: compactW ? 8 : 10,
+                                  mainAxisSpacing: compactW ? 8 : 10,
+                                  childAspectRatio: moodRatio,
+                                  children: MoodLevel.values.map((m) {
+                                    final sel = _selectedMood == m;
+                                    return Semantics(
+                                      button: true,
+                                      selected: sel,
+                                      label: m.label,
+                                      child: GestureDetector(
+                                        onTap: () => setState(() {
+                                          _selectedMood = sel ? null : m;
+                                        }),
+                                        child: AnimatedContainer(
+                                          duration: const Duration(milliseconds: 200),
+                                          padding: EdgeInsets.symmetric(
+                                            horizontal: moodCols == 2 ? 10 : 6,
+                                            vertical: 6,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: sel
+                                                ? colors.primary.withValues(alpha: 0.24)
+                                                : colors.surface.withValues(alpha: 0.72),
+                                            borderRadius: BorderRadius.circular(14),
+                                            border: Border.all(
+                                              color: sel
+                                                  ? colors.primary
+                                                  : colors.onSurface.withValues(alpha: 0.08),
+                                              width: 1.25,
+                                            ),
+                                          ),
+                                          child: moodCols == 2
+                                              ? Row(
+                                                  children: [
+                                                    Text(
+                                                      m.emoji,
+                                                      style: const TextStyle(fontSize: 18),
+                                                    ),
+                                                    const SizedBox(width: 6),
+                                                    Expanded(
+                                                      child: Text(
+                                                        m.label,
+                                                        maxLines: 2,
+                                                        overflow: TextOverflow.ellipsis,
+                                                        style: LunaTypography.label(
+                                                          sel
+                                                              ? colors.accent
+                                                              : colors.onSurface.withValues(alpha: 0.8),
+                                                          fontSize: 11.5,
+                                                          fontWeight: FontWeight.w600,
+                                                          height: 1.15,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ],
+                                                )
+                                              : Column(
+                                                  mainAxisAlignment: MainAxisAlignment.center,
+                                                  children: [
+                                                    Text(
+                                                      m.emoji,
+                                                      style: const TextStyle(fontSize: 20),
+                                                    ),
+                                                    const SizedBox(height: 4),
+                                                    Flexible(
+                                                      child: Text(
+                                                        m.label,
+                                                        textAlign: TextAlign.center,
+                                                        maxLines: 1,
+                                                        overflow: TextOverflow.ellipsis,
+                                                        style: LunaTypography.label(
+                                                          sel
+                                                              ? colors.accent
+                                                              : colors.onSurface.withValues(alpha: 0.72),
+                                                          fontSize: 11,
+                                                          fontWeight: FontWeight.w600,
+                                                          height: 1.15,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
                                         ),
+                                      ),
+                                    );
+                                  }).toList(),
+                                ).lunaEntrance(
+                                  context,
+                                  play: playCheckInEntrance,
+                                  delay: const Duration(milliseconds: 90),
+                                ),
+
+                                SizedBox(
+                                  height: (compactH ? 14.0 : 18.0) + extraBreath * 0.16,
+                                ),
+
+                                Text(
+                                  'Any specific symptoms today?',
+                                  style: LunaTypography.label(
+                                    colors.onSurface.withValues(alpha: 0.62),
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                const SizedBox(height: 10),
+                                Builder(builder: (context) {
+                                  final ordered = _orderedSymptoms(cycleState?.phase);
+                                  final visible = _showAllSymptoms
+                                      ? ordered
+                                      : ordered
+                                          .where((s) =>
+                                              ordered.indexOf(s) < 6 ||
+                                              _selectedSymptoms.contains(s))
+                                          .toList();
+                                  final hiddenCount = ordered.length - visible.length;
+                                  return Wrap(
+                                    spacing: 8,
+                                    runSpacing: 8,
+                                    children: [
+                                      ...visible.map((s) {
+                                        final isSelected = _selectedSymptoms.contains(s);
+                                        return GestureDetector(
+                                          onTap: () {
+                                            setState(() {
+                                              if (isSelected) {
+                                                _selectedSymptoms.remove(s);
+                                              } else {
+                                                _selectedSymptoms.add(s);
+                                              }
+                                            });
+                                          },
+                                          child: Semantics(
+                                            button: true,
+                                            selected: isSelected,
+                                            label: s,
+                                            child: AnimatedContainer(
+                                              duration: const Duration(milliseconds: 150),
+                                              padding: const EdgeInsets.symmetric(
+                                                horizontal: 10,
+                                                vertical: 5,
+                                              ),
+                                              decoration: BoxDecoration(
+                                                color: isSelected
+                                                    ? colors.accent.withValues(alpha: 0.18)
+                                                    : colors.surface.withValues(alpha: 0.56),
+                                                borderRadius: BorderRadius.circular(11),
+                                                border: Border.all(
+                                                  color: isSelected
+                                                      ? colors.accent.withValues(alpha: 0.55)
+                                                      : colors.onSurface.withValues(alpha: 0.08),
+                                                  width: 1.2,
+                                                ),
+                                              ),
+                                              child: Text(
+                                                s,
+                                                style: LunaTypography.label(
+                                                  isSelected
+                                                      ? colors.accent
+                                                      : colors.onSurface.withValues(alpha: 0.72),
+                                                  fontSize: 11.5,
+                                                  fontWeight: FontWeight.w500,
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        );
+                                      }),
+                                      if (hiddenCount > 0 || _showAllSymptoms)
+                                        GestureDetector(
+                                          onTap: () => setState(
+                                            () => _showAllSymptoms = !_showAllSymptoms,
+                                          ),
+                                          child: Container(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 10,
+                                              vertical: 5,
+                                            ),
+                                            decoration: BoxDecoration(
+                                              color: colors.primary.withValues(alpha: 0.1),
+                                              borderRadius: BorderRadius.circular(11),
+                                              border: Border.all(
+                                                color: colors.primary.withValues(alpha: 0.24),
+                                              ),
+                                            ),
+                                            child: Text(
+                                              _showAllSymptoms
+                                                  ? 'Less'
+                                                  : '+ $hiddenCount more',
+                                              style: LunaTypography.label(
+                                                colors.accent,
+                                                fontSize: 11.5,
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                    ],
+                                  );
+                                }).lunaEntrance(
+                                  context,
+                                  play: playCheckInEntrance,
+                                  delay: const Duration(milliseconds: 110),
+                                ),
+
+                                SizedBox(
+                                  height: (compactH ? 16.0 : 20.0) + extraBreath * 0.42,
+                                ),
+                                // Grounded Companion Composer + Primary CTA Dock
+                                Container(
+                                  padding: EdgeInsets.all(compactH ? 10 : 12),
+                                  decoration: LunaTokens.cardSurface(
+                                    colors,
+                                    elevated: true,
+                                    borderColor: _textController.text.trim().isNotEmpty
+                                        ? colors.accent.withValues(alpha: 0.35)
+                                        : colors.onSurface.withValues(alpha: 0.09),
+                                    radius: 18,
+                                  ),
+                                  child: Column(
+                                    children: [
+                                      TextField(
+                                        controller: _textController,
+                                        minLines: 2,
+                                        maxLines: 3,
+                                        textInputAction: TextInputAction.send,
+                                        onChanged: (v) => setState(() {}),
+                                        onSubmitted: (_) {
+                                          if ((_selectedMood != null ||
+                                                  _textController.text.trim().isNotEmpty) &&
+                                              !_loading) {
+                                            HapticFeedback.mediumImpact();
+                                            _checkIn();
+                                          }
+                                        },
+                                        style: LunaTypography.body(colors.onSurface, fontSize: 14),
+                                        decoration: InputDecoration(
+                                          filled: false,
+                                          border: InputBorder.none,
+                                          enabledBorder: InputBorder.none,
+                                          focusedBorder: InputBorder.none,
+                                          hintText:
+                                              'Share what you\'re experiencing or ask Luna...',
+                                          hintStyle: TextStyle(
+                                            color: colors.onSurface.withValues(alpha: 0.44),
+                                            fontSize: 13.5,
+                                          ),
+                                          contentPadding: const EdgeInsets.symmetric(
+                                            horizontal: 8,
+                                            vertical: 6,
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(height: 8),
+                                      Builder(builder: (context) {
+                                        final hasCheckInInput = _selectedMood != null ||
+                                            _textController.text.trim().isNotEmpty;
+                                        return GestureDetector(
+                                          onTap: hasCheckInInput && !_loading
+                                              ? () {
+                                                  HapticFeedback.mediumImpact();
+                                                  _checkIn();
+                                                }
+                                              : null,
+                                          child: AnimatedContainer(
+                                            duration: const Duration(milliseconds: 200),
+                                            width: double.infinity,
+                                            padding: const EdgeInsets.symmetric(vertical: 13),
+                                            decoration: BoxDecoration(
+                                              gradient: hasCheckInInput
+                                                  ? LinearGradient(
+                                                      colors: [colors.primary, colors.secondary],
+                                                    )
+                                                  : null,
+                                              color: hasCheckInInput
+                                                  ? null
+                                                  : colors.primary.withValues(alpha: 0.2),
+                                              borderRadius: BorderRadius.circular(13),
+                                              border: hasCheckInInput
+                                                  ? null
+                                                  : Border.all(
+                                                      color: colors.primary.withValues(alpha: 0.36),
+                                                    ),
+                                              boxShadow: hasCheckInInput
+                                                  ? [
+                                                      BoxShadow(
+                                                        color:
+                                                            colors.primary.withValues(alpha: 0.32),
+                                                        blurRadius: 14,
+                                                        offset: const Offset(0, 4),
+                                                      ),
+                                                    ]
+                                                  : [],
+                                            ),
+                                            child: _loading
+                                                ? const Center(
+                                                    child: SizedBox(
+                                                      width: 20,
+                                                      height: 20,
+                                                      child: CircularProgressIndicator(
+                                                        strokeWidth: 2.5,
+                                                        valueColor: AlwaysStoppedAnimation<Color>(
+                                                            Colors.white),
+                                                      ),
+                                                    ),
+                                                  )
+                                                : Row(
+                                                    mainAxisAlignment: MainAxisAlignment.center,
+                                                    children: [
+                                                      Icon(
+                                                        Icons.nights_stay_rounded,
+                                                        size: 17,
+                                                        color: hasCheckInInput
+                                                            ? Colors.white
+                                                            : colors.accent,
+                                                      ),
+                                                      const SizedBox(width: 8),
+                                                      Flexible(
+                                                        child: Text(
+                                                          'Talk to Luna',
+                                                          maxLines: 1,
+                                                          overflow: TextOverflow.ellipsis,
+                                                          style: LunaTypography.label(
+                                                            hasCheckInInput
+                                                                ? Colors.white
+                                                                : colors.accent,
+                                                            fontSize: 14.5,
+                                                            fontWeight: FontWeight.w700,
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                          ),
+                                        );
+                                      }),
+                                    ],
+                                  ),
+                                ).lunaEntrance(
+                                  context,
+                                  play: playCheckInEntrance,
+                                  delay: const Duration(milliseconds: 130),
+                                ),
+                              ],
+                            ),
+                          ),
+                          (true, _) => KeyedSubtree(
+                              key: const ValueKey('checkin_loading'),
+                              child: Container(
+                                  padding: const EdgeInsets.only(top: 52, bottom: 24),
+                                  alignment: Alignment.center,
+                                  child: Column(children: [
+                                    AnimatedBuilder(
+                                      animation: _pulseController,
+                                      builder: (context, child) {
+                                        return Container(
+                                          width: 70, height: 70,
+                                          decoration: BoxDecoration(
+                                            shape: BoxShape.circle,
+                                            gradient: RadialGradient(colors: [
+                                              colors.primary.withValues(alpha: 0.8),
+                                              colors.secondary.withValues(alpha: 0.3),
+                                            ]),
+                                            boxShadow: [BoxShadow(
+                                              color: colors.primary.withValues(alpha: 0.3 + _pulseController.value * 0.3),
+                                              blurRadius: 20 + _pulseController.value * 20,
+                                              spreadRadius: 2,
+                                            )],
+                                          ),
+                                          child: const Center(child: Text('🌙', style: TextStyle(fontSize: 30))),
+                                        );
+                                      },
+                                    ),
+                                    const SizedBox(height: 20),
+                                    Text('Luna is thinking...',
+                                        style: GoogleFonts.dmSans(fontSize: 15, color: colors.onSurface.withValues(alpha: 0.5))),
+                                    const SizedBox(height: 6),
+                                    Text('Writing something just for you',
+                                        style: GoogleFonts.dmSans(fontSize: 12, color: colors.onSurface.withValues(alpha: 0.3))),
+                                  ]),
+                                ),
+                              ),
+                          (false, true) => KeyedSubtree(
+                              key: ValueKey('checkin_reply_${_response.hashCode}'),
+                              child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.fromLTRB(16, 4, 4, 4),
+                            decoration: BoxDecoration(
+                              border: Border(
+                                left: BorderSide(
+                                  color: colors.accent.withValues(alpha: 0.45),
+                                  width: 2.0,
+                                ),
+                              ),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Container(
+                                      width: 24,
+                                      height: 24,
+                                      decoration: BoxDecoration(
+                                        shape: BoxShape.circle,
+                                        color: colors.primary.withValues(alpha: 0.22),
+                                      ),
+                                      child: Icon(
+                                        Icons.nights_stay_rounded,
+                                        size: 13,
+                                        color: colors.accent,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Text(
+                                      'LUNA',
+                                      style: LunaTypography.eyebrow(
+                                        colors.accent,
+                                        fontSize: 10.5,
+                                        letterSpacing: 1.0,
                                       ),
                                     ),
                                   ],
                                 ),
-                              ),
-                            ],
-                          ]),
-                        ).animate().fadeIn(duration: 500.ms),
-
-                        if (_chatHistory.isNotEmpty && _response == null && !_loading) ...[
-                          const SizedBox(height: 16),
-                          GestureDetector(
-                            onTap: () {
-                              setState(() => _chatMode = true);
-                              _scrollToBottom();
-                            },
-                            child: Container(
-                              width: double.infinity,
-                              padding: const EdgeInsets.all(16),
-                              decoration: BoxDecoration(
-                                color: colors.surface.withValues(alpha: 0.7),
-                                borderRadius: BorderRadius.circular(20),
-                                border: Border.all(color: colors.primary.withValues(alpha: 0.25)),
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: colors.primary.withValues(alpha: 0.08),
-                                    blurRadius: 12,
-                                    offset: const Offset(0, 3),
+                                const SizedBox(height: 12),
+                                _buildParagraphText(
+                                  _response!.validation,
+                                  style: GoogleFonts.cormorantGaramond(
+                                    fontSize: 22,
+                                    fontWeight: FontWeight.w600,
+                                    color: colors.onSurface,
+                                    height: 1.48,
+                                    fontFeatures: LunaTypography.liningDigits,
+                                  ),
+                                  paragraphSpacing: 10,
+                                ),
+                                if (_response!.closing.trim().isNotEmpty &&
+                                    !_response!.validation
+                                        .trim()
+                                        .toLowerCase()
+                                        .contains(_response!.closing
+                                            .trim()
+                                            .toLowerCase())) ...[
+                                  const SizedBox(height: 10),
+                                  Text(
+                                    _response!.closing.trim(),
+                                    style: GoogleFonts.cormorantGaramond(
+                                      fontSize: 16,
+                                      fontStyle: FontStyle.italic,
+                                      color: colors.onSurface
+                                          .withValues(alpha: 0.68),
+                                      height: 1.44,
+                                      fontFeatures:
+                                          LunaTypography.liningDigits,
+                                    ),
                                   ),
                                 ],
+                              ],
+                            ),
+                          ),
+
+                          if (_lastAutoLogSummary != null &&
+                              _lastAutoLogSummary!.isNotEmpty) ...[
+                            const SizedBox(height: 14),
+                            _buildAutoLogCard(_lastAutoLogSummary!, colors),
+                          ],
+
+                          if (_response!.science.trim().isNotEmpty ||
+                              _response!.actions.isNotEmpty) ...[
+                            const SizedBox(height: 16),
+                            Builder(builder: (context) {
+                              final hasScience =
+                                  _response!.science.trim().isNotEmpty;
+                              final visibleActions = _response!.actions
+                                  .where((a) => a.trim().isNotEmpty)
+                                  .take(2)
+                                  .toList();
+                              final hasActions = visibleActions.isNotEmpty;
+                              final disclosureLabel = hasScience && hasActions
+                                  ? 'Context & gentle ideas'
+                                  : hasScience
+                                      ? 'Why your body feels this way'
+                                      : 'Gentle ideas for right now';
+                              final reduceMotion =
+                                  MediaQuery.disableAnimationsOf(context);
+                              return Container(
+                                width: double.infinity,
+                                decoration: BoxDecoration(
+                                  color:
+                                      colors.surface.withValues(alpha: 0.54),
+                                  borderRadius: BorderRadius.circular(16),
+                                  border: Border.all(
+                                    color: colors.onSurface
+                                        .withValues(alpha: 0.08),
+                                  ),
+                                ),
+                                child: Semantics(
+                                  button: true,
+                                  expanded: _showScienceCard,
+                                  label: disclosureLabel,
+                                  child: InkWell(
+                                    borderRadius: BorderRadius.circular(16),
+                                    onTap: () => setState(
+                                      () =>
+                                          _showScienceCard = !_showScienceCard,
+                                    ),
+                                    child: AnimatedSize(
+                                      duration: reduceMotion
+                                          ? Duration.zero
+                                          : const Duration(milliseconds: 220),
+                                      curve: Curves.easeOutCubic,
+                                      alignment: Alignment.topCenter,
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 15,
+                                          vertical: 12,
+                                        ),
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            Row(
+                                              children: [
+                                                Icon(
+                                                  Icons.spa_outlined,
+                                                  size: 16,
+                                                  color: colors.accent
+                                                      .withValues(alpha: 0.9),
+                                                ),
+                                                const SizedBox(width: 9),
+                                                Expanded(
+                                                  child: Text(
+                                                    disclosureLabel,
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                    style: LunaTypography.label(
+                                                      colors.onSurface
+                                                          .withValues(
+                                                              alpha: 0.86),
+                                                      fontSize: 13,
+                                                      fontWeight:
+                                                          FontWeight.w600,
+                                                    ),
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 8),
+                                                Icon(
+                                                  _showScienceCard
+                                                      ? Icons
+                                                          .keyboard_arrow_up_rounded
+                                                      : Icons
+                                                          .keyboard_arrow_down_rounded,
+                                                  color: colors.onSurface
+                                                      .withValues(alpha: 0.5),
+                                                  size: 19,
+                                                ),
+                                              ],
+                                            ),
+                                            if (_showScienceCard) ...[
+                                              const SizedBox(height: 11),
+                                              Divider(
+                                                height: 1,
+                                                color: colors.onSurface
+                                                    .withValues(alpha: 0.07),
+                                              ),
+                                              const SizedBox(height: 11),
+                                              if (hasScience)
+                                                _buildParagraphText(
+                                                  _response!.science,
+                                                  style: LunaTypography.body(
+                                                    colors.onSurface
+                                                        .withValues(
+                                                            alpha: 0.78),
+                                                    fontSize: 13,
+                                                    height: 1.52,
+                                                  ),
+                                                  paragraphSpacing: 8,
+                                                ),
+                                              if (hasScience && hasActions)
+                                                const SizedBox(height: 11),
+                                              for (int i = 0;
+                                                  i < visibleActions.length;
+                                                  i++) ...[
+                                                if (i > 0)
+                                                  const SizedBox(height: 8),
+                                                Row(
+                                                  crossAxisAlignment:
+                                                      CrossAxisAlignment.start,
+                                                  children: [
+                                                    Container(
+                                                      width: 5,
+                                                      height: 5,
+                                                      margin:
+                                                          const EdgeInsets.only(
+                                                        top: 7,
+                                                        right: 10,
+                                                      ),
+                                                      decoration: BoxDecoration(
+                                                        color: colors.accent
+                                                            .withValues(
+                                                                alpha: 0.85),
+                                                        shape: BoxShape.circle,
+                                                      ),
+                                                    ),
+                                                    Expanded(
+                                                      child: Text(
+                                                        visibleActions[i],
+                                                        style:
+                                                            LunaTypography.body(
+                                                          colors.onSurface
+                                                              .withValues(
+                                                                  alpha: 0.84),
+                                                          fontSize: 13,
+                                                          height: 1.46,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                              ],
+                                            ],
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              );
+                            }),
+                          ],
+
+                          const SizedBox(height: 18),
+
+                          SizedBox(
+                            width: double.infinity,
+                            child: Semantics(
+                              button: true,
+                              label: 'Keep talking with Luna in chat',
+                              child: Material(
+                                color: Colors.transparent,
+                                borderRadius: BorderRadius.circular(16),
+                                child: InkWell(
+                                  onTap: _enterChatMode,
+                                  borderRadius: BorderRadius.circular(16),
+                                  child: Ink(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 18,
+                                      vertical: 13,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      gradient: LinearGradient(
+                                        colors: [
+                                          colors.primary,
+                                          colors.secondary,
+                                        ],
+                                      ),
+                                      borderRadius: BorderRadius.circular(16),
+                                    ),
+                                    child: Row(
+                                      mainAxisAlignment: MainAxisAlignment.center,
+                                      children: [
+                                        const Icon(
+                                          Icons.chat_bubble_outline_rounded,
+                                          size: 16,
+                                          color: Colors.white,
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Flexible(
+                                          child: Text(
+                                            'Keep talking',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: LunaTypography.label(
+                                              Colors.white,
+                                              fontSize: 14.5,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 6),
+                                        const Icon(
+                                          Icons.arrow_forward_rounded,
+                                          size: 16,
+                                          color: Colors.white,
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+
+                          const SizedBox(height: 4),
+
+                          Center(
+                            child: TextButton(
+                              onPressed: () => setState(() {
+                                _response = null;
+                                _selectedMood = null;
+                                _selectedSymptoms.clear();
+                                _textController.clear();
+                                _showScienceCard = false;
+                                _lastUserText = '';
+                                _lastAutoLogSummary = null;
+                                _lastAutoLogResult = null;
+                                _seededCheckInResponse = null;
+                                _lastCheckInRollback = const _TurnRollback();
+                                _isCheckInLogExpanded = false;
+                                _expandedChatLogIndices.clear();
+                              }),
+                              child: Text(
+                                'Check in again',
+                                style: LunaTypography.label(
+                                  colors.onSurface.withValues(alpha: 0.58),
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ),
+                          ),
+
+                          const SizedBox(height: 16),
+                        ],
+                      ),
+                    ),
+                  },
+                ),
+                ],
+              ),
+            ),
+          );
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  ),
+);
+}
+
+  Widget _buildParagraphText(
+    String text, {
+    required TextStyle style,
+    double paragraphSpacing = 8,
+  }) {
+    final cleaned = text.trim();
+    if (cleaned.isEmpty) return const SizedBox.shrink();
+    final parts = cleaned
+        .split(RegExp(r'\n{2,}'))
+        .map((p) => p.trim())
+        .where((p) => p.isNotEmpty)
+        .toList();
+    if (parts.length <= 1) {
+      return Text(cleaned, style: style);
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (int i = 0; i < parts.length; i++) ...[
+          Text(parts[i], style: style),
+          if (i < parts.length - 1) SizedBox(height: paragraphSpacing),
+        ],
+      ],
+    );
+  }
+
+  void _openDayHistorySheet(dynamic colors) {
+    final threads = _dayThreads;
+    final todayKey = ChatHistoryService.localDayKey(DateTime.now());
+    final activeKey = _activeDayKey ?? todayKey;
+
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetCtx) {
+        return SafeArea(
+          child: Container(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(sheetCtx).height * 0.72,
+            ),
+            decoration: BoxDecoration(
+              color: colors.background,
+              borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+              border: Border.all(color: colors.onSurface.withValues(alpha: 0.08)),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const SizedBox(height: 10),
+                Container(
+                  width: 36,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: colors.onSurface.withValues(alpha: 0.18),
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 14, 14, 10),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Chat History',
+                              style: LunaTypography.cardTitle(
+                                colors.onSurface,
+                                fontSize: 20,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              'Conversations grouped by local day',
+                              style: LunaTypography.label(
+                                colors.onSurface.withValues(alpha: 0.52),
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w400,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      if (activeKey != todayKey)
+                        TextButton(
+                          onPressed: () {
+                            Navigator.of(sheetCtx).pop();
+                            setState(() => _activeDayKey = todayKey);
+                            _awaitingReplyAutoScroll = true;
+    _scrollToBottom(force: true);
+                          },
+                          child: Text(
+                            'Today',
+                            style: LunaTypography.label(
+                              colors.accent,
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      IconButton(
+                        icon: Icon(
+                          Icons.close_rounded,
+                          size: 20,
+                          color: colors.onSurface.withValues(alpha: 0.5),
+                        ),
+                        onPressed: () => Navigator.of(sheetCtx).pop(),
+                      ),
+                    ],
+                  ),
+                ),
+                Divider(height: 1, color: colors.onSurface.withValues(alpha: 0.08)),
+                if (threads.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 32),
+                    child: Text(
+                      'No past conversations yet. Each day you talk with Luna will appear here automatically.',
+                      textAlign: TextAlign.center,
+                      style: LunaTypography.body(
+                        colors.onSurface.withValues(alpha: 0.58),
+                        fontSize: 13,
+                        height: 1.5,
+                      ),
+                    ),
+                  )
+                else
+                  Flexible(
+                    child: ListView.separated(
+                      shrinkWrap: true,
+                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
+                      itemCount: threads.length,
+                      separatorBuilder: (_, __) => const SizedBox(height: 8),
+                      itemBuilder: (ctx, i) {
+                        final t = threads[i];
+                        final isSelected = t.dayKey == activeKey;
+                        return Semantics(
+                          button: true,
+                          selected: isSelected,
+                          label: '${t.dateLabel} ${t.displayTitle}',
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(16),
+                            onTap: () {
+                              Navigator.of(sheetCtx).pop();
+                              setState(() => _activeDayKey = t.dayKey);
+                              _awaitingReplyAutoScroll = true;
+    _scrollToBottom(force: true);
+                            },
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 12,
+                              ),
+                              decoration: BoxDecoration(
+                                color: isSelected
+                                    ? colors.primary.withValues(alpha: 0.16)
+                                    : colors.surface.withValues(alpha: 0.65),
+                                borderRadius: BorderRadius.circular(16),
+                                border: Border.all(
+                                  color: isSelected
+                                      ? colors.accent.withValues(alpha: 0.45)
+                                      : colors.onSurface.withValues(alpha: 0.07),
+                                  width: 1.2,
+                                ),
                               ),
                               child: Row(
                                 children: [
-                                  Container(
-                                    width: 40,
-                                    height: 40,
-                                    decoration: BoxDecoration(
-                                      shape: BoxShape.circle,
-                                      gradient: RadialGradient(
-                                        colors: [colors.primary, colors.secondary],
-                                      ),
-                                    ),
-                                    child: const Center(
-                                      child: Text('💬', style: TextStyle(fontSize: 18)),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 14),
                                   Expanded(
                                     child: Column(
                                       crossAxisAlignment: CrossAxisAlignment.start,
                                       children: [
                                         Row(
                                           children: [
-                                            Expanded(
-                                              child: Text(
-                                                'Previous conversation',
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                                style: GoogleFonts.dmSans(
-                                                  fontSize: 12,
-                                                  fontWeight: FontWeight.w600,
-                                                  color: colors.accent,
-                                                ),
+                                            Text(
+                                              t.dateLabel,
+                                              style: LunaTypography.eyebrow(
+                                                colors.accent,
+                                                fontSize: 10.5,
+                                                letterSpacing: 0.4,
                                               ),
                                             ),
                                             const SizedBox(width: 8),
                                             Text(
-                                              'Jump back in ->',
-                                              style: GoogleFonts.dmSans(
-                                                fontSize: 11,
-                                                fontWeight: FontWeight.w600,
-                                                color: colors.onSurface.withValues(alpha: 0.5),
+                                              '${t.userTurnCount} ${t.userTurnCount == 1 ? 'note' : 'notes'}',
+                                              style: LunaTypography.label(
+                                                colors.onSurface.withValues(alpha: 0.44),
+                                                fontSize: 10.5,
+                                                fontWeight: FontWeight.w500,
                                               ),
                                             ),
                                           ],
                                         ),
-                                        const SizedBox(height: 4),
+                                        const SizedBox(height: 3),
                                         Text(
-                                          _getLastChatSnippet(),
+                                          t.displayTitle == t.dateLabel
+                                              ? 'Check-in & chat notes'
+                                              : t.displayTitle,
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
-                                          style: GoogleFonts.dmSans(
-                                            fontSize: 13,
-                                            color: colors.onSurface.withValues(alpha: 0.8),
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ).animate().fadeIn(delay: 80.ms),
-                        ],
-
-                        const SizedBox(height: 32),
-
-                        if (_response == null && !_loading) ...[
-                          Text('How are you feeling right now?',
-                            style: GoogleFonts.cormorantGaramond(
-                                fontSize: 22, fontWeight: FontWeight.w600, color: colors.onSurface),
-                          ).animate().fadeIn(delay: 100.ms),
-                          const SizedBox(height: 6),
-                          Text('Be honest: Luna is here for you.',
-                            style: GoogleFonts.dmSans(fontSize: 13, color: colors.onSurface.withValues(alpha: 0.4)),
-                          ).animate().fadeIn(delay: 150.ms),
-                          const SizedBox(height: 20),
-
-                          // Mood grid
-                          GridView.count(
-                            crossAxisCount: 3,
-                            shrinkWrap: true,
-                            physics: const NeverScrollableScrollPhysics(),
-                            crossAxisSpacing: 10,
-                            mainAxisSpacing: 10,
-                            childAspectRatio: 1.3,
-                            children: MoodLevel.values.map((m) {
-                              final sel = _selectedMood == m;
-                              return GestureDetector(
-                                onTap: () => setState(() {
-                                  _selectedMood = sel ? null : m;
-                                }),
-                                child: AnimatedContainer(
-                                  duration: const Duration(milliseconds: 200),
-                                  decoration: BoxDecoration(
-                                    color: sel
-                                        ? colors.primary.withValues(alpha: 0.25)
-                                        : colors.surface.withValues(alpha: 0.7),
-                                    borderRadius: BorderRadius.circular(20),
-                                    border: Border.all(
-                                      color: sel ? colors.primary : colors.onSurface.withValues(alpha: 0.06),
-                                      width: sel ? 1.5 : 1,
-                                    ),
-                                  ),
-                                  child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-                                    AnimatedDefaultTextStyle(
-                                      duration: const Duration(milliseconds: 200),
-                                      style: TextStyle(fontSize: sel ? 28 : 22),
-                                      child: Text(m.emoji),
-                                    ),
-                                    const SizedBox(height: 5),
-                                    Text(
-                                      m.label,
-                                      textAlign: TextAlign.center,
-                                      maxLines: 2,
-                                      style: GoogleFonts.dmSans(
-                                        fontSize: 10,
-                                        color: sel ? colors.accent : colors.onSurface.withValues(alpha: 0.5),
-                                        fontWeight: sel ? FontWeight.w600 : FontWeight.w400,
-                                        height: 1.2,
-                                      ),
-                                    ),
-                                  ]),
-                                ),
-                              );
-                            }).toList(),
-                          ).animate().fadeIn(delay: 200.ms),
-
-                          const SizedBox(height: 16),
-
-                          // Optional symptom pills
-                          Text(
-                            'Any specific symptoms today?',
-                            style: GoogleFonts.dmSans(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
-                              color: colors.onSurface.withValues(alpha: 0.55),
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-                          Wrap(
-                            spacing: 6,
-                            runSpacing: 6,
-                            children: _quickSymptoms.map((s) {
-                              final isSelected = _selectedSymptoms.contains(s);
-                              return GestureDetector(
-                                onTap: () {
-                                  setState(() {
-                                    if (isSelected) {
-                                      _selectedSymptoms.remove(s);
-                                    } else {
-                                      _selectedSymptoms.add(s);
-                                    }
-                                  });
-                                },
-                                child: AnimatedContainer(
-                                  duration: const Duration(milliseconds: 150),
-                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                                  decoration: BoxDecoration(
-                                    color: isSelected
-                                        ? colors.accent.withValues(alpha: 0.18)
-                                        : colors.surface.withValues(alpha: 0.55),
-                                    borderRadius: BorderRadius.circular(12),
-                                    border: Border.all(
-                                      color: isSelected
-                                          ? colors.accent.withValues(alpha: 0.6)
-                                          : colors.onSurface.withValues(alpha: 0.06),
-                                    ),
-                                  ),
-                                  child: Text(
-                                    s,
-                                    style: GoogleFonts.dmSans(
-                                      fontSize: 11,
-                                      fontWeight: isSelected ? FontWeight.w600 : FontWeight.w400,
-                                      color: isSelected
-                                          ? colors.accent
-                                          : colors.onSurface.withValues(alpha: 0.7),
-                                    ),
-                                  ),
-                                ),
-                              );
-                            }).toList(),
-                          ).animate().fadeIn(delay: 220.ms),
-
-                          const SizedBox(height: 18),
-
-                          // Organic free-flowing input card
-                          Container(
-                            decoration: BoxDecoration(
-                              color: colors.surface.withValues(alpha: 0.65),
-                              borderRadius: BorderRadius.circular(20),
-                              border: Border.all(
-                                color: _textController.text.trim().isNotEmpty
-                                    ? colors.accent.withValues(alpha: 0.4)
-                                    : colors.onSurface.withValues(alpha: 0.08),
-                                width: 1,
-                              ),
-                            ),
-                            child: TextField(
-                              controller: _textController,
-                              minLines: 2,
-                              maxLines: 4,
-                              textInputAction: TextInputAction.send,
-                              onChanged: (v) => setState(() {}),
-                              onSubmitted: (_) {
-                                if ((_selectedMood != null || _textController.text.trim().isNotEmpty) && !_loading) {
-                                  HapticFeedback.mediumImpact();
-                                  _checkIn();
-                                }
-                              },
-                              style: GoogleFonts.dmSans(fontSize: 14, color: colors.onSurface),
-                              decoration: InputDecoration(
-                                filled: false,
-                                border: InputBorder.none,
-                                enabledBorder: InputBorder.none,
-                                focusedBorder: InputBorder.none,
-                                hintText: 'Share what you\'re experiencing or ask Luna...',
-                                hintStyle: TextStyle(
-                                  color: colors.onSurface.withValues(alpha: 0.35),
-                                  fontSize: 13.5,
-                                ),
-                                contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-                              ),
-                            ),
-                          ).animate().fadeIn(delay: 240.ms),
-
-                          const SizedBox(height: 22),
-
-                          // Single responsive CTA: Talk to Luna
-                          GestureDetector(
-                            onTap: (_selectedMood != null || _textController.text.trim().isNotEmpty) && !_loading
-                                ? () {
-                                    HapticFeedback.mediumImpact();
-                                    _checkIn();
-                                  }
-                                : null,
-                            child: AnimatedContainer(
-                              duration: const Duration(milliseconds: 200),
-                              width: double.infinity,
-                              padding: const EdgeInsets.symmetric(vertical: 18),
-                              decoration: BoxDecoration(
-                                gradient: (_selectedMood != null || _textController.text.trim().isNotEmpty)
-                                    ? LinearGradient(colors: [colors.primary, colors.secondary])
-                                    : null,
-                                color: (_selectedMood != null || _textController.text.trim().isNotEmpty)
-                                    ? null
-                                    : colors.surface.withValues(alpha: 0.4),
-                                borderRadius: BorderRadius.circular(18),
-                                boxShadow: (_selectedMood != null || _textController.text.trim().isNotEmpty)
-                                    ? [
-                                        BoxShadow(
-                                          color: colors.primary.withValues(alpha: 0.35),
-                                          blurRadius: 20,
-                                          offset: const Offset(0, 6),
-                                        )
-                                      ]
-                                    : [],
-                              ),
-                              child: _loading
-                                  ? const Center(
-                                      child: SizedBox(
-                                        width: 22,
-                                        height: 22,
-                                        child: CircularProgressIndicator(
-                                          strokeWidth: 2.5,
-                                          valueColor: AlwaysStoppedAnimation<Color>(Colors.white),
-                                        ),
-                                      ),
-                                    )
-                                  : Row(
-                                      mainAxisAlignment: MainAxisAlignment.center,
-                                      children: [
-                                        const Text('🌙', style: TextStyle(fontSize: 18)),
-                                        const SizedBox(width: 10),
-                                        Text(
-                                          'Talk to Luna',
-                                          style: GoogleFonts.dmSans(
-                                            fontSize: 16,
+                                          style: LunaTypography.label(
+                                            colors.onSurface,
+                                            fontSize: 14,
                                             fontWeight: FontWeight.w600,
-                                            color: (_selectedMood != null || _textController.text.trim().isNotEmpty)
-                                                ? Colors.white
-                                                : colors.onSurface.withValues(alpha: 0.3),
                                           ),
                                         ),
                                       ],
                                     ),
-                            ),
-                          ).animate().fadeIn(delay: 280.ms),
-                        ],
-
-                        // Loading state
-                        if (_loading) ...[
-                          const SizedBox(height: 60),
-                          Center(
-                            child: Column(children: [
-                              AnimatedBuilder(
-                                animation: _pulseController,
-                                builder: (context, child) {
-                                  return Container(
-                                    width: 70, height: 70,
-                                    decoration: BoxDecoration(
-                                      shape: BoxShape.circle,
-                                      gradient: RadialGradient(colors: [
-                                        colors.primary.withValues(alpha: 0.8),
-                                        colors.secondary.withValues(alpha: 0.3),
-                                      ]),
-                                      boxShadow: [BoxShadow(
-                                        color: colors.primary.withValues(alpha: 0.3 + _pulseController.value * 0.3),
-                                        blurRadius: 20 + _pulseController.value * 20,
-                                        spreadRadius: 2,
-                                      )],
-                                    ),
-                                    child: const Center(child: Text('🌙', style: TextStyle(fontSize: 30))),
-                                  );
-                                },
-                              ),
-                              const SizedBox(height: 20),
-                              Text('Luna is thinking...',
-                                  style: GoogleFonts.dmSans(fontSize: 15, color: colors.onSurface.withValues(alpha: 0.5))),
-                              const SizedBox(height: 6),
-                              Text('Writing something just for you',
-                                  style: GoogleFonts.dmSans(fontSize: 12, color: colors.onSurface.withValues(alpha: 0.3))),
-                            ]),
-                          ),
-                        ],
-
-                        // Response
-                        if (_response != null) ...[
-                          Container(
-                            padding: const EdgeInsets.all(24),
-                            decoration: BoxDecoration(
-                              gradient: LinearGradient(
-                                begin: Alignment.topLeft, end: Alignment.bottomRight,
-                                colors: [colors.primary.withValues(alpha: 0.2), colors.secondary.withValues(alpha: 0.08)],
-                              ),
-                              borderRadius: BorderRadius.circular(24),
-                              border: Border.all(color: colors.primary.withValues(alpha: 0.15)),
-                            ),
-                            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                              Row(children: [
-                                Container(
-                                  width: 32, height: 32,
-                                  decoration: BoxDecoration(shape: BoxShape.circle, color: colors.primary.withValues(alpha: 0.3)),
-                                  child: const Center(child: Text('🌙', style: TextStyle(fontSize: 16))),
-                                ),
-                                const SizedBox(width: 10),
-                                Text('Luna says',
-                                    style: GoogleFonts.dmSans(fontSize: 12, color: colors.accent, fontWeight: FontWeight.w600, letterSpacing: 0.5)),
-                              ]),
-                              const SizedBox(height: 14),
-                              Text(_response!.validation,
-                                style: GoogleFonts.cormorantGaramond(
-                                    fontSize: 20, fontWeight: FontWeight.w600, color: colors.onSurface, height: 1.55)),
-                            ]),
-                          ).animate().fadeIn().slideY(begin: 0.08),
-
-                          if (_lastAutoLogSummary != null && _lastAutoLogSummary!.isNotEmpty) ...[
-                            const SizedBox(height: 12),
-                            _buildAutoLogCard(_lastAutoLogSummary!, colors),
-                          ],
-
-                          const SizedBox(height: 14),
-
-                          GestureDetector(
-                            onTap: () => setState(() => _showScienceCard = !_showScienceCard),
-                            child: AnimatedContainer(
-                              duration: const Duration(milliseconds: 300),
-                              padding: const EdgeInsets.all(16),
-                              decoration: BoxDecoration(color: colors.surface.withValues(alpha: 0.8), borderRadius: BorderRadius.circular(18)),
-                              child: Column(children: [
-                                Row(children: [
-                                  Icon(Icons.science_outlined, size: 16, color: colors.accent),
-                                  const SizedBox(width: 10),
-                                  Expanded(
-                                    child: Text('What\'s happening in your body',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: GoogleFonts.dmSans(fontSize: 13, fontWeight: FontWeight.w600, color: colors.accent)),
                                   ),
                                   const SizedBox(width: 8),
-                                  Icon(_showScienceCard ? Icons.keyboard_arrow_up : Icons.keyboard_arrow_down,
-                                      color: colors.onSurface.withValues(alpha: 0.3), size: 18),
-                                ]),
-                                if (_showScienceCard) ...[
-                                  const SizedBox(height: 12),
-                                  Text(_response!.science,
-                                      style: GoogleFonts.dmSans(fontSize: 13, color: colors.onSurface.withValues(alpha: 0.75), height: 1.65)),
+                                  Icon(
+                                    isSelected
+                                        ? Icons.check_circle_rounded
+                                        : Icons.chevron_right_rounded,
+                                    size: 18,
+                                    color: isSelected
+                                        ? colors.accent
+                                        : colors.onSurface.withValues(alpha: 0.4),
+                                  ),
                                 ],
-                              ]),
-                            ),
-                          ).animate(delay: 150.ms).fadeIn(),
-
-                          const SizedBox(height: 14),
-
-                          Container(
-                            padding: const EdgeInsets.all(20),
-                            decoration: BoxDecoration(color: colors.surface.withValues(alpha: 0.7), borderRadius: BorderRadius.circular(20)),
-                            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                              Row(children: [
-                                Icon(Icons.favorite_outline, size: 14, color: colors.accent),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: Text('What can actually help right now',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: GoogleFonts.dmSans(fontSize: 13, fontWeight: FontWeight.w600, color: colors.accent)),
-                                ),
-                              ]),
-                              const SizedBox(height: 14),
-                              ..._response!.actions.map((action) => Padding(
-                                padding: const EdgeInsets.only(bottom: 10),
-                                child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                                  Container(
-                                    width: 5, height: 5,
-                                    margin: const EdgeInsets.only(top: 7, right: 12),
-                                    decoration: BoxDecoration(color: colors.accent, shape: BoxShape.circle),
-                                  ),
-                                  Expanded(child: Text(action,
-                                      style: GoogleFonts.dmSans(fontSize: 13, color: colors.onSurface.withValues(alpha: 0.8), height: 1.55))),
-                                ]),
-                              )),
-                            ]),
-                          ).animate(delay: 300.ms).fadeIn(),
-
-                          const SizedBox(height: 14),
-
-                          Container(
-                            padding: const EdgeInsets.all(20),
-                            decoration: BoxDecoration(
-                              gradient: LinearGradient(colors: [colors.accent.withValues(alpha: 0.1), colors.primary.withValues(alpha: 0.06)]),
-                              borderRadius: BorderRadius.circular(18),
-                            ),
-                            child: Text(_response!.closing,
-                              textAlign: TextAlign.center,
-                              style: GoogleFonts.cormorantGaramond(
-                                  fontSize: 17, fontStyle: FontStyle.italic, color: colors.onSurface.withValues(alpha: 0.85), height: 1.6)),
-                          ).animate(delay: 450.ms).fadeIn(),
-
-                          const SizedBox(height: 28),
-
-                          // Two-button footer
-                          Row(
-                            children: [
-                              Expanded(
-                                child: GestureDetector(
-                                  onTap: _enterChatMode,
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(vertical: 14),
-                                    decoration: BoxDecoration(
-                                      gradient: LinearGradient(
-                                        colors: [colors.primary, colors.secondary],
-                                      ),
-                                      borderRadius: BorderRadius.circular(18),
-                                      boxShadow: [
-                                        BoxShadow(
-                                          color: colors.primary.withValues(alpha: 0.3),
-                                          blurRadius: 14,
-                                          offset: const Offset(0, 4),
-                                        ),
-                                      ],
-                                    ),
-                                    child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-                                      const Text('💬', style: TextStyle(fontSize: 16)),
-                                      const SizedBox(width: 8),
-                                      Flexible(
-                                        child: Text('Keep talking',
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: GoogleFonts.dmSans(
-                                                fontSize: 13, fontWeight: FontWeight.w600, color: Colors.white)),
-                                      ),
-                                    ]),
-                                  ),
-                                ),
                               ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: GestureDetector(
-                                  onTap: () => setState(() {
-                                    _response = null;
-                                    _selectedMood = null;
-                                    _selectedSymptoms.clear();
-                                    _textController.clear();
-                                    _showScienceCard = false;
-                                    _lastUserText = '';
-                                    _lastAutoLogSummary = null;
-                                    _lastAutoLogResult = null;
-                                    _seededCheckInResponse = null;
-                                    _lastCheckInRollback = const _TurnRollback();
-                                    _isCheckInLogExpanded = false;
-                                    _expandedChatLogIndices.clear();
-                                  }),
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(vertical: 14),
-                                    decoration: BoxDecoration(
-                                      color: colors.surface.withValues(alpha: 0.6),
-                                      borderRadius: BorderRadius.circular(18),
-                                      border: Border.all(color: colors.onSurface.withValues(alpha: 0.08)),
-                                    ),
-                                    child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-                                      const Text('🔄', style: TextStyle(fontSize: 14)),
-                                      const SizedBox(width: 8),
-                                      Flexible(
-                                        child: Text('Check in again',
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: GoogleFonts.dmSans(
-                                                fontSize: 13, color: colors.onSurface.withValues(alpha: 0.55))),
-                                      ),
-                                    ]),
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ).animate(delay: 500.ms).fadeIn(),
-
-                          const SizedBox(height: 20),
-                        ],
-                      ],
+                            ),
+                          ),
+                        );
+                      },
                     ),
                   ),
-                ),
               ],
             ),
           ),
-        ],
-      ),
-    ),
-  ),
-),
-);
-}
+        );
+      },
+    );
+  }
 
   Widget _buildChatMode(BuildContext context, dynamic colors, dynamic profile, dynamic cycleState) {
+    final todayKey = ChatHistoryService.localDayKey(DateTime.now());
+    final activeKey = _activeDayKey ?? todayKey;
+    final visibleItems = _visibleChatItems;
+    final allThreads = _dayThreads;
+    final viewingOlderDay = activeKey != todayKey;
+    ChatDayThread? activeThread;
+    for (final t in allThreads) {
+      if (t.dayKey == activeKey) {
+        activeThread = t;
+        break;
+      }
+    }
+
     return Scaffold(
       backgroundColor: colors.background,
+      resizeToAvoidBottomInset: true,
       body: Stack(
         children: [
           // Ambient glow
@@ -3222,41 +4261,59 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
             child: Column(
               children: [
                 // Chat header
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(8, 8, 20, 0),
+                Container(
+                  padding: const EdgeInsets.fromLTRB(6, 8, 8, 10),
+                  decoration: BoxDecoration(
+                    border: Border(
+                      bottom: BorderSide(color: colors.onSurface.withValues(alpha: 0.06)),
+                    ),
+                  ),
                   child: Row(
                     children: [
-                      IconButton(
-                        icon: Icon(Icons.arrow_back_ios_rounded,
-                            color: colors.onSurface.withValues(alpha: 0.5), size: 20),
-                        onPressed: () => setState(() {
-                          _chatMode = false;
-                          _chatLoading = false;
-                        }),
+                      Semantics(
+                        button: true,
+                        label: 'Back to check-in',
+                        child: IconButton(
+                          icon: Icon(Icons.arrow_back_ios_rounded,
+                              color: colors.onSurface.withValues(alpha: 0.65), size: 19),
+                          onPressed: () => setState(() {
+                            _chatMode = false;
+                            _chatLoading = false;
+                          }),
+                        ),
                       ),
                       // Small Luna orb
                       AnimatedBuilder(
                         animation: _pulseController,
                         builder: (context, child) {
                           return Container(
-                            width: 50, height: 50,
+                            width: 36,
+                            height: 36,
                             decoration: BoxDecoration(
                               shape: BoxShape.circle,
                               gradient: RadialGradient(colors: [
                                 colors.primary.withValues(alpha: 0.9),
                                 colors.secondary.withValues(alpha: 0.5),
                               ]),
-                              boxShadow: [BoxShadow(
-                                color: colors.primary.withValues(alpha: 0.3 + _pulseController.value * 0.15),
-                                blurRadius: 16 + _pulseController.value * 8,
-                                spreadRadius: 1,
-                              )],
+                              boxShadow: [
+                                BoxShadow(
+                                  color: colors.primary.withValues(
+                                    alpha: 0.25 + _pulseController.value * 0.14,
+                                  ),
+                                  blurRadius: 12 + _pulseController.value * 6,
+                                  spreadRadius: 1,
+                                ),
+                              ],
                             ),
-                            child: const Center(child: Text('🌙', style: TextStyle(fontSize: 22))),
+                            child: const Icon(
+                              Icons.nights_stay_rounded,
+                              size: 17,
+                              color: Colors.white,
+                            ),
                           );
                         },
                       ),
-                      const SizedBox(width: 12),
+                      const SizedBox(width: 10),
                       Expanded(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
@@ -3265,62 +4322,250 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
                               'Luna',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: GoogleFonts.cormorantGaramond(
-                                  fontSize: 20, fontWeight: FontWeight.w700, color: colors.onSurface),
+                              style: LunaTypography.cardTitle(colors.onSurface, fontSize: 19.5),
                             ),
                             Text(
-                              (cycleState != null && cycleState.isAnchored && cycleState.dayOfCycle > 0)
-                                  ? (cycleState.isPhaseCalibrating
-                                      ? 'Day ${cycleState.dayOfCycle} · Calibrating Rhythm'
-                                      : 'Day ${cycleState.dayOfCycle} · ${cycleState.phaseInfo.name}')
-                                  : 'Active Blueprint · Your companion',
+                              viewingOlderDay && activeThread != null
+                                  ? '${activeThread.dateLabel} · ${activeThread.displayTitle}'
+                                  : ((cycleState != null && cycleState.isAnchored && cycleState.dayOfCycle > 0)
+                                      ? (cycleState.isPhaseCalibrating
+                                          ? 'Day ${cycleState.dayOfCycle} · Calibrating Rhythm'
+                                          : 'Day ${cycleState.dayOfCycle} · ${cycleState.phaseInfo.name}')
+                                      : 'Active Blueprint · Your companion'),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: GoogleFonts.dmSans(
-                                  fontSize: 11, color: colors.onSurface.withValues(alpha: 0.4), letterSpacing: 0.4),
+                              style: LunaTypography.label(
+                                colors.onSurface.withValues(alpha: 0.54),
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w500,
+                              ),
                             ),
                           ],
                         ),
                       ),
                       IconButton(
+                        icon: Icon(Icons.history_rounded,
+                            color: colors.onSurface.withValues(alpha: 0.68), size: 21),
+                        tooltip: 'Chat history',
+                        onPressed: () => _openDayHistorySheet(colors),
+                      ),
+                      IconButton(
                         icon: Icon(Icons.refresh_rounded,
-                            color: colors.onSurface.withValues(alpha: 0.45), size: 20),
+                            color: colors.onSurface.withValues(alpha: 0.55), size: 20),
                         tooltip: 'New conversation',
                         onPressed: () async {
-                          final hasUserTurn = _chatHistory.any((m) => m.isUser);
-                          await StorageService.clearLastChatSession(
-                            markDirty: hasUserTurn,
-                          );
+                          final hasUserTurn = _hasResumableHistory;
+                          _chatEpoch++;
                           setState(() {
+                            _chatLoading = false;
                             _chatHistory = [];
+                            _activeDayKey = ChatHistoryService.localDayKey(DateTime.now());
                             _pendingPeriodDate = null;
                             _pendingStopDate = null;
                             _pendingAiItems = [];
                             _lastAutoLogSummary = null;
                             _expandedChatLogIndices.clear();
                           });
+                          await StorageService.clearLastChatSession(
+                            markDirty: hasUserTurn,
+                          );
                         },
                       ),
                     ],
                   ),
                 ),
 
-                const SizedBox(height: 8),
-
-                // Message list
-                Expanded(
-                  child: ListView.builder(
-                    controller: _scrollController,
-                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-                    itemCount: _chatHistory.length + (_chatLoading ? 1 : 0),
-                    itemBuilder: (context, index) {
-                      if (index == _chatHistory.length && _chatLoading) {
-                        return _buildTypingIndicator(colors);
-                      }
-                      final msg = _chatHistory[index];
-                      return _buildMessageBubble(msg, colors, index);
-                    },
+                if (viewingOlderDay && activeThread != null)
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: colors.primary.withValues(alpha: 0.1),
+                      border: Border(
+                        bottom: BorderSide(color: colors.primary.withValues(alpha: 0.16)),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(Icons.calendar_today_rounded, size: 13, color: colors.accent),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            'Viewing ${activeThread.dateLabel} · A follow-up saves under Today',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: LunaTypography.label(
+                              colors.onSurface.withValues(alpha: 0.78),
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        InkWell(
+                          onTap: () {
+                            setState(() => _activeDayKey = todayKey);
+                            _awaitingReplyAutoScroll = true;
+    _scrollToBottom(force: true);
+                          },
+                          borderRadius: BorderRadius.circular(10),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                            decoration: BoxDecoration(
+                              color: colors.surface.withValues(alpha: 0.8),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Text(
+                              'Today',
+                              style: LunaTypography.label(
+                                colors.accent,
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
+
+                // Message list or empty companion state
+                Expanded(
+                  child: visibleItems.isEmpty && !_chatLoading
+                      ? Center(
+                          child: SingleChildScrollView(
+                            padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 24),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Container(
+                                  width: 56,
+                                  height: 56,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    color: colors.primary.withValues(alpha: 0.16),
+                                    border: Border.all(
+                                      color: colors.primary.withValues(alpha: 0.3),
+                                    ),
+                                  ),
+                                  child: Icon(
+                                    Icons.nights_stay_rounded,
+                                    size: 26,
+                                    color: colors.accent,
+                                  ),
+                                ),
+                                const SizedBox(height: 16),
+                                Text(
+                                  'What\'s on your mind today?',
+                                  textAlign: TextAlign.center,
+                                  style: LunaTypography.displaySerif(
+                                    colors.onSurface,
+                                    fontSize: 24,
+                                  ),
+                                ),
+                                const SizedBox(height: 8),
+                                Text(
+                                  'Log symptoms, update period dates, or ask about your cycle rhythm naturally.',
+                                  textAlign: TextAlign.center,
+                                  style: LunaTypography.body(
+                                    colors.onSurface.withValues(alpha: 0.62),
+                                    fontSize: 13.5,
+                                    height: 1.5,
+                                  ),
+                                ),
+                                if (allThreads.isNotEmpty) ...[
+                                  const SizedBox(height: 16),
+                                  TextButton.icon(
+                                    onPressed: () => _openDayHistorySheet(colors),
+                                    icon: Icon(Icons.history_rounded, size: 16, color: colors.accent),
+                                    label: Text(
+                                      'Browse ${allThreads.length} past ${allThreads.length == 1 ? 'day' : 'days'}',
+                                      style: LunaTypography.label(
+                                        colors.accent,
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        )
+                      : Stack(
+                          children: [
+                            NotificationListener<UserScrollNotification>(
+                              onNotification: (notification) {
+                                if (notification.direction == ScrollDirection.forward ||
+                                    !_isNearBottom()) {
+                                  _awaitingReplyAutoScroll = false;
+                                }
+                                return false;
+                              },
+                              child: ListView.builder(
+                                controller: _scrollController,
+                                padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
+                                itemCount: visibleItems.length + (_chatLoading ? 1 : 0),
+                                itemBuilder: (context, index) {
+                                  if (index == visibleItems.length && _chatLoading) {
+                                    return _buildTypingIndicator(colors);
+                                  }
+                                  final item = visibleItems[index];
+                                  return _buildMessageBubble(
+                                    item.msg,
+                                    colors,
+                                    item.globalIndex,
+                                  );
+                                },
+                              ),
+                            ),
+                            if (_showScrollToLatest && visibleItems.isNotEmpty)
+                              Positioned(
+                                right: 16,
+                                bottom: 10,
+                                child: Material(
+                                  color: colors.surface.withValues(alpha: 0.94),
+                                  borderRadius: BorderRadius.circular(999),
+                                  elevation: 2,
+                                  child: InkWell(
+                                    borderRadius: BorderRadius.circular(999),
+                                    onTap: () => _scrollToBottom(force: true),
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 11,
+                                        vertical: 7,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        borderRadius: BorderRadius.circular(999),
+                                        border: Border.all(
+                                          color: colors.primary.withValues(alpha: 0.35),
+                                        ),
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(
+                                            Icons.arrow_downward_rounded,
+                                            size: 13,
+                                            color: colors.accent,
+                                          ),
+                                          const SizedBox(width: 4),
+                                          Text(
+                                            'Latest',
+                                            style: LunaTypography.label(
+                                              colors.accent,
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
                 ),
 
                 // Dynamic memory-aware suggestion chips
@@ -3341,7 +4586,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
 
                 // Input row
                 Container(
-                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 16),
+                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
                   decoration: BoxDecoration(
                     color: colors.background,
                     border: Border(top: BorderSide(color: colors.onSurface.withValues(alpha: 0.06))),
@@ -3374,9 +4619,11 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
                               borderRadius: BorderRadius.circular(22),
                               borderSide: BorderSide(color: colors.accent, width: 1.5),
                             ),
-                            hintText: 'Say anything...',
+                            hintText: viewingOlderDay
+                                ? 'Ask a follow-up (saves under Today)...'
+                                : 'Say anything...',
                             hintStyle: TextStyle(
-                                color: colors.onSurface.withValues(alpha: 0.3), fontSize: 14),
+                                color: colors.onSurface.withValues(alpha: 0.36), fontSize: 14),
                             contentPadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
                           ),
                         ),
@@ -3442,76 +4689,178 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     );
   }
 
+  String _formatDisplayName(String? raw) {
+    final cleaned = (raw ?? 'Beautiful').replaceAll(r'\', '').trim();
+    if (cleaned.isEmpty) return 'Beautiful';
+    if (cleaned == cleaned.toLowerCase()) {
+      return '${cleaned[0].toUpperCase()}${cleaned.substring(1)}';
+    }
+    return cleaned;
+  }
+
   Widget _buildMessageBubble(_ChatMessage msg, dynamic colors, int messageIndex) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
-      child: Row(
-        mainAxisAlignment:
-            msg.isUser ? MainAxisAlignment.end : MainAxisAlignment.start,
-        crossAxisAlignment: CrossAxisAlignment.end,
-        children: [
-          if (!msg.isUser) ...[
-            // Luna avatar
-            Container(
-              width: 28, height: 28,
-              margin: const EdgeInsets.only(right: 8, bottom: 2),
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                gradient: RadialGradient(colors: [
-                  colors.primary.withValues(alpha: 0.8),
-                  colors.secondary.withValues(alpha: 0.4),
-                ]),
-              ),
-              child: const Center(child: Text('🌙', style: TextStyle(fontSize: 14))),
-            ),
-          ],
-          Flexible(
-            child: Column(
-              crossAxisAlignment:
-                  msg.isUser ? CrossAxisAlignment.end : CrossAxisAlignment.start,
-              children: [
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                  decoration: BoxDecoration(
-                    color: msg.isUser
-                        ? colors.primary.withValues(alpha: 0.25)
-                        : colors.surface,
-                    borderRadius: BorderRadius.only(
-                      topLeft: const Radius.circular(18),
-                      topRight: const Radius.circular(18),
-                      bottomLeft: Radius.circular(msg.isUser ? 18 : 4),
-                      bottomRight: Radius.circular(msg.isUser ? 4 : 18),
-                    ),
-                    border: msg.isUser
-                        ? Border.all(color: colors.primary.withValues(alpha: 0.2))
-                        : Border.all(color: colors.onSurface.withValues(alpha: 0.05)),
+    final timeStr = DateFormat('h:mm a').format(msg.time.toLocal());
+    final isFailed = !msg.isUser && msg.deliveryState == 'failed';
+    final isTurnSending = !msg.isUser && msg.deliveryState == 'sending';
+
+    if (msg.isUser) {
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 14, left: 36),
+        child: Align(
+          alignment: Alignment.centerRight,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11.5),
+                decoration: BoxDecoration(
+                  color: colors.primary.withValues(alpha: 0.28),
+                  borderRadius: const BorderRadius.only(
+                    topLeft: Radius.circular(20),
+                    topRight: Radius.circular(20),
+                    bottomLeft: Radius.circular(20),
+                    bottomRight: Radius.circular(6),
                   ),
-                  child: Text(
-                    msg.text,
-                    style: msg.isUser
-                        ? GoogleFonts.dmSans(
-                            fontSize: 14, color: Colors.white, height: 1.5)
-                        : GoogleFonts.dmSans(
-                            fontSize: 14,
-                            color: colors.onSurface.withValues(alpha: 0.88),
-                            height: 1.6),
+                  border: Border.all(color: colors.accent.withValues(alpha: 0.28)),
+                ),
+                child: _buildParagraphText(
+                  msg.text,
+                  style: LunaTypography.body(Colors.white, fontSize: 14.5, height: 1.48),
+                  paragraphSpacing: 8,
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.only(top: 4, right: 4),
+                child: Text(
+                  timeStr,
+                  style: LunaTypography.label(
+                    colors.onSurface.withValues(alpha: 0.42),
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w500,
                   ),
                 ),
-                if (msg.autoLogNote != null) ...[
-                  _buildChatLogBadge(msg, messageIndex, colors),
-                ],
-                if (msg.pendingPeriodDate != null) ...[
-                  _buildPeriodDateConfirmationCard(msg, messageIndex, colors),
-                ],
-                if (msg.pendingActions.isNotEmpty) ...[
-                  _buildPendingActionsCard(msg, messageIndex, colors),
-                ],
-              ],
-            ),
+              ),
+            ],
           ),
+        ),
+      );
+    }
+
+    if (isTurnSending) {
+      return _buildTypingIndicator(colors);
+    }
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 16, right: 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 22,
+                height: 22,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  gradient: RadialGradient(colors: [
+                    colors.primary.withValues(alpha: 0.85),
+                    colors.secondary.withValues(alpha: 0.45),
+                  ]),
+                ),
+                child: const Icon(
+                  Icons.nights_stay_rounded,
+                  size: 12,
+                  color: Colors.white,
+                ),
+              ),
+              const SizedBox(width: 7),
+              Text(
+                'Luna · $timeStr',
+                style: LunaTypography.label(
+                  colors.accent.withValues(alpha: 0.85),
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13.5),
+            decoration: BoxDecoration(
+              color: isFailed
+                  ? colors.surface.withValues(alpha: 0.55)
+                  : colors.surface.withValues(alpha: 0.9),
+              borderRadius: const BorderRadius.only(
+                topLeft: Radius.circular(6),
+                topRight: Radius.circular(20),
+                bottomLeft: Radius.circular(20),
+                bottomRight: Radius.circular(20),
+              ),
+              border: Border.all(
+                color: isFailed
+                    ? const Color(0xFFE07070).withValues(alpha: 0.35)
+                    : colors.primary.withValues(alpha: 0.2),
+              ),
+            ),
+            child: isFailed
+                ? Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: [
+                      Expanded(
+                        child: Text(
+                          msg.errorText?.isNotEmpty == true
+                              ? msg.errorText!
+                              : msg.text,
+                          style: LunaTypography.body(
+                            colors.onSurface.withValues(alpha: 0.78),
+                            fontSize: 13.5,
+                            height: 1.45,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Semantics(
+                        button: true,
+                        label: 'Retry sending message',
+                        child: TextButton.icon(
+                          onPressed: _chatLoading ? null : () => _retryFailedTurn(messageIndex),
+                          icon: Icon(Icons.refresh_rounded, size: 15, color: colors.accent),
+                          label: Text(
+                            'Retry',
+                            style: LunaTypography.label(
+                              colors.accent,
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  )
+                : _buildParagraphText(
+                    msg.text,
+                    style: LunaTypography.body(
+                      colors.onSurface.withValues(alpha: 0.92),
+                      fontSize: 14.5,
+                      height: 1.56,
+                    ),
+                    paragraphSpacing: 10,
+                  ),
+          ),
+          if (!isFailed && msg.autoLogNote != null) ...[
+            _buildChatLogBadge(msg, messageIndex, colors),
+          ],
+          if (!isFailed && msg.pendingPeriodDate != null) ...[
+            _buildPeriodDateConfirmationCard(msg, messageIndex, colors),
+          ],
+          if (!isFailed && msg.pendingActions.isNotEmpty) ...[
+            _buildPendingActionsCard(msg, messageIndex, colors),
+          ],
         ],
       ),
-    ).animate().fadeIn(duration: 300.ms).slideY(begin: 0.05);
+    );
   }
 
   Widget _buildChatLogBadge(_ChatMessage msg, int messageIndex, dynamic colors) {
@@ -4383,6 +5732,10 @@ class _ChatMessage {
   final String text;
   final bool isUser;
   final DateTime time;
+  final String? turnId;
+  final String deliveryState;
+  final String? errorText;
+  final bool actionsExecuted;
   final String? autoLogNote;
   final DateTime? autoLogDate;
   final LogEntry? autoLogPreviousEntry;
@@ -4397,11 +5750,16 @@ class _ChatMessage {
   final List<PeriodEntry> periodRollbackRestore;
   final List<String> periodRollbackDeleteIds;
   final List<_LogDateRollback> logRollbacks;
+  final bool scienceSeed;
 
   const _ChatMessage({
     required this.text,
     required this.isUser,
     required this.time,
+    this.turnId,
+    this.deliveryState = 'sent',
+    this.errorText,
+    this.actionsExecuted = true,
     this.autoLogNote,
     this.autoLogDate,
     this.autoLogPreviousEntry,
@@ -4416,6 +5774,7 @@ class _ChatMessage {
     this.periodRollbackRestore = const [],
     this.periodRollbackDeleteIds = const [],
     this.logRollbacks = const [],
+    this.scienceSeed = false,
   });
 
   bool get canUndoAutoLog =>
@@ -4430,6 +5789,10 @@ class _ChatMessage {
     String? text,
     bool? isUser,
     DateTime? time,
+    String? turnId,
+    String? deliveryState,
+    String? errorText,
+    bool? actionsExecuted,
     String? autoLogNote,
     DateTime? autoLogDate,
     LogEntry? autoLogPreviousEntry,
@@ -4450,6 +5813,10 @@ class _ChatMessage {
       text: text ?? this.text,
       isUser: isUser ?? this.isUser,
       time: time ?? this.time,
+      turnId: turnId ?? this.turnId,
+      deliveryState: deliveryState ?? this.deliveryState,
+      errorText: errorText ?? this.errorText,
+      actionsExecuted: actionsExecuted ?? this.actionsExecuted,
       autoLogNote: autoLogNote ?? this.autoLogNote,
       autoLogDate: autoLogDate ?? this.autoLogDate,
       autoLogPreviousEntry: autoLogPreviousEntry ?? this.autoLogPreviousEntry,
@@ -4466,6 +5833,7 @@ class _ChatMessage {
       periodRollbackRestore: periodRollbackRestore ?? this.periodRollbackRestore,
       periodRollbackDeleteIds: periodRollbackDeleteIds ?? this.periodRollbackDeleteIds,
       logRollbacks: logRollbacks ?? this.logRollbacks,
+      scienceSeed: scienceSeed,
     );
   }
 
@@ -4473,6 +5841,11 @@ class _ChatMessage {
         'text': text,
         'isUser': isUser,
         'time': time.toIso8601String(),
+        if (turnId != null) 'turnId': turnId,
+        if (scienceSeed) 'scienceSeed': true,
+        if (deliveryState != 'sent') 'deliveryState': deliveryState,
+        if (errorText != null && errorText!.isNotEmpty) 'errorText': errorText,
+        if (!actionsExecuted) 'actionsExecuted': actionsExecuted,
         'autoLogNote': autoLogNote,
         'autoLogDate': autoLogDate?.toIso8601String(),
         'autoLogPreviousEntry': autoLogPreviousEntry?.toMap(),
@@ -4495,9 +5868,13 @@ class _ChatMessage {
       };
 
   factory _ChatMessage.fromMap(Map<String, dynamic> map) => _ChatMessage(
-        text: map['text'] as String,
-        isUser: map['isUser'] as bool,
-        time: DateTime.parse(map['time'] as String),
+        text: map['text'] as String? ?? '',
+        isUser: map['isUser'] == true,
+        time: DateTime.tryParse(map['time']?.toString() ?? '') ?? DateTime.now(),
+        turnId: map['turnId'] as String?,
+        deliveryState: map['deliveryState']?.toString() ?? 'sent',
+        errorText: map['errorText'] as String?,
+        actionsExecuted: map['actionsExecuted'] as bool? ?? true,
         autoLogNote: map['autoLogNote'] as String?,
         autoLogDate: map['autoLogDate'] != null
             ? DateTime.tryParse(map['autoLogDate'] as String)
@@ -4533,5 +5910,6 @@ class _ChatMessage {
             .whereType<Map>()
             .map((e) => _LogDateRollback.fromMap(Map<String, dynamic>.from(e)))
             .toList(),
+        scienceSeed: map['scienceSeed'] == true,
       );
 }

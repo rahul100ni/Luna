@@ -70,7 +70,7 @@ void main() {
       expect(prescription.isFallback, isTrue);
       expect(prescription.headline, isNotEmpty);
       expect(prescription.biologicalBrief, isNotEmpty);
-      expect(prescription.somaticReset, isNotEmpty);
+      expect(prescription.cues, isEmpty);
     });
 
     test('getCycleNutritionAdvice returns smart fallback when no API key is set', () async {
@@ -85,9 +85,10 @@ void main() {
       );
 
       expect(diet.isFallback, isTrue);
-      expect(diet.phaseContext, isNotEmpty);
+      expect(diet.headlineNote, isNotEmpty);
+      expect(diet.meals, isNotEmpty);
       expect(diet.beneficial, isNotEmpty);
-      expect(diet.mustAvoid, isNotEmpty);
+      expect(diet.mustAvoid, isEmpty);
     });
 
     test('setApiKey persists and retrieves properly', () {

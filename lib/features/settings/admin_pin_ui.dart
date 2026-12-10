@@ -1,322 +1,390 @@
 import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
 import '../../core/constants/phase_constants.dart';
-import '../../core/services/admin_pin_service.dart';
+import '../../core/services/admin_auth_service.dart';
+import '../../core/theme/luna_tokens.dart';
 
-Future<_PinSubmissionResult> _verifyPinSubmission(
-  String pin, {
-  Future<void> Function(String pin)? onVerified,
-}) async {
-  final verify = await AdminPinService.verifyPin(pin);
-  switch (verify.outcome) {
-    case PinVerifyOutcome.verified:
-    case PinVerifyOutcome.notConfigured:
-      if (onVerified != null) {
-        await onVerified(pin);
-      }
-      return const _PinSubmissionResult.success();
-    case PinVerifyOutcome.lockedOut:
-      final secs =
-          ((verify.remainingLockout?.inMilliseconds ?? 30000) / 1000)
-              .ceil()
-              .clamp(1, 30);
-      return _PinSubmissionResult.error('Too many attempts · wait ${secs}s');
-    case PinVerifyOutcome.wrongPin:
-      return _PinSubmissionResult.error(
-        'Incorrect PIN · ${verify.remainingAttempts} left',
-      );
-  }
-}
-
-/// Prompts for the local 4- or 6-digit admin PIN after the 5-tap admin unlock.
-/// Returns `true` when unlocked, or `false` if cancelled.
-Future<bool> showAdminPinGateDialog(
+/// Prompts for the centrally verified shared Admin password.
+///
+/// Ordinary Version Manager updates remain open without calling this gate.
+/// No Google Sign-In or owner account is required; every device follows the
+/// same shared password rules.
+Future<bool> showCentralAdminAuthDialog(
   BuildContext context, {
   required PhaseColors colors,
 }) async {
-  final length = await AdminPinService.getConfiguredPinLength();
-  if (!context.mounted) return false;
   final result = await showDialog<bool>(
     context: context,
-    barrierColor: Colors.black.withValues(alpha: 0.72),
-    builder: (ctx) => _PinEntryDialog(
-      colors: colors,
-      title: 'Admin Access',
-      subtitle: 'Enter your $length-digit local PIN to unlock Admin Mode.',
-      expectedLength: length,
-      onCompletePin: _verifyPinSubmission,
-    ),
+    barrierDismissible: true,
+    builder: (ctx) => _CentralAdminAuthDialog(colors: colors),
   );
-  return result ?? false;
+  return result == true && AdminAuthService.isUnlocked;
 }
 
-class _PinSubmissionResult {
-  final bool accepted;
-  final String? errorMessage;
-
-  const _PinSubmissionResult.success()
-      : accepted = true,
-        errorMessage = null;
-
-  const _PinSubmissionResult.error(this.errorMessage) : accepted = false;
-}
-
-class _PinEntryDialog extends StatefulWidget {
+class _CentralAdminAuthDialog extends StatefulWidget {
   final PhaseColors colors;
-  final String title;
-  final String subtitle;
-  final int expectedLength;
-  final bool allowLengthToggle;
-  final ValueChanged<int>? onLengthChanged;
-  final Future<_PinSubmissionResult> Function(String pin) onCompletePin;
-
-  const _PinEntryDialog({
-    required this.colors,
-    required this.title,
-    required this.subtitle,
-    required this.expectedLength,
-    required this.onCompletePin,
-    this.allowLengthToggle = false,
-    this.onLengthChanged,
-  });
+  const _CentralAdminAuthDialog({required this.colors});
 
   @override
-  State<_PinEntryDialog> createState() => _PinEntryDialogState();
+  State<_CentralAdminAuthDialog> createState() =>
+      _CentralAdminAuthDialogState();
 }
 
-class _PinEntryDialogState extends State<_PinEntryDialog> {
-  String _digits = '';
-  bool _checking = false;
+class _CentralAdminAuthDialogState extends State<_CentralAdminAuthDialog> {
+  final _passwordCtrl = TextEditingController();
+  final _setupPasswordCtrl = TextEditingController();
+  final _setupConfirmCtrl = TextEditingController();
+  bool _loadingStatus = true;
+  bool _submitting = false;
+  bool _obscure = true;
+  bool _initialSetupMode = false;
+  AdminServerStatus? _status;
   String? _error;
-  late int _length;
 
   @override
   void initState() {
     super.initState();
-    _length = widget.expectedLength;
+    _loadStatus();
   }
 
-  Future<void> _tapDigit(int d) async {
-    if (_checking || _digits.length >= _length) return;
-    setState(() {
-      _error = null;
-      _digits = '$_digits$d';
-    });
-    if (_digits.length == _length) {
-      await _submit(_digits);
-    }
+  @override
+  void dispose() {
+    _passwordCtrl.dispose();
+    _setupPasswordCtrl.dispose();
+    _setupConfirmCtrl.dispose();
+    super.dispose();
   }
 
-  void _backspace() {
-    if (_checking || _digits.isEmpty) return;
+  Future<void> _loadStatus() async {
     setState(() {
-      _error = null;
-      _digits = _digits.substring(0, _digits.length - 1);
-    });
-  }
-
-  void _switchLength(int nextLen) {
-    if (_checking || nextLen == _length) return;
-    setState(() {
-      _length = nextLen;
-      _digits = '';
+      _loadingStatus = true;
       _error = null;
     });
-    widget.onLengthChanged?.call(nextLen);
-  }
-
-  Future<void> _submit(String pin) async {
-    setState(() => _checking = true);
-    final res = await widget.onCompletePin(pin);
+    final status = await AdminAuthService.fetchStatus();
     if (!mounted) return;
-    if (res.accepted) {
+    setState(() {
+      _status = status;
+      _loadingStatus = false;
+      _initialSetupMode = status.reachable && !status.configured;
+      if (!status.reachable) {
+        _error = status.error ?? 'Central admin service is unavailable.';
+      }
+    });
+  }
+
+  Future<void> _submitPasswordLogin() async {
+    if (_submitting) return;
+    setState(() {
+      _submitting = true;
+      _error = null;
+    });
+    final res = await AdminAuthService.loginWithPassword(_passwordCtrl.text);
+    if (!mounted) return;
+    if (res.ok) {
       Navigator.of(context).pop(true);
     } else {
       setState(() {
-        _checking = false;
-        _digits = '';
-        _error = res.errorMessage ?? 'Please try again.';
+        _submitting = false;
+        _error = res.error ?? 'Authentication failed.';
       });
     }
+  }
+
+  Future<void> _submitInitialSetup() async {
+    if (_submitting) return;
+    final pwd = _setupPasswordCtrl.text;
+    final confirm = _setupConfirmCtrl.text;
+    if (pwd.length < 8) {
+      setState(() {
+        _error = 'Password must be at least 8 characters.';
+      });
+      return;
+    }
+    if (confirm.isNotEmpty && pwd != confirm) {
+      setState(() {
+        _error = 'Passwords do not match.';
+      });
+      return;
+    }
+    setState(() {
+      _submitting = true;
+      _error = null;
+    });
+    final res = await AdminAuthService.setupInitialPassword(pwd);
+    if (!mounted) return;
+    if (res.ok) {
+      Navigator.of(context).pop(true);
+    } else {
+      setState(() {
+        _submitting = false;
+        _error = res.error ?? 'Setup failed.';
+      });
+      if ((res.error ?? '').toLowerCase().contains('already')) {
+        _loadStatus();
+      }
+    }
+  }
+
+  InputDecoration _inputDecoration(PhaseColors c, String hint, {Widget? suffix}) {
+    return InputDecoration(
+      hintText: hint,
+      hintStyle: TextStyle(
+        color: c.onSurface.withValues(alpha: 0.35),
+        fontSize: 13,
+      ),
+      filled: true,
+      fillColor: c.background.withValues(alpha: 0.55),
+      contentPadding: const EdgeInsets.symmetric(
+        horizontal: 14,
+        vertical: 12,
+      ),
+      border: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: BorderSide(color: c.onSurface.withValues(alpha: 0.12)),
+      ),
+      enabledBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: BorderSide(color: c.onSurface.withValues(alpha: 0.12)),
+      ),
+      focusedBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: BorderSide(color: c.accent),
+      ),
+      suffixIcon: suffix,
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final c = widget.colors;
-    final compact = MediaQuery.sizeOf(context).height < 640;
-    final keypadSize = compact ? 48.0 : 56.0;
-    final rowGap = compact ? 8.0 : 10.0;
+    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    final status = _status;
 
     return Dialog(
       backgroundColor: c.surface,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
-      insetPadding: EdgeInsets.symmetric(
-        horizontal: compact ? 18 : 24,
-        vertical: compact ? 12 : 20,
+      insetPadding: EdgeInsets.fromLTRB(20, 24, 20, 24 + bottomInset),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(LunaTokens.radiusCard),
+        side: BorderSide(color: c.onSurface.withValues(alpha: 0.1)),
       ),
       child: SingleChildScrollView(
-        padding: EdgeInsets.fromLTRB(
-          compact ? 18 : 22,
-          compact ? 16 : 22,
-          compact ? 18 : 22,
-          compact ? 14 : 18,
-        ),
+        padding: EdgeInsets.all(LunaTokens.cardPadding(context)),
         child: Column(
           mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Icon(
-              Icons.lock_outline_rounded,
-              size: compact ? 20 : 22,
-              color: c.accent,
-            ),
-            SizedBox(height: compact ? 6 : 8),
-            Text(
-              widget.title,
-              textAlign: TextAlign.center,
-              style: GoogleFonts.cormorantGaramond(
-                fontSize: compact ? 20 : 22,
-                fontWeight: FontWeight.w700,
-                color: c.onSurface,
+            Container(
+              width: 48,
+              height: 48,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: c.primary.withValues(alpha: 0.16),
+              ),
+              child: Icon(
+                Icons.admin_panel_settings_outlined,
+                color: c.accent,
+                size: 24,
               ),
             ),
-            const SizedBox(height: 4),
+            const SizedBox(height: 14),
             Text(
-              widget.subtitle,
+              _initialSetupMode ? 'Set Shared Admin Password' : 'Central Admin Access',
               textAlign: TextAlign.center,
-              style: GoogleFonts.dmSans(
-                fontSize: compact ? 12 : 12.5,
-                color: c.onSurface.withValues(alpha: 0.58),
-                height: compact ? 1.3 : 1.4,
+              style: LunaTypography.cardTitle(c.onSurface, fontSize: 21),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              _initialSetupMode
+                  ? 'One-time setup before rollout. Every phone opening Admin will require this same password.'
+                  : 'Enter the shared admin password to unlock publishing and configuration.',
+              textAlign: TextAlign.center,
+              style: LunaTypography.body(
+                c.onSurface.withValues(alpha: 0.68),
+                fontSize: 13,
+                height: 1.4,
               ),
             ),
-            if (widget.allowLengthToggle) ...[
-              SizedBox(height: compact ? 8 : 12),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  _LengthChip(
-                    colors: c,
-                    label: '4 digits',
-                    selected: _length == 4,
-                    onTap: () => _switchLength(4),
+            const SizedBox(height: 18),
+            if (_loadingStatus)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 20),
+                child: Center(
+                  child: SizedBox(
+                    width: 24,
+                    height: 24,
+                    child: CircularProgressIndicator(strokeWidth: 2.4),
                   ),
-                  const SizedBox(width: 8),
-                  _LengthChip(
-                    colors: c,
-                    label: '6 digits',
-                    selected: _length == 6,
-                    onTap: () => _switchLength(6),
+                ),
+              )
+            else if (status == null || !status.reachable)
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFD94F6E).withValues(alpha: 0.1),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: const Color(0xFFD94F6E).withValues(alpha: 0.3),
+                      ),
+                    ),
+                    child: Text(
+                      _error ?? 'Central admin service is offline or unreachable.',
+                      textAlign: TextAlign.center,
+                      style: LunaTypography.body(
+                        const Color(0xFFFF9DB2),
+                        fontSize: 12.5,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextButton(
+                    onPressed: _loadStatus,
+                    child: Text(
+                      'Retry check',
+                      style: LunaTypography.label(c.accent, fontSize: 13),
+                    ),
                   ),
                 ],
-              ),
-            ],
-            SizedBox(height: compact ? 12 : 18),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: List.generate(_length, (i) {
-                final filled = i < _digits.length;
-                return AnimatedContainer(
-                  duration: const Duration(milliseconds: 120),
-                  width: 13,
-                  height: 13,
-                  margin: const EdgeInsets.symmetric(horizontal: 6),
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: filled ? c.accent : Colors.transparent,
-                    border: Border.all(
-                      color: _error != null
-                          ? const Color(0xFFD94F6E)
-                          : (filled
-                              ? c.accent
-                              : c.onSurface.withValues(alpha: 0.3)),
-                      width: 1.5,
+              )
+            else if (!_initialSetupMode) ...[
+              TextField(
+                key: const ValueKey('central-admin-password-field'),
+                controller: _passwordCtrl,
+                obscureText: _obscure,
+                onSubmitted: (_) => _submitPasswordLogin(),
+                style: LunaTypography.body(c.onSurface, fontSize: 14),
+                decoration: _inputDecoration(
+                  c,
+                  'Shared admin password',
+                  suffix: IconButton(
+                    icon: Icon(
+                      _obscure ? Icons.visibility_off : Icons.visibility,
+                      size: 18,
+                      color: c.onSurface.withValues(alpha: 0.5),
                     ),
-                  ),
-                );
-              }),
-            ),
-            SizedBox(height: compact ? 6 : 10),
-            ConstrainedBox(
-              constraints: const BoxConstraints(minHeight: 20),
-              child: _error != null
-                  ? Text(
-                      _error!,
-                      textAlign: TextAlign.center,
-                      style: GoogleFonts.dmSans(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w600,
-                        color: const Color(0xFFD94F6E),
-                      ),
-                    )
-                  : const SizedBox.shrink(),
-            ),
-            SizedBox(height: compact ? 6 : 10),
-            for (final row in const [
-              [1, 2, 3],
-              [4, 5, 6],
-              [7, 8, 9],
-            ])
-              Padding(
-                padding: EdgeInsets.only(bottom: rowGap),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                  children: [
-                    for (final n in row)
-                      _KeypadButton(
-                        colors: c,
-                        label: '$n',
-                        size: keypadSize,
-                        onTap: () => _tapDigit(n),
-                      ),
-                  ],
-                ),
-              ),
-            Row(
-              children: [
-                Expanded(
-                  child: Align(
-                    alignment: Alignment.center,
-                    child: TextButton(
-                      onPressed:
-                          _checking ? null : () => Navigator.pop(context, false),
-                      child: FittedBox(
-                        fit: BoxFit.scaleDown,
-                        child: Text(
-                          'Cancel',
-                          style: GoogleFonts.dmSans(
-                            fontSize: 12.5,
-                            color: c.onSurface.withValues(alpha: 0.55),
-                          ),
-                        ),
-                      ),
-                    ),
+                    onPressed: () => setState(() => _obscure = !_obscure),
                   ),
                 ),
-                _KeypadButton(
-                  colors: c,
-                  label: '0',
-                  size: keypadSize,
-                  onTap: () => _tapDigit(0),
-                ),
-                Expanded(
-                  child: Align(
-                    alignment: Alignment.center,
-                    child: SizedBox(
-                      width: keypadSize,
-                      height: keypadSize,
-                      child: IconButton(
-                        key: const Key('admin_pin_backspace'),
-                        onPressed: _backspace,
-                        icon: Icon(
-                          Icons.backspace_outlined,
-                          size: 19,
-                          color: c.onSurface.withValues(alpha: 0.68),
-                        ),
-                      ),
-                    ),
+              ),
+              if (_error != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _error!,
+                  style: LunaTypography.label(
+                    const Color(0xFFFF8FA3),
+                    fontSize: 12,
                   ),
                 ),
               ],
+              const SizedBox(height: 14),
+              ElevatedButton(
+                onPressed: _submitting ? null : _submitPasswordLogin,
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: c.primary,
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(vertical: 13),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(LunaTokens.radiusButton),
+                  ),
+                ),
+                child: _submitting
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(
+                          color: Colors.white,
+                          strokeWidth: 2,
+                        ),
+                      )
+                    : Text(
+                        'Unlock Admin',
+                        style: LunaTypography.label(
+                          Colors.white,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+              ),
+            ] else ...[
+              TextField(
+                key: const ValueKey('setup-admin-password-field'),
+                controller: _setupPasswordCtrl,
+                obscureText: _obscure,
+                style: LunaTypography.body(c.onSurface, fontSize: 14),
+                decoration: _inputDecoration(
+                  c,
+                  'Shared admin password (min 8 chars)',
+                  suffix: IconButton(
+                    icon: Icon(
+                      _obscure ? Icons.visibility_off : Icons.visibility,
+                      size: 18,
+                      color: c.onSurface.withValues(alpha: 0.5),
+                    ),
+                    onPressed: () => setState(() => _obscure = !_obscure),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                key: const ValueKey('setup-admin-confirm-field'),
+                controller: _setupConfirmCtrl,
+                obscureText: _obscure,
+                onSubmitted: (_) => _submitInitialSetup(),
+                style: LunaTypography.body(c.onSurface, fontSize: 14),
+                decoration: _inputDecoration(c, 'Confirm password'),
+              ),
+              if (_error != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _error!,
+                  style: LunaTypography.label(
+                    const Color(0xFFFF8FA3),
+                    fontSize: 12,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 14),
+              ElevatedButton(
+                onPressed: _submitting ? null : _submitInitialSetup,
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: c.primary,
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(vertical: 13),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(LunaTokens.radiusButton),
+                  ),
+                ),
+                child: _submitting
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(
+                          color: Colors.white,
+                          strokeWidth: 2,
+                        ),
+                      )
+                    : Text(
+                        'Save Shared Password',
+                        style: LunaTypography.label(
+                          Colors.white,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+              ),
+            ],
+            const SizedBox(height: 4),
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: Text(
+                'Cancel',
+                style: LunaTypography.label(
+                  c.onSurface.withValues(alpha: 0.58),
+                  fontSize: 13,
+                ),
+              ),
             ),
           ],
         ),
@@ -325,301 +393,177 @@ class _PinEntryDialogState extends State<_PinEntryDialog> {
   }
 }
 
-class _KeypadButton extends StatelessWidget {
+/// Admin management card displayed inside unlocked Admin Mode on [VersionManagerScreen].
+class AdminAuthManagementCard extends StatefulWidget {
   final PhaseColors colors;
-  final String label;
-  final double size;
-  final VoidCallback onTap;
+  final void Function(String message) onFeedback;
+  final VoidCallback? onLocked;
 
-  const _KeypadButton({
-    required this.colors,
-    required this.label,
-    this.size = 56,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Material(
-      color: colors.background.withValues(alpha: 0.6),
-      shape: const CircleBorder(),
-      child: InkWell(
-        customBorder: const CircleBorder(),
-        onTap: onTap,
-        child: Container(
-          width: size,
-          height: size,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            border: Border.all(
-              color: colors.onSurface.withValues(alpha: 0.08),
-            ),
-          ),
-          child: Text(
-            label,
-            style: GoogleFonts.dmSans(
-              fontSize: size < 52 ? 18 : 20,
-              fontWeight: FontWeight.w600,
-              color: colors.onSurface,
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _LengthChip extends StatelessWidget {
-  final PhaseColors colors;
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
-
-  const _LengthChip({
-    required this.colors,
-    required this.label,
-    required this.selected,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(18),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
-        decoration: BoxDecoration(
-          color: selected
-              ? colors.primary.withValues(alpha: 0.24)
-              : colors.background.withValues(alpha: 0.45),
-          borderRadius: BorderRadius.circular(18),
-          border: Border.all(
-            color: selected
-                ? colors.accent
-                : colors.onSurface.withValues(alpha: 0.12),
-          ),
-        ),
-        child: Text(
-          label,
-          style: GoogleFonts.dmSans(
-            fontSize: 11.5,
-            fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-            color: selected
-                ? colors.accent
-                : colors.onSurface.withValues(alpha: 0.65),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// Optional Admin PIN setting card inside VersionManagerScreen.
-class AdminPinManagementCard extends StatefulWidget {
-  final PhaseColors colors;
-  final ValueChanged<String> onFeedback;
-
-  const AdminPinManagementCard({
+  const AdminAuthManagementCard({
     super.key,
     required this.colors,
     required this.onFeedback,
+    this.onLocked,
   });
 
   @override
-  State<AdminPinManagementCard> createState() => _AdminPinManagementCardState();
+  State<AdminAuthManagementCard> createState() =>
+      _AdminAuthManagementCardState();
 }
 
-class _AdminPinManagementCardState extends State<AdminPinManagementCard> {
-  bool _loading = true;
-  bool _enabled = false;
-  int? _pinLength;
+class _AdminAuthManagementCardState extends State<AdminAuthManagementCard> {
+  bool _changing = false;
 
-  @override
-  void initState() {
-    super.initState();
-    _refresh();
-  }
-
-  Future<void> _refresh() async {
-    try {
-      final enabled = await AdminPinService.isEnabled();
-      final len = await AdminPinService.getConfiguredPinLength();
-      if (!mounted) return;
-      setState(() {
-        _enabled = enabled;
-        _pinLength = len;
-        _loading = false;
-      });
-    } catch (_) {
-      if (!mounted) return;
-      setState(() => _loading = false);
-    }
-  }
-
-  Future<void> _setOrChangePin() async {
-    final wasEnabled = _enabled;
-    String? verifiedCurrent;
-    if (wasEnabled) {
-      final currentLen = _pinLength ?? 4;
-      final ok = await showDialog<bool>(
-        context: context,
-        barrierColor: Colors.black.withValues(alpha: 0.72),
-        builder: (ctx) => _PinEntryDialog(
-          colors: widget.colors,
-          title: 'Current PIN',
-          subtitle: 'Verify your current $currentLen-digit PIN first.',
-          expectedLength: currentLen,
-          onCompletePin: (pin) => _verifyPinSubmission(
-            pin,
-            onVerified: (verifiedPin) async {
-              verifiedCurrent = verifiedPin;
-            },
+  Future<void> _changePassword() async {
+    final c = widget.colors;
+    final currentCtrl = TextEditingController();
+    final nextCtrl = TextEditingController();
+    final confirmCtrl = TextEditingController();
+    final submitted = await showDialog<({String current, String next, String confirm})>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: c.surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(LunaTokens.radiusCard),
+        ),
+        title: Text(
+          'Change Shared Password',
+          style: LunaTypography.cardTitle(c.onSurface, fontSize: 19),
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Enter the current password and choose a new one. All active admin sessions on other phones will immediately lock out.',
+              style: LunaTypography.body(
+                c.onSurface.withValues(alpha: 0.7),
+                fontSize: 12.5,
+                height: 1.4,
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              key: const ValueKey('change-admin-current-field'),
+              controller: currentCtrl,
+              obscureText: true,
+              decoration: const InputDecoration(hintText: 'Current password'),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              key: const ValueKey('change-admin-new-field'),
+              controller: nextCtrl,
+              obscureText: true,
+              decoration: const InputDecoration(
+                hintText: 'New password (min 8 characters)',
+              ),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              key: const ValueKey('change-admin-confirm-field'),
+              controller: confirmCtrl,
+              obscureText: true,
+              decoration: const InputDecoration(hintText: 'Confirm new password'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(null),
+            child: Text(
+              'Cancel',
+              style: LunaTypography.label(c.onSurface.withValues(alpha: 0.65)),
+            ),
           ),
-        ),
-      );
-      if (ok != true || verifiedCurrent == null || !mounted) return;
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop((
+              current: currentCtrl.text,
+              next: nextCtrl.text,
+              confirm: confirmCtrl.text,
+            )),
+            child: Text(
+              'Update Password',
+              style: LunaTypography.label(c.accent, fontWeight: FontWeight.w700),
+            ),
+          ),
+        ],
+      ),
+    );
+    currentCtrl.dispose();
+    nextCtrl.dispose();
+    confirmCtrl.dispose();
+    if (submitted == null || !mounted) return;
+    if (submitted.next.length < 8) {
+      widget.onFeedback('Password must be at least 8 characters');
+      return;
+    }
+    if (submitted.confirm.isNotEmpty && submitted.next != submitted.confirm) {
+      widget.onFeedback('New passwords do not match');
+      return;
     }
 
-    String? firstEntry;
-    var selectedLength = wasEnabled ? (_pinLength ?? 4) : 4;
-    final entered = await showDialog<bool>(
-      context: context,
-      barrierColor: Colors.black.withValues(alpha: 0.72),
-      builder: (ctx) => _PinEntryDialog(
-        colors: widget.colors,
-        title: wasEnabled ? 'New Admin PIN' : 'Set Admin PIN',
-        subtitle: 'Choose 4 or 6 digits. Protects local Admin Mode access.',
-        expectedLength: selectedLength,
-        allowLengthToggle: true,
-        onLengthChanged: (v) => selectedLength = v,
-        onCompletePin: (pin) async {
-          firstEntry = pin;
-          return const _PinSubmissionResult.success();
-        },
-      ),
-    );
-    if (entered != true || firstEntry == null || !mounted) return;
-    selectedLength = firstEntry!.length;
-
-    final confirmed = await showDialog<bool>(
-      context: context,
-      barrierColor: Colors.black.withValues(alpha: 0.72),
-      builder: (ctx) => _PinEntryDialog(
-        colors: widget.colors,
-        title: 'Confirm PIN',
-        subtitle: 'Re-enter your $selectedLength-digit PIN to save.',
-        expectedLength: selectedLength,
-        onCompletePin: (pin) async {
-          if (pin != firstEntry) {
-            return const _PinSubmissionResult.error('PINs did not match');
-          }
-          if (verifiedCurrent != null) {
-            final changed = await AdminPinService.changePin(
-              currentPin: verifiedCurrent!,
-              nextPin: pin,
-            );
-            if (!changed) {
-              return const _PinSubmissionResult.error('Could not update PIN');
-            }
-          } else {
-            await AdminPinService.setPin(pin);
-          }
-          return const _PinSubmissionResult.success();
-        },
-      ),
-    );
-    if (confirmed == true) {
-      await _refresh();
-      widget.onFeedback(
-        wasEnabled ? 'Admin PIN updated ✓' : 'Local Admin PIN enabled ✓',
+    setState(() => _changing = true);
+    try {
+      final res = await AdminAuthService.changeSharedPassword(
+        currentPassword: submitted.current,
+        newPassword: submitted.next,
       );
-    }
-  }
-
-  Future<void> _disablePin() async {
-    final currentLen = _pinLength ?? 4;
-    final ok = await showDialog<bool>(
-      context: context,
-      barrierColor: Colors.black.withValues(alpha: 0.72),
-      builder: (ctx) => _PinEntryDialog(
-        colors: widget.colors,
-        title: 'Disable Admin PIN',
-        subtitle: 'Enter your current PIN to turn off the lock.',
-        expectedLength: currentLen,
-        onCompletePin: (pin) => _verifyPinSubmission(
-          pin,
-          onVerified: (_) =>
-              AdminPinService.disablePin(requireCurrentPin: false),
-        ),
-      ),
-    );
-    if (ok == true) {
-      await _refresh();
-      widget.onFeedback('Admin PIN disabled');
+      if (!mounted) return;
+      if (res.ok) {
+        widget.onFeedback(
+          'Shared admin password updated (v${res.session?.passwordVersion ?? '?'}) ✓',
+        );
+        setState(() {});
+      } else {
+        widget.onFeedback(res.error ?? 'Failed to change password');
+      }
+    } finally {
+      if (mounted) setState(() => _changing = false);
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final c = widget.colors;
+    final ver = AdminAuthService.activePasswordVersion;
+
     return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: c.surface.withValues(alpha: 0.8),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(
-          color: _enabled
-              ? c.accent.withValues(alpha: 0.45)
-              : c.onSurface.withValues(alpha: 0.1),
-        ),
+      padding: EdgeInsets.all(LunaTokens.cardPadding(context)),
+      decoration: LunaTokens.cardSurface(
+        c,
+        borderColor: c.accent.withValues(alpha: 0.38),
+        radius: LunaTokens.radiusCard,
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Wrap(
-            crossAxisAlignment: WrapCrossAlignment.center,
-            spacing: 8,
-            runSpacing: 6,
+          Row(
             children: [
-              Icon(Icons.pin_outlined, size: 18, color: c.accent),
-              Text(
-                'Admin Access Lock',
-                style: GoogleFonts.cormorantGaramond(
-                  fontSize: 18,
-                  fontWeight: FontWeight.w700,
-                  color: c.onSurface,
-                ),
-              ),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                decoration: BoxDecoration(
-                  color: (_enabled ? c.accent : c.onSurface)
-                      .withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(10),
-                ),
+              Icon(Icons.verified_user_outlined, color: c.accent, size: 18),
+              const SizedBox(width: 8),
+              Expanded(
                 child: Text(
-                  _loading
-                      ? 'Checking...'
-                      : (_enabled ? '${_pinLength ?? 4}-DIGIT PIN' : 'OFF'),
-                  style: GoogleFonts.dmSans(
-                    fontSize: 9.5,
+                  'Shared Admin Session',
+                  style: LunaTypography.label(
+                    c.onSurface,
+                    fontSize: 13.5,
                     fontWeight: FontWeight.w700,
-                    color: _enabled
-                        ? c.accent
-                        : c.onSurface.withValues(alpha: 0.55),
                   ),
                 ),
               ),
+              if (ver != null)
+                Text(
+                  'v$ver',
+                  style: LunaTypography.eyebrow(c.accent, fontSize: 10),
+                ),
             ],
           ),
-          const SizedBox(height: 4),
+          const SizedBox(height: 6),
           Text(
-            'Optional local privacy PIN required after the 5-tap Admin Mode unlock. Public updates stay open.',
-            style: GoogleFonts.dmSans(
-              fontSize: 11,
-              color: c.onSurface.withValues(alpha: 0.48),
+            'Verified against the central service in memory only. Changing the shared password invalidates active sessions across all phones.',
+            style: LunaTypography.body(
+              c.onSurface.withValues(alpha: 0.64),
+              fontSize: 12,
               height: 1.4,
             ),
           ),
@@ -628,35 +572,50 @@ class _AdminPinManagementCardState extends State<AdminPinManagementCard> {
             spacing: 8,
             runSpacing: 8,
             children: [
-              FilledButton.tonal(
-                onPressed: _loading ? null : _setOrChangePin,
-                style: FilledButton.styleFrom(
-                  backgroundColor: c.primary.withValues(alpha: 0.2),
-                  foregroundColor: c.accent,
+              OutlinedButton.icon(
+                onPressed: _changing ? null : _changePassword,
+                icon: Icon(Icons.sync_lock_rounded, size: 16, color: c.accent),
+                style: OutlinedButton.styleFrom(
+                  side: BorderSide(color: c.primary.withValues(alpha: 0.45)),
                   shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12),
+                    borderRadius: BorderRadius.circular(LunaTokens.radiusButton),
                   ),
                 ),
-                child: Text(
-                  _enabled ? 'Change PIN' : 'Set 4/6-Digit PIN',
-                  style: GoogleFonts.dmSans(
+                label: Text(
+                  _changing ? 'Updating...' : 'Change Password',
+                  style: LunaTypography.label(
+                    c.accent,
                     fontSize: 12.5,
-                    fontWeight: FontWeight.w700,
+                    fontWeight: FontWeight.w600,
                   ),
                 ),
               ),
-              if (_enabled)
-                TextButton(
-                  onPressed: _loading ? null : _disablePin,
-                  child: Text(
-                    'Disable PIN',
-                    style: GoogleFonts.dmSans(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w600,
-                      color: const Color(0xFFD94F6E),
-                    ),
+              OutlinedButton.icon(
+                onPressed: () {
+                  AdminAuthService.lock();
+                  widget.onLocked?.call();
+                  widget.onFeedback('Admin session locked');
+                },
+                icon: Icon(
+                  Icons.lock_outline_rounded,
+                  size: 16,
+                  color: c.onSurface.withValues(alpha: 0.72),
+                ),
+                style: OutlinedButton.styleFrom(
+                  side: BorderSide(color: c.onSurface.withValues(alpha: 0.2)),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(LunaTokens.radiusButton),
                   ),
                 ),
+                label: Text(
+                  'Lock Session',
+                  style: LunaTypography.label(
+                    c.onSurface.withValues(alpha: 0.8),
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
             ],
           ),
         ],

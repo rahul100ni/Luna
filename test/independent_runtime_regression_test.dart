@@ -534,6 +534,11 @@ void main() {
         );
         await StorageService.saveLastChatSession([
           {
+            'text': 'Feeling much calmer today [ACTIONS:[{"mood":"good"}]]',
+            'isUser': true,
+            'time': DateTime.now().add(const Duration(seconds: -30)).toIso8601String(),
+          },
+          {
             'text': 'Feeling better today 💜🌸✨ ' * 4 + '[ACTIONS:[{"mood":"good"}]]',
             'isUser': false,
             'time': DateTime.now().toIso8601String(),
@@ -541,7 +546,7 @@ void main() {
           {
             'text': '[LOG:{"mood":"good"}]',
             'isUser': false,
-            'time': DateTime.now().toIso8601String(),
+            'time': DateTime.now().add(const Duration(seconds: 5)).toIso8601String(),
           },
         ]);
         for (int i = 0; i < StorageService.maxDailyAiRequests; i++) {
@@ -738,13 +743,15 @@ void main() {
         await tester.pump();
         await tester.tap(dataTile);
         await tester.pumpAndSettle();
+        await tester.ensureVisible(find.text('Reset all data'));
+        await tester.pump();
         await tester.tap(find.text('Reset all data'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('Wipe Device Only'));
         await tester.pump();
 
         // Pop SettingsScreen while _performDeviceWipe is awaiting finishPendingUploads()
-        await tester.tap(find.byIcon(Icons.arrow_back_ios));
+        await tester.tap(find.byIcon(Icons.arrow_back_ios_new_rounded));
         await tester.pump(const Duration(milliseconds: 300));
 
         // Complete the network call AFTER SettingsScreen was disposed, then interleave runAsync + pump
@@ -962,15 +969,15 @@ void main() {
         expect(find.textContaining('Luteal'), findsNothing);
         expect(find.textContaining('LH surges'), findsNothing);
 
-        final playbookFinder = find.text('Baseline Pending');
+        final calibratingCardFinder = find.text('Why Luna waits before calling later phases');
         await tester.scrollUntilVisible(
-          playbookFinder,
+          calibratingCardFinder,
           200,
           scrollable: find.byType(Scrollable).first,
         );
-        expect(find.text('Your personal cycle baseline is calibrating'), findsOneWidget);
-        expect(playbookFinder, findsOneWidget);
-        expect(find.text('🌙 Calibrating'), findsOneWidget);
+        expect(find.text('Baseline calibrating · learning your rhythm'), findsOneWidget);
+        expect(calibratingCardFinder, findsOneWidget);
+        expect(find.textContaining('Ovulation'), findsNothing);
 
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(seconds: 1));

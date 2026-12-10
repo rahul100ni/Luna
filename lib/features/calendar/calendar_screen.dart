@@ -11,7 +11,9 @@ import '../../core/providers/cycle_provider.dart';
 import '../../core/providers/theme_provider.dart';
 import '../../core/services/cycle_engine.dart';
 import '../../core/services/cycle_daily_intelligence.dart';
+import '../../core/theme/luna_tokens.dart';
 import '../../shared/widgets/bottom_nav.dart';
+import '../../shared/widgets/luna_dialogs.dart';
 
 class CalendarScreen extends ConsumerStatefulWidget {
   const CalendarScreen({super.key});
@@ -23,6 +25,8 @@ class CalendarScreen extends ConsumerStatefulWidget {
 class _CalendarScreenState extends ConsumerState<CalendarScreen> with WidgetsBindingObserver {
   DateTime _focusedMonth = DateTime(DateTime.now().year, DateTime.now().month);
   DateTime _selectedDay = DateTime(DateTime.now().year, DateTime.now().month, DateTime.now().day);
+  late final ScrollController _scrollController =
+      LunaScrollMemory.attachController('calendar_scroll', context: context);
 
   @override
   void initState() {
@@ -32,6 +36,7 @@ class _CalendarScreenState extends ConsumerState<CalendarScreen> with WidgetsBin
 
   @override
   void dispose() {
+    _scrollController.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -61,11 +66,15 @@ class _CalendarScreenState extends ConsumerState<CalendarScreen> with WidgetsBin
     final isSelectedToday =
         _selectedDay.year == today.year && _selectedDay.month == today.month && _selectedDay.day == today.day;
 
+    final gutter = LunaTokens.pageGutter(context);
+    final compact = LunaTokens.isCompactWidth(context);
+    final topInset = MediaQuery.paddingOf(context).top;
+
     return Scaffold(
       backgroundColor: colors.background,
       body: Stack(
         children: [
-          // Ambient luxury glow circles
+          // Ambient glow circles
           Positioned(
             top: -100,
             right: -60,
@@ -96,14 +105,17 @@ class _CalendarScreenState extends ConsumerState<CalendarScreen> with WidgetsBin
           ),
 
           SafeArea(
+            bottom: false,
             child: SingleChildScrollView(
-              padding: const EdgeInsets.only(bottom: 110),
+              controller: _scrollController,
+              padding: EdgeInsets.only(bottom: LunaTokens.navBottomClearance(context)),
               child: Column(
                 children: [
                   // ── Header Row ────────────────────────────────────────────────
                   Padding(
-                    padding: const EdgeInsets.fromLTRB(22, 14, 20, 0),
+                    padding: EdgeInsets.fromLTRB(gutter, 14, gutter, 0),
                     child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
                       children: [
                         Expanded(
                           child: Column(
@@ -113,11 +125,9 @@ class _CalendarScreenState extends ConsumerState<CalendarScreen> with WidgetsBin
                                 'Cycle Rhythm',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: GoogleFonts.cormorantGaramond(
-                                  fontSize: 28,
-                                  fontWeight: FontWeight.w700,
-                                  color: colors.onSurface,
-                                  letterSpacing: -0.3,
+                                style: LunaTypography.displaySerif(
+                                  colors.onSurface,
+                                  fontSize: compact ? 25 : 28,
                                 ),
                               ),
                               const SizedBox(height: 1),
@@ -129,9 +139,9 @@ class _CalendarScreenState extends ConsumerState<CalendarScreen> with WidgetsBin
                                     : 'Cycle Blueprint · Tap date to log',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: GoogleFonts.dmSans(
+                                style: LunaTypography.label(
+                                  colors.onSurface.withValues(alpha: 0.54),
                                   fontSize: 11.5,
-                                  color: colors.onSurface.withValues(alpha: 0.4),
                                   fontWeight: FontWeight.w500,
                                 ),
                               ),
@@ -150,7 +160,7 @@ class _CalendarScreenState extends ConsumerState<CalendarScreen> with WidgetsBin
                               });
                             },
                             child: Container(
-                              margin: const EdgeInsets.only(right: 8),
+                              margin: const EdgeInsets.only(right: 6),
                               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                               decoration: BoxDecoration(
                                 color: colors.primary.withValues(alpha: 0.18),
@@ -164,10 +174,10 @@ class _CalendarScreenState extends ConsumerState<CalendarScreen> with WidgetsBin
                                   const SizedBox(width: 4),
                                   Text(
                                     'Today',
-                                    style: GoogleFonts.dmSans(
+                                    style: LunaTypography.label(
+                                      colors.accent,
                                       fontSize: 11,
                                       fontWeight: FontWeight.w700,
-                                      color: colors.accent,
                                     ),
                                   ),
                                 ],
@@ -189,19 +199,19 @@ class _CalendarScreenState extends ConsumerState<CalendarScreen> with WidgetsBin
 
                   // ── Month Navigator Glass Capsule ─────────────────────────────
                   Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 20),
+                    padding: EdgeInsets.symmetric(horizontal: gutter),
                     child: Container(
                       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
                       decoration: BoxDecoration(
                         color: colors.surface.withValues(alpha: 0.55),
                         borderRadius: BorderRadius.circular(20),
-                        border: Border.all(color: colors.onSurface.withValues(alpha: 0.06)),
+                        border: Border.all(color: colors.onSurface.withValues(alpha: 0.08)),
                       ),
                       child: Row(
                         children: [
                           IconButton(
                             icon: Icon(Icons.chevron_left_rounded,
-                                color: colors.onSurface.withValues(alpha: 0.65), size: 22),
+                                color: colors.onSurface.withValues(alpha: 0.7), size: 22),
                             onPressed: () => setState(() => _focusedMonth =
                                 DateTime(_focusedMonth.year, _focusedMonth.month - 1)),
                             visualDensity: VisualDensity.compact,
@@ -209,14 +219,16 @@ class _CalendarScreenState extends ConsumerState<CalendarScreen> with WidgetsBin
                           Expanded(
                             child: Center(
                               child: AnimatedSwitcher(
-                                duration: const Duration(milliseconds: 220),
+                                duration: LunaMotion.duration(
+                                  context,
+                                  LunaMotion.standard,
+                                ),
                                 child: Text(
                                   DateFormat('MMMM yyyy').format(_focusedMonth),
                                   key: ValueKey(_focusedMonth),
-                                  style: GoogleFonts.cormorantGaramond(
+                                  style: LunaTypography.cardTitle(
+                                    colors.onSurface,
                                     fontSize: 20,
-                                    fontWeight: FontWeight.w700,
-                                    color: colors.onSurface,
                                   ),
                                 ),
                               ),
@@ -224,7 +236,7 @@ class _CalendarScreenState extends ConsumerState<CalendarScreen> with WidgetsBin
                           ),
                           IconButton(
                             icon: Icon(Icons.chevron_right_rounded,
-                                color: colors.onSurface.withValues(alpha: 0.65), size: 22),
+                                color: colors.onSurface.withValues(alpha: 0.7), size: 22),
                             onPressed: () => setState(() => _focusedMonth =
                                 DateTime(_focusedMonth.year, _focusedMonth.month + 1)),
                             visualDensity: VisualDensity.compact,
@@ -238,23 +250,21 @@ class _CalendarScreenState extends ConsumerState<CalendarScreen> with WidgetsBin
 
                   // ── Weekday Headers ───────────────────────────────────────────
                   Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 18),
+                    padding: EdgeInsets.symmetric(horizontal: compact ? 10 : 14),
                     child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceAround,
                       children: ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'].map((d) {
                         final isWeekend = d == 'SUN' || d == 'SAT';
-                        return SizedBox(
-                          width: 38,
+                        return Expanded(
                           child: Center(
                             child: Text(
                               d,
-                              style: GoogleFonts.dmSans(
-                                fontSize: 9.5,
-                                fontWeight: FontWeight.w700,
-                                color: isWeekend
-                                    ? colors.primary.withValues(alpha: 0.5)
-                                    : colors.onSurface.withValues(alpha: 0.3),
-                                letterSpacing: 0.8,
+                              maxLines: 1,
+                              style: LunaTypography.eyebrow(
+                                isWeekend
+                                    ? colors.primary.withValues(alpha: 0.65)
+                                    : colors.onSurface.withValues(alpha: 0.36),
+                                fontSize: compact ? 9 : 10,
+                                letterSpacing: 0.7,
                               ),
                             ),
                           ),
@@ -268,7 +278,7 @@ class _CalendarScreenState extends ConsumerState<CalendarScreen> with WidgetsBin
                   // ── Calendar Grid ─────────────────────────────────────────────
                   if (profile != null)
                     Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      padding: EdgeInsets.symmetric(horizontal: compact ? 10 : 14),
                       child: _CalendarGrid(
                         focusedMonth: _focusedMonth,
                         selectedDay: _selectedDay,
@@ -287,7 +297,7 @@ class _CalendarScreenState extends ConsumerState<CalendarScreen> with WidgetsBin
 
                   // ── Selected Day Interactive Detail Card ──────────────────────
                   Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 18),
+                    padding: EdgeInsets.symmetric(horizontal: gutter),
                     child: profile != null
                         ? _SelectedDayCard(
                             selectedDay: _selectedDay,
@@ -299,13 +309,34 @@ class _CalendarScreenState extends ConsumerState<CalendarScreen> with WidgetsBin
                           )
                         : const SizedBox(),
                   ),
-
-                  // Bottom padding to clear floating nav bar
-                  SizedBox(height: 120 + MediaQuery.paddingOf(context).bottom),
                 ],
               ),
             ),
           ),
+
+          if (topInset > 0)
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              height: topInset + 22,
+              child: IgnorePointer(
+                child: Container(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      stops: const [0.0, 0.72, 1.0],
+                      colors: [
+                        colors.background,
+                        colors.background.withValues(alpha: 0.92),
+                        colors.background.withValues(alpha: 0),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
 
           // Floating bottom nav
           const Positioned(
@@ -543,150 +574,159 @@ class _CalendarGrid extends StatelessWidget {
     final daysInMonth = DateTime(focusedMonth.year, focusedMonth.month + 1, 0).day;
     final startWeekday = firstDay.weekday % 7; // Sun=0
     final today = DateTime.now();
-
-    final cells = <Widget>[];
-
-    // Leading empty padding
-    for (int i = 0; i < startWeekday; i++) {
-      cells.add(const SizedBox());
-    }
-
     final hasAnchor = profile.lastPeriodStart != null || periodHistory.isNotEmpty;
+    final textScale = MediaQuery.textScalerOf(context).scale(13) / 13.0;
 
-    for (int day = 1; day <= daysInMonth; day++) {
-      final date = DateTime(focusedMonth.year, focusedMonth.month, day);
-      final isToday = date.year == today.year && date.month == today.month && date.day == today.day;
-      final isSelected =
-          date.year == selectedDay.year && date.month == selectedDay.month && date.day == selectedDay.day;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final cellWidth = constraints.maxWidth / 7.0;
+        final circleSize = (cellWidth * 0.68).clamp(26.0, 34.0);
+        final minCellHeight = (circleSize + 12.0 * textScale.clamp(1.0, 1.5)).clamp(38.0, 56.0);
+        final cellHeight = minCellHeight > cellWidth ? minCellHeight : cellWidth * 0.96;
+        final aspectRatio = cellWidth / cellHeight;
 
-      final isConfirmedStart = hasAnchor && CycleEngine.isConfirmedPeriodStart(date, periodHistory);
-      final phase = hasAnchor
-          ? CycleEngine.phaseForDate(
-              date,
-              profile,
-              periodHistory: periodHistory,
-              isCycleLengthUnknown: isCycleLengthUnknown,
-            )
-          : null;
-      final phaseColor = phase != null ? _phaseColor(phase) : colors.accent.withValues(alpha: 0.3);
-      final dayLog = logEntries.where((e) =>
-          e.date.year == date.year && e.date.month == date.month && e.date.day == date.day).firstOrNull;
-      final hasActiveFlow = dayLog != null &&
-          ((dayLog.flow != null && dayLog.flow != FlowLevel.spotting) || dayLog.periodStarted);
-      final isMenstrual = hasAnchor && (phase == CyclePhase.menstrual || isConfirmedStart || hasActiveFlow);
-      final isOvulation = hasAnchor && phase == CyclePhase.ovulatory && !isConfirmedStart && !hasActiveFlow;
+        final cells = <Widget>[];
+        for (int i = 0; i < startWeekday; i++) {
+          cells.add(const SizedBox());
+        }
 
-      // Check if user logged biomarker observations on this date
-      final hasLog = dayLog != null && dayLog.hasBiomarkerData;
+        for (int day = 1; day <= daysInMonth; day++) {
+          final date = DateTime(focusedMonth.year, focusedMonth.month, day);
+          final isToday = date.year == today.year && date.month == today.month && date.day == today.day;
+          final isSelected =
+              date.year == selectedDay.year && date.month == selectedDay.month && date.day == selectedDay.day;
 
-      cells.add(
-        GestureDetector(
-          onTap: () => onDayTap(date),
-          behavior: HitTestBehavior.opaque,
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              // Day number circle with optional luxury period band highlight
-              AnimatedContainer(
-                duration: const Duration(milliseconds: 180),
-                width: 34,
-                height: 34,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: isSelected
-                      ? colors.primary
-                      : isConfirmedStart
-                          ? const Color(0xFFD94F6E)
-                          : isMenstrual
-                              ? const Color(0xFFD94F6E).withValues(alpha: 0.18)
-                              : isToday
-                                  ? colors.primary.withValues(alpha: 0.14)
-                                  : Colors.transparent,
-                  border: isSelected
-                      ? null
-                      : isToday
-                          ? Border.all(color: colors.accent, width: 1.5)
-                          : isOvulation
-                              ? Border.all(
-                                  color: const Color(0xFFF2B43A).withValues(alpha: 0.4),
-                                  width: 1.2,
-                                )
-                              : null,
-                  boxShadow: isSelected
-                      ? [
-                          BoxShadow(
-                            color: colors.primary.withValues(alpha: 0.4),
-                            blurRadius: 8,
-                            offset: const Offset(0, 2),
-                          ),
-                        ]
-                      : isConfirmedStart
+          final isConfirmedStart = hasAnchor && CycleEngine.isConfirmedPeriodStart(date, periodHistory);
+          final phase = hasAnchor
+              ? CycleEngine.phaseForDate(
+                  date,
+                  profile,
+                  periodHistory: periodHistory,
+                  isCycleLengthUnknown: isCycleLengthUnknown,
+                )
+              : null;
+          final phaseColor = phase != null ? _phaseColor(phase) : colors.accent.withValues(alpha: 0.3);
+          final dayLog = logEntries.where((e) =>
+              e.date.year == date.year && e.date.month == date.month && e.date.day == date.day).firstOrNull;
+          final hasActiveFlow = dayLog != null &&
+              ((dayLog.flow != null && dayLog.flow != FlowLevel.spotting) || dayLog.periodStarted);
+          final isMenstrual = hasAnchor && (phase == CyclePhase.menstrual || isConfirmedStart || hasActiveFlow);
+          final isOvulation = hasAnchor && phase == CyclePhase.ovulatory && !isConfirmedStart && !hasActiveFlow;
+          final hasLog = dayLog != null && dayLog.hasBiomarkerData;
+
+          cells.add(
+            GestureDetector(
+              onTap: () => onDayTap(date),
+              behavior: HitTestBehavior.opaque,
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  AnimatedContainer(
+                    duration: const Duration(milliseconds: 180),
+                    width: circleSize,
+                    height: circleSize,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: isSelected
+                          ? colors.primary
+                          : isConfirmedStart
+                              ? const Color(0xFFD94F6E)
+                              : isMenstrual
+                                  ? const Color(0xFFD94F6E).withValues(alpha: 0.18)
+                                  : isToday
+                                      ? colors.primary.withValues(alpha: 0.14)
+                                      : Colors.transparent,
+                      border: isSelected
+                          ? null
+                          : isToday
+                              ? Border.all(color: colors.accent, width: 1.5)
+                              : isOvulation
+                                  ? Border.all(
+                                      color: const Color(0xFFF2B43A).withValues(alpha: 0.4),
+                                      width: 1.2,
+                                    )
+                                  : null,
+                      boxShadow: isSelected
                           ? [
                               BoxShadow(
-                                color: const Color(0xFFD94F6E).withValues(alpha: 0.35),
-                                blurRadius: 6,
+                                color: colors.primary.withValues(alpha: 0.4),
+                                blurRadius: 8,
                                 offset: const Offset(0, 2),
                               ),
                             ]
-                          : null,
-                ),
-                child: Center(
-                  child: Text(
-                    '$day',
-                    style: GoogleFonts.dmSans(
-                      fontSize: 13,
-                      fontWeight: isSelected || isToday || isConfirmedStart ? FontWeight.w700 : FontWeight.w500,
-                      color: isSelected || isConfirmedStart
-                          ? Colors.white
-                          : isMenstrual
-                              ? const Color(0xFFFF8FA3)
-                              : colors.onSurface.withValues(alpha: isToday ? 1.0 : 0.8),
+                          : isConfirmedStart
+                              ? [
+                                  BoxShadow(
+                                    color: const Color(0xFFD94F6E).withValues(alpha: 0.35),
+                                    blurRadius: 6,
+                                    offset: const Offset(0, 2),
+                                  ),
+                                ]
+                              : null,
+                    ),
+                    child: Center(
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          '$day',
+                          style: LunaTypography.label(
+                            isSelected || isConfirmedStart
+                                ? Colors.white
+                                : isMenstrual
+                                    ? const Color(0xFFFF8FA3)
+                                    : colors.onSurface.withValues(alpha: isToday ? 1.0 : 0.8),
+                            fontSize: circleSize < 30 ? 12 : 13,
+                            fontWeight: isSelected || isToday || isConfirmedStart
+                                ? FontWeight.w700
+                                : FontWeight.w500,
+                          ),
+                        ),
+                      ),
                     ),
                   ),
-                ),
-              ),
-              const SizedBox(height: 3),
-
-              // Bottom status dot (Phase dot or Log indicator)
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  if (hasAnchor && phase != null)
-                    Container(
-                      width: 4.5,
-                      height: 4.5,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: isConfirmedStart
-                            ? const Color(0xFFD94F6E)
-                            : phaseColor.withValues(alpha: 0.85),
-                      ),
-                    ),
-                  if (hasLog) ...[
-                    const SizedBox(width: 3),
-                    Container(
-                      width: 4.5,
-                      height: 4.5,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: colors.accent,
-                      ),
-                    ),
-                  ],
+                  const SizedBox(height: 3),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      if (hasAnchor && phase != null)
+                        Container(
+                          width: 4.5,
+                          height: 4.5,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: isConfirmedStart
+                                ? const Color(0xFFD94F6E)
+                                : phaseColor.withValues(alpha: 0.85),
+                          ),
+                        ),
+                      if (hasLog) ...[
+                        const SizedBox(width: 3),
+                        Container(
+                          width: 4.5,
+                          height: 4.5,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: colors.accent,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
                 ],
               ),
-            ],
-          ),
-        ),
-      );
-    }
+            ),
+          );
+        }
 
-    return GridView.count(
-      crossAxisCount: 7,
-      shrinkWrap: true,
-      physics: const NeverScrollableScrollPhysics(),
-      childAspectRatio: 1.05,
-      children: cells,
+        return GridView.count(
+          crossAxisCount: 7,
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          childAspectRatio: aspectRatio,
+          children: cells,
+        );
+      },
     );
   }
 }
@@ -795,7 +835,13 @@ class _SelectedDayCard extends ConsumerWidget {
         hasActiveFlow ||
         isRecordedEndDate;
     final hasCheckIn = entry != null && entry.hasBiomarkerData;
-    final canStartNewPeriodToday = !isConfirmedStart;
+    final inOpenActiveBleed = !isFuture &&
+        !isConfirmedStart &&
+        daysDiff != null &&
+        daysDiff >= 1 &&
+        daysDiff < periodLen &&
+        recordedEndDate == null;
+    final canStartNewPeriodToday = !isConfirmedStart && !inOpenActiveBleed;
     final canMarkPastStart = !isConfirmedStart;
     final isExtendedCycleDay = !isFuture &&
         !isCycleLengthUnknown &&
@@ -910,203 +956,337 @@ class _SelectedDayCard extends ConsumerWidget {
 
           const SizedBox(height: 12),
 
-          // ── Confirmed Period Start Anchor Badge ─────────────────────────
+          // ── Consolidated Cycle Status / Period Start & End Controls ──────
+          if (isConfirmedStart || isRecordedEndDate || isInPeriodDays) ...[
+            Divider(height: 1, color: colors.onSurface.withValues(alpha: 0.08)),
+            const SizedBox(height: 12),
+          ],
           if (isConfirmedStart) ...[
             Container(
               width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+              padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
               decoration: BoxDecoration(
-                color: const Color(0xFFD94F6E).withValues(alpha: 0.14),
+                color: const Color(0xFFD94F6E).withValues(alpha: 0.09),
                 borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: const Color(0xFFD94F6E).withValues(alpha: 0.3)),
-              ),
-              child: Row(
-                children: [
-                  const Text('🩸', style: TextStyle(fontSize: 13)),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      'Period start date',
-                      style: GoogleFonts.dmSans(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: colors.onSurface,
-                      ),
-                    ),
+                border: Border(
+                  left: BorderSide(
+                    color: const Color(0xFFD94F6E).withValues(alpha: 0.78),
+                    width: 3,
                   ),
-                  InkWell(
-                    onTap: () => _showRemovePeriodDialog(context, colors, ref, selectedDay, periodHistory),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-                      child: Text(
-                        'Remove',
-                        style: GoogleFonts.dmSans(
-                          fontSize: 11,
-                          color: const Color(0xFFD94F6E),
-                          fontWeight: FontWeight.w600,
-                          decoration: TextDecoration.underline,
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 10),
-          ],
-          if (isRecordedEndDate && !isFuture) ...[
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8.5),
-              decoration: BoxDecoration(
-                color: const Color(0xFF4CAF87).withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: const Color(0xFF4CAF87).withValues(alpha: 0.28)),
-              ),
-              child: Row(
-                children: [
-                  const Icon(Icons.check_circle_outline_rounded, size: 14, color: Color(0xFF4CAF87)),
-                  const SizedBox(width: 7),
-                  Expanded(
-                    child: Text(
-                      daysDiff != null
-                          ? 'Bleeding ended here · Day ${daysDiff + 1}'
-                          : 'Bleeding ended on this day',
-                      style: GoogleFonts.dmSans(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w600,
-                        color: colors.onSurface.withValues(alpha: 0.9),
-                      ),
-                    ),
-                  ),
-                  InkWell(
-                    onTap: () => _showClearPeriodEndedDialog(context, colors, ref, selectedDay),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-                      child: Text(
-                        'Change',
-                        style: GoogleFonts.dmSans(
-                          fontSize: 11,
-                          color: colors.accent,
-                          fontWeight: FontWeight.w600,
-                          decoration: TextDecoration.underline,
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 10),
-          ] else if (isInPeriodDays && !isFuture) ...[
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-              decoration: BoxDecoration(
-                color: const Color(0xFFD94F6E).withValues(alpha: 0.08),
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: const Color(0xFFD94F6E).withValues(alpha: 0.18)),
-              ),
-              child: Row(
-                children: [
-                  const Text('🩸', style: TextStyle(fontSize: 12)),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: Text(
-                      daysDiff != null
-                          ? (daysDiff >= periodLen
-                              ? 'Extended bleed · Day ${daysDiff + 1}'
-                              : '${isConfirmedStart || entry?.flow != null ? 'Menstrual bleed' : 'Estimated bleed'} · Day ${daysDiff + 1}')
-                          : 'Menstrual flow recorded',
-                      style: GoogleFonts.dmSans(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w600,
-                        color: colors.onSurface.withValues(alpha: 0.8),
-                      ),
-                    ),
-                  ),
-                  if (daysDiff != null && daysDiff >= 0) ...[
-                    InkWell(
-                      onTap: () => _showPeriodEndedDialog(context, colors, ref, selectedDay, daysDiff + 1),
-                      borderRadius: BorderRadius.circular(8),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(Icons.check_rounded, size: 12, color: colors.onSurface.withValues(alpha: 0.65)),
-                            const SizedBox(width: 3),
-                            Text(
-                              'Ended on this day',
-                              style: GoogleFonts.dmSans(
-                                fontSize: 10.5,
-                                color: colors.onSurface.withValues(alpha: 0.75),
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-            const SizedBox(height: 10),
-          ],
-
-          // ── Logged State Summary (Personal Biomarker Memory) ────────────
-          if (hasCheckIn) ...[
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: colors.onSurface.withValues(alpha: 0.04),
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(color: colors.onSurface.withValues(alpha: 0.08)),
+                ),
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Row(
                     children: [
-                      Text(entry.mood?.emoji ?? '📝', style: const TextStyle(fontSize: 16)),
-                      const SizedBox(width: 6),
-                      Text(
-                        entry.mood?.label ?? 'Check-in recorded',
-                        style: GoogleFonts.dmSans(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w700,
-                          color: colors.onSurface,
+                      const Icon(Icons.water_drop_rounded, size: 14, color: Color(0xFFD94F6E)),
+                      const SizedBox(width: 7),
+                      Expanded(
+                        child: Text(
+                          isRecordedEndDate && !isFuture
+                              ? 'Period start · 1-day period'
+                              : 'Period start date',
+                          style: LunaTypography.label(
+                            colors.onSurface,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                          ),
                         ),
                       ),
-                      const Spacer(),
                       GestureDetector(
-                        onTap: () => context.push('/log', extra: selectedDay),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                          decoration: BoxDecoration(
-                            color: colors.primary.withValues(alpha: 0.18),
-                            borderRadius: BorderRadius.circular(10),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(Icons.edit_rounded, size: 10, color: colors.accent),
-                              const SizedBox(width: 3),
-                              Text(
-                                'Edit',
-                                style: GoogleFonts.dmSans(
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w700,
-                                  color: colors.accent,
-                                ),
-                              ),
-                            ],
+                        onTap: () => _showRemovePeriodDialog(context, colors, ref, selectedDay, periodHistory),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                          child: Text(
+                            'Remove',
+                            style: LunaTypography.label(
+                              const Color(0xFFFF8FA3).withValues(alpha: 0.85),
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                            ),
                           ),
                         ),
                       ),
                     ],
                   ),
+                  if (!isFuture) ...[
+                    const SizedBox(height: 9),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        if (isRecordedEndDate)
+                          _CalendarActionPill(
+                            icon: Icons.edit_outlined,
+                            label: 'Change',
+                            borderColor: const Color(0xFF4CAF87).withValues(alpha: 0.45),
+                            bgColor: const Color(0xFF4CAF87).withValues(alpha: 0.12),
+                            fgColor: const Color(0xFF4CAF87),
+                            onTap: () => _showClearPeriodEndedDialog(context, colors, ref, selectedDay),
+                          )
+                        else
+                          _CalendarActionPill(
+                            icon: Icons.stop_circle_outlined,
+                            label: 'Ended on this day',
+                            borderColor: colors.accent.withValues(alpha: 0.42),
+                            bgColor: colors.primary.withValues(alpha: 0.14),
+                            fgColor: colors.accent,
+                            onTap: () => _showPeriodEndedDialog(context, colors, ref, selectedDay, 1),
+                          ),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+          ] else if (isRecordedEndDate && !isFuture) ...[
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+              decoration: BoxDecoration(
+                color: const Color(0xFF4CAF87).withValues(alpha: 0.09),
+                borderRadius: BorderRadius.circular(14),
+                border: Border(
+                  left: BorderSide(
+                    color: const Color(0xFF4CAF87).withValues(alpha: 0.78),
+                    width: 3,
+                  ),
+                ),
+              ),
+              child: SizedBox(
+                width: double.infinity,
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(Icons.check_circle_outline_rounded, size: 15, color: Color(0xFF4CAF87)),
+                        const SizedBox(width: 7),
+                        Flexible(
+                          child: Text(
+                            daysDiff != null
+                                ? 'Bleeding ended here · Day ${daysDiff + 1}'
+                                : 'Bleeding ended on this day',
+                            style: LunaTypography.label(
+                              colors.onSurface.withValues(alpha: 0.92),
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    _CalendarActionPill(
+                      icon: Icons.edit_outlined,
+                      label: 'Change',
+                      borderColor: colors.accent.withValues(alpha: 0.38),
+                      bgColor: colors.primary.withValues(alpha: 0.1),
+                      fgColor: colors.accent,
+                      onTap: () => _showClearPeriodEndedDialog(context, colors, ref, selectedDay),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+          ] else if (isInPeriodDays && !isFuture) ...[
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+              decoration: BoxDecoration(
+                color: const Color(0xFFD94F6E).withValues(alpha: 0.07),
+                borderRadius: BorderRadius.circular(14),
+                border: Border(
+                  left: BorderSide(
+                    color: const Color(0xFFD94F6E).withValues(alpha: 0.55),
+                    width: 3,
+                  ),
+                ),
+              ),
+              child: SizedBox(
+                width: double.infinity,
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(Icons.water_drop_rounded, size: 13, color: Color(0xFFD94F6E)),
+                        const SizedBox(width: 7),
+                        Flexible(
+                          child: Text(
+                            daysDiff != null
+                                ? (daysDiff >= periodLen
+                                    ? 'Extended bleed · Day ${daysDiff + 1}'
+                                    : '${isConfirmedStart || entry?.flow != null ? 'Menstrual bleed' : 'Estimated bleed'} · Day ${daysDiff + 1}')
+                                : 'Menstrual flow recorded',
+                            style: LunaTypography.label(
+                              colors.onSurface.withValues(alpha: 0.86),
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (daysDiff != null && daysDiff >= 0)
+                      _CalendarActionPill(
+                        icon: Icons.stop_circle_outlined,
+                        label: 'Ended on this day',
+                        borderColor: colors.accent.withValues(alpha: 0.42),
+                        bgColor: colors.primary.withValues(alpha: 0.14),
+                        fgColor: colors.accent,
+                        onTap: () => _showPeriodEndedDialog(context, colors, ref, selectedDay, daysDiff + 1),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+          ],
+
+          // ── Logged State Summary (Integrated Editorial Row, not double-boxed) ──
+          if (hasCheckIn) ...[
+            if (!isConfirmedStart && !isRecordedEndDate && !isInPeriodDays) ...[
+              Divider(height: 1, color: colors.onSurface.withValues(alpha: 0.08)),
+              const SizedBox(height: 12),
+            ],
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    Container(
+                      width: 32,
+                      height: 32,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: colors.primary.withValues(alpha: 0.14),
+                        border: Border.all(
+                          color: colors.primary.withValues(alpha: 0.24),
+                          width: 0.9,
+                        ),
+                      ),
+                      child: Center(
+                        child: entry.mood != null
+                            ? Text(
+                                entry.mood!.emoji,
+                                style: const TextStyle(fontSize: 16),
+                              )
+                            : Icon(
+                                entry.symptoms.isNotEmpty
+                                    ? Icons.spa_outlined
+                                    : Icons.checklist_rounded,
+                                size: 16,
+                                color: colors.accent,
+                              ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            entry.mood != null
+                                ? 'MOOD LOGGED'
+                                : (entry.symptoms.isNotEmpty
+                                    ? 'SYMPTOMS LOGGED'
+                                    : 'DAILY OBSERVATIONS'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: LunaTypography.eyebrow(
+                              colors.accent.withValues(alpha: 0.85),
+                              fontSize: 9.5,
+                              letterSpacing: 0.85,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            entry.mood?.label ??
+                                (entry.symptoms.isNotEmpty &&
+                                        entry.flow == null &&
+                                        (entry.cramps == null ||
+                                            entry.cramps == CrampLevel.none) &&
+                                        entry.energyLevel == null &&
+                                        entry.sleepQuality == null &&
+                                        (entry.notes?.trim().isEmpty ?? true)
+                                    ? '${entry.symptoms.length} ${entry.symptoms.length == 1 ? 'symptom' : 'symptoms'} noted'
+                                    : 'Check-in recorded'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: LunaTypography.label(
+                              colors.onSurface,
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w700,
+                            ).copyWith(fontFeatures: LunaTypography.liningDigits),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Semantics(
+                      button: true,
+                      label: 'Edit check-in',
+                      child: Material(
+                        color: colors.primary.withValues(alpha: 0.15),
+                        borderRadius: BorderRadius.circular(14),
+                        child: InkWell(
+                          onTap: () => context.push('/log', extra: selectedDay),
+                          borderRadius: BorderRadius.circular(14),
+                          child: Container(
+                            constraints: const BoxConstraints(minHeight: 32),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 11,
+                              vertical: 5,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(
+                                color: colors.accent.withValues(alpha: 0.25),
+                                width: 0.8,
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.edit_outlined,
+                                  size: 13,
+                                  color: colors.accent,
+                                ),
+                                const SizedBox(width: 5),
+                                Text(
+                                  'Edit',
+                                  style: LunaTypography.label(
+                                    colors.accent,
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                if (entry.flow != null ||
+                    (entry.cramps != null && entry.cramps != CrampLevel.none) ||
+                    entry.energyLevel != null ||
+                    entry.sleepQuality != null ||
+                    entry.symptoms.isNotEmpty) ...[
                   const SizedBox(height: 8),
                   Wrap(
                     spacing: 6,
@@ -1115,7 +1295,7 @@ class _SelectedDayCard extends ConsumerWidget {
                       if (entry.flow != null)
                         _buildBiomarkerBadge(
                           '🩸 ${entry.flow!.name[0].toUpperCase()}${entry.flow!.name.substring(1)} flow',
-                          colors.primary.withValues(alpha: 0.18),
+                          colors.primary.withValues(alpha: 0.16),
                           colors.accent,
                         ),
                       if (entry.cramps != null && entry.cramps != CrampLevel.none)
@@ -1144,22 +1324,24 @@ class _SelectedDayCard extends ConsumerWidget {
                         ),
                     ],
                   ),
-                  if (entry.notes != null && entry.notes!.trim().isNotEmpty) ...[
-                    const SizedBox(height: 6),
-                    Text(
-                      '"${entry.notes!.trim()}"',
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: GoogleFonts.dmSans(
-                        fontSize: 11,
-                        fontStyle: FontStyle.italic,
-                        color: colors.onSurface.withValues(alpha: 0.55),
-                      ),
-                    ),
-                  ],
                 ],
-              ),
+                if (entry.notes != null && entry.notes!.trim().isNotEmpty) ...[
+                  const SizedBox(height: 7),
+                  Text(
+                    '"${entry.notes!.trim()}"',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: LunaTypography.body(
+                      colors.onSurface.withValues(alpha: 0.58),
+                      fontSize: 12,
+                      height: 1.38,
+                    ).copyWith(fontStyle: FontStyle.italic),
+                  ),
+                ],
+              ],
             ),
+            const SizedBox(height: 12),
+            Divider(height: 1, color: colors.onSurface.withValues(alpha: 0.08)),
             const SizedBox(height: 12),
           ],
 
@@ -1397,7 +1579,7 @@ class _SelectedDayCard extends ConsumerWidget {
                     child: Row(
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
-                        const Icon(Icons.edit_calendar_rounded, size: 14, color: Colors.white),
+                        const Icon(Icons.edit_note_rounded, size: 16, color: Colors.white),
                         const SizedBox(width: 6),
                         Flexible(
                           child: Text(
@@ -1533,7 +1715,7 @@ class _SelectedDayCard extends ConsumerWidget {
                           child: Row(
                             mainAxisAlignment: MainAxisAlignment.center,
                             children: [
-                              Icon(Icons.edit_calendar_rounded, size: 13, color: colors.accent),
+                              Icon(Icons.edit_note_rounded, size: 15, color: colors.accent),
                               const SizedBox(width: 5),
                               Flexible(
                                 child: Text(
@@ -1723,45 +1905,25 @@ class _SelectedDayCard extends ConsumerWidget {
 
     if (conflict.overlappingPeriod != null) {
       final overlap = conflict.overlappingPeriod!;
-      final confirmOverlap = await showDialog<String>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          backgroundColor: colors.surface,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-          title: Text(
-            'Overlaps recorded period',
-            style: GoogleFonts.cormorantGaramond(
-              fontSize: 22,
-              fontWeight: FontWeight.w700,
-              color: colors.onSurface,
-            ),
-          ),
-          content: Text(
+      final confirmOverlap = await showLunaChoiceDialog<String>(
+        context,
+        colors: colors,
+        title: 'Overlaps recorded period',
+        message:
             '${DateFormat('MMMM d').format(targetDay)} falls inside your recorded period (${DateFormat('MMM d').format(overlap.startDate)}–${DateFormat('MMM d').format(overlap.endDate!)}). Log ongoing flow instead, or end that bleed the day before?',
-            style: GoogleFonts.dmSans(
-              fontSize: 13,
-              color: colors.onSurface.withValues(alpha: 0.72),
-              height: 1.45,
-            ),
+        actions: const [
+          LunaDialogAction(label: 'Cancel', value: null),
+          LunaDialogAction(
+            label: 'Log ongoing flow',
+            value: 'flow',
+            isSecondaryAccent: true,
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: Text('Cancel', style: TextStyle(color: colors.onSurface.withValues(alpha: 0.5))),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, 'flow'),
-              child: Text('Log ongoing flow', style: TextStyle(color: colors.accent)),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, 'split'),
-              child: Text(
-                'Start new cycle here',
-                style: TextStyle(color: colors.primary, fontWeight: FontWeight.w700),
-              ),
-            ),
-          ],
-        ),
+          LunaDialogAction(
+            label: 'Start new cycle here',
+            value: 'split',
+            isPrimary: true,
+          ),
+        ],
       );
       if (!context.mounted || confirmOverlap == null) return;
       if (confirmOverlap == 'flow') {
@@ -1786,45 +1948,25 @@ class _SelectedDayCard extends ConsumerWidget {
         conflict.nearbyEarlierPeriod == null) {
       final nextStart = conflict.nearbyLaterPeriod!;
       final gap = nextStart.startDate.calendarDaysDifference(targetDay.toCalendarDate());
-      final choice = await showDialog<String>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          backgroundColor: colors.surface,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-          title: Text(
-            'Move existing start or add new?',
-            style: GoogleFonts.cormorantGaramond(
-              fontSize: 22,
-              fontWeight: FontWeight.w700,
-              color: colors.onSurface,
-            ),
-          ),
-          content: Text(
+      final choice = await showLunaChoiceDialog<String>(
+        context,
+        colors: colors,
+        title: 'Move existing start or add new?',
+        message:
             'You already have a period starting ${DateFormat('MMMM d').format(nextStart.startDate)} ($gap days later). Did that cycle actually start on ${DateFormat('MMMM d').format(targetDay)} instead?',
-            style: GoogleFonts.dmSans(
-              fontSize: 13,
-              color: colors.onSurface.withValues(alpha: 0.72),
-              height: 1.45,
-            ),
+        actions: const [
+          LunaDialogAction(label: 'Cancel', value: null),
+          LunaDialogAction(
+            label: 'Separate start',
+            value: 'separate',
+            isSecondaryAccent: true,
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: Text('Cancel', style: TextStyle(color: colors.onSurface.withValues(alpha: 0.5))),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, 'separate'),
-              child: Text('Separate start', style: TextStyle(color: colors.accent)),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, 'move'),
-              child: Text(
-                'Move start here',
-                style: TextStyle(color: colors.primary, fontWeight: FontWeight.w700),
-              ),
-            ),
-          ],
-        ),
+          LunaDialogAction(
+            label: 'Move start here',
+            value: 'move',
+            isPrimary: true,
+          ),
+        ],
       );
       if (!context.mounted || choice == null) return;
       if (choice == 'move') {
@@ -1840,50 +1982,25 @@ class _SelectedDayCard extends ConsumerWidget {
         return;
       }
     } else if (daysDiff != null && daysDiff >= 1 && daysDiff < 14) {
-      final choice = await showDialog<String>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          backgroundColor: colors.surface,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(20),
-          ),
-          title: Text(
-            'New cycle or ongoing flow?',
-            style: GoogleFonts.cormorantGaramond(
-              fontSize: 22,
-              fontWeight: FontWeight.w700,
-              color: colors.onSurface,
-            ),
-          ),
-          content: Text(
+      final choice = await showLunaChoiceDialog<String>(
+        context,
+        colors: colors,
+        title: 'New cycle or ongoing flow?',
+        message:
             'You are on Day ${daysDiff + 1} of an active cycle. Did bleeding just continue, or did a new cycle start on this date?',
-            style: GoogleFonts.dmSans(
-              fontSize: 13,
-              color: colors.onSurface.withValues(alpha: 0.72),
-              height: 1.45,
-            ),
+        actions: const [
+          LunaDialogAction(label: 'Cancel', value: null),
+          LunaDialogAction(
+            label: 'Log ongoing flow',
+            value: 'flow',
+            isSecondaryAccent: true,
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: Text(
-                'Cancel',
-                style: TextStyle(color: colors.onSurface.withValues(alpha: 0.5)),
-              ),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, 'flow'),
-              child: Text('Log ongoing flow', style: TextStyle(color: colors.accent)),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, 'start'),
-              child: Text(
-                'New cycle start',
-                style: TextStyle(color: colors.primary, fontWeight: FontWeight.w700),
-              ),
-            ),
-          ],
-        ),
+          LunaDialogAction(
+            label: 'New cycle start',
+            value: 'start',
+            isPrimary: true,
+          ),
+        ],
       );
       if (!context.mounted || choice == null) return;
       if (choice == 'flow') {
@@ -1894,17 +2011,10 @@ class _SelectedDayCard extends ConsumerWidget {
                 .copyWith(flow: FlowLevel.medium);
         await ref.read(logEntriesProvider.notifier).addEntry(updated);
         if (context.mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(
-                'Bleeding flow recorded for Day ${daysDiff + 1} 🩸',
-                style: GoogleFonts.dmSans(color: Colors.white, fontWeight: FontWeight.w500),
-              ),
-              backgroundColor: const Color(0xFF2A1F3D),
-              behavior: SnackBarBehavior.floating,
-              duration: const Duration(seconds: 2),
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-            ),
+          showLunaSnackBar(
+            context,
+            colors: colors,
+            message: 'Bleeding flow recorded for Day ${daysDiff + 1}',
           );
         }
         return;
@@ -1915,19 +2025,12 @@ class _SelectedDayCard extends ConsumerWidget {
         .read(periodHistoryProvider.notifier)
         .addPeriodStart(targetDay, source: 'calendar');
     if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            isToday
-                ? 'Period start recorded for today 🩸'
-                : 'Period start recorded: ${DateFormat('MMMM d').format(targetDay)} 🩸',
-            style: GoogleFonts.dmSans(color: Colors.white, fontWeight: FontWeight.w500),
-          ),
-          backgroundColor: const Color(0xFF2A1F3D),
-          behavior: SnackBarBehavior.floating,
-          duration: const Duration(seconds: 2),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-        ),
+      showLunaSnackBar(
+        context,
+        colors: colors,
+        message: isToday
+            ? 'Period start recorded for today'
+            : 'Period start recorded: ${DateFormat('MMMM d').format(targetDay)}',
       );
     }
   }
@@ -1962,44 +2065,16 @@ class _SelectedDayCard extends ConsumerWidget {
         p.startDate.month == selectedDay.month &&
         p.startDate.day == selectedDay.day).firstOrNull;
     if (match != null) {
-      final confirm = await showDialog<bool>(
-        context: context,
-        builder: (dlgCtx) => AlertDialog(
-          backgroundColor: colors.surface,
-          title: Text(
-            'Remove period start?',
-            style: GoogleFonts.cormorantGaramond(
-              color: colors.onSurface,
-              fontWeight: FontWeight.w700,
-            ),
-          ),
-          content: Text(
+      final confirm = await showLunaChoiceDialog<bool>(
+        context,
+        colors: colors,
+        title: 'Remove period start?',
+        message:
             'Remove period start record for ${DateFormat('MMMM d').format(selectedDay)}? Your cycle calculations will update.',
-            style: GoogleFonts.dmSans(
-              color: colors.onSurface.withValues(alpha: 0.8),
-              fontSize: 13,
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dlgCtx, false),
-              child: Text(
-                'Cancel',
-                style: GoogleFonts.dmSans(color: colors.onSurface.withValues(alpha: 0.6)),
-              ),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(dlgCtx, true),
-              child: Text(
-                'Remove',
-                style: GoogleFonts.dmSans(
-                  color: const Color(0xFFD94F6E),
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ),
-          ],
-        ),
+        actions: const [
+          LunaDialogAction(label: 'Cancel', value: false),
+          LunaDialogAction(label: 'Remove', value: true, isDestructive: true),
+        ],
       );
       if (confirm == true) {
         await ref.read(periodHistoryProvider.notifier).removePeriodEntry(match.id);
@@ -2026,60 +2101,23 @@ class _SelectedDayCard extends ConsumerWidget {
           'Luna will record that your extended bleed concluded on Day $dayNumber, locking this duration for your records and transitioning your cycle.';
     }
 
-    final confirm = await showDialog<bool>(
-      context: context,
-      builder: (dlgCtx) => AlertDialog(
-        backgroundColor: colors.surface,
-        title: Text(
-          'Bleeding ended on Day $dayNumber',
-          style: GoogleFonts.cormorantGaramond(
-            color: colors.onSurface,
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-        content: Text(
-          bodyCopy,
-          style: GoogleFonts.dmSans(
-            color: colors.onSurface.withValues(alpha: 0.8),
-            fontSize: 13,
-            height: 1.4,
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dlgCtx, false),
-            child: Text(
-              'Cancel',
-              style: GoogleFonts.dmSans(color: colors.onSurface.withValues(alpha: 0.6)),
-            ),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(dlgCtx, true),
-            child: Text(
-              'Confirm End',
-              style: GoogleFonts.dmSans(
-                color: colors.accent,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-          ),
-        ],
-      ),
+    final confirm = await showLunaChoiceDialog<bool>(
+      context,
+      colors: colors,
+      title: 'Bleeding ended on Day $dayNumber',
+      message: bodyCopy,
+      actions: const [
+        LunaDialogAction(label: 'Cancel', value: false),
+        LunaDialogAction(label: 'Confirm End', value: true, isPrimary: true),
+      ],
     );
     if (confirm == true) {
       await ref.read(periodHistoryProvider.notifier).recordPeriodStop(selectedDay);
       if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              'Bleeding ended on Day $dayNumber recorded 🌸',
-              style: GoogleFonts.dmSans(color: Colors.white, fontWeight: FontWeight.w500),
-            ),
-            backgroundColor: const Color(0xFF2A1F3D),
-            behavior: SnackBarBehavior.floating,
-            duration: const Duration(seconds: 2),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-          ),
+        showLunaSnackBar(
+          context,
+          colors: colors,
+          message: 'Bleeding ended on Day $dayNumber recorded',
         );
       }
     }
@@ -2091,63 +2129,87 @@ class _SelectedDayCard extends ConsumerWidget {
     WidgetRef ref,
     DateTime selectedDay,
   ) async {
-    final confirm = await showDialog<bool>(
-      context: context,
-      builder: (dlgCtx) => AlertDialog(
-        backgroundColor: colors.surface,
-        title: Text(
-          'Remove Period End Date',
-          style: GoogleFonts.cormorantGaramond(
-            color: colors.onSurface,
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-        content: Text(
+    final confirm = await showLunaChoiceDialog<bool>(
+      context,
+      colors: colors,
+      title: 'Remove Period End Date',
+      message:
           'Remove this recorded end date? Luna will return to your baseline flow rhythm and you can log flow or choose a different end date anytime.',
-          style: GoogleFonts.dmSans(
-            color: colors.onSurface.withValues(alpha: 0.8),
-            fontSize: 13,
-            height: 1.4,
-          ),
+      actions: const [
+        LunaDialogAction(label: 'Cancel', value: false),
+        LunaDialogAction(
+          label: 'Remove End Date',
+          value: true,
+          isDestructive: true,
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dlgCtx, false),
-            child: Text(
-              'Cancel',
-              style: GoogleFonts.dmSans(color: colors.onSurface.withValues(alpha: 0.6)),
-            ),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(dlgCtx, true),
-            child: Text(
-              'Remove End Date',
-              style: GoogleFonts.dmSans(
-                color: const Color(0xFFD94F6E),
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-          ),
-        ],
-      ),
+      ],
     );
     if (confirm == true) {
       await ref.read(periodHistoryProvider.notifier).clearPeriodStop(selectedDay);
       if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              'Period end date removed. Rhythm restored to baseline 🌸',
-              style: GoogleFonts.dmSans(color: Colors.white, fontWeight: FontWeight.w500),
-            ),
-            backgroundColor: const Color(0xFF2A1F3D),
-            behavior: SnackBarBehavior.floating,
-            duration: const Duration(seconds: 2),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-          ),
+        showLunaSnackBar(
+          context,
+          colors: colors,
+          message: 'Period end date removed. Rhythm restored to baseline',
         );
       }
     }
+  }
+}
+
+class _CalendarActionPill extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final Color borderColor;
+  final Color bgColor;
+  final Color fgColor;
+  final VoidCallback onTap;
+
+  const _CalendarActionPill({
+    required this.icon,
+    required this.label,
+    required this.borderColor,
+    required this.bgColor,
+    required this.fgColor,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(10),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5.5),
+          decoration: BoxDecoration(
+            color: bgColor,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: borderColor, width: 1),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 13, color: fgColor),
+              const SizedBox(width: 5),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: LunaTypography.label(
+                    fgColor,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 }
 

@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
+import 'package:luna_app/core/constants/phase_constants.dart';
 import 'package:luna_app/core/models/log_entry.dart';
 import 'package:luna_app/core/models/luna_memory_entry.dart';
 import 'package:luna_app/core/models/period_entry.dart';
@@ -426,9 +427,11 @@ void main() {
             tester,
             () => find.text('Apply updates').evaluate().isNotEmpty,
           );
+          await tester.pump(const Duration(milliseconds: 350));
           await _drainShort(tester);
 
           await tester.ensureVisible(find.text('Apply updates'));
+          await tester.pump(const Duration(milliseconds: 120));
           await tester.tap(find.text('Apply updates'));
           await _pumpUntil(
             tester,
@@ -660,6 +663,51 @@ void main() {
           expect(chatSession.where((m) => m['isUser'] == true).length, 1);
 
           await _disposeTree(tester);
+        },
+      );
+
+      test(
+        'Live DeepSeek Nutrition (vegan/warm_soupy) & Science Q&A classification respect diet & privacy rules',
+        () async {
+          final today = DateTime.now().toCalendarDate();
+          await initSyntheticMultiMonthDb(
+            newestStart: today.addCalendarDays(-2),
+            newestEnd: null,
+          );
+
+          final rx = await DeepSeekService.getCycleNutritionAdvice(
+            userName: 'Kavya',
+            hasCycleAnchor: true,
+            phase: CyclePhase.menstrual,
+            dayOfCycle: 3,
+            cycleLength: 28,
+            dietType: 'vegan',
+            cravingVibe: 'warm_soupy',
+          );
+          expect(rx.isFallback, isFalse);
+          expect(rx.meals.length, greaterThanOrEqualTo(2));
+          expect(rx.mustAvoid, isEmpty);
+          final lowerMeals = rx.meals
+              .map((m) => '${m.name} ${m.ingredients.join(" ")}')
+              .join(' ')
+              .toLowerCase();
+          expect(lowerMeals.contains('bone broth'), isFalse);
+          expect(lowerMeals.contains('chicken'), isFalse);
+          expect(lowerMeals.contains('salmon'), isFalse);
+          expect(lowerMeals.contains('paneer'), isFalse);
+          expect(lowerMeals.contains('egg'), isFalse);
+
+          final general = await DeepSeekService.answerScienceQuestion(
+            'What causes period cramps?',
+          );
+          expect(general.answer.trim(), isNotEmpty);
+          expect(general.eligibleTile, isNotNull);
+
+          final personal = await DeepSeekService.answerScienceQuestion(
+            'Why were my cramps worse last night?',
+          );
+          expect(personal.answer.trim(), isNotEmpty);
+          expect(personal.eligibleTile, isNull);
         },
       );
     });

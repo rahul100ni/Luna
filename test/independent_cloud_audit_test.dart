@@ -12,6 +12,7 @@ import 'package:luna_app/core/models/log_entry.dart';
 import 'package:luna_app/core/models/luna_memory_entry.dart';
 import 'package:luna_app/core/models/period_entry.dart';
 import 'package:luna_app/core/models/user_profile.dart';
+import 'package:luna_app/core/services/admin_auth_service.dart';
 import 'package:luna_app/core/services/cloud_ground_truth_service.dart';
 import 'package:luna_app/core/services/cycle_engine.dart';
 import 'package:luna_app/core/services/storage_service.dart';
@@ -765,9 +766,9 @@ void main() {
               .toCalendarDate(),
           DateTime(2025, 11, 10),
         );
-        // Cloud's 2 newest chat messages MUST survive the 60-cap merge!
+        // Cloud's 2 newest chat messages + restored history survive under the 300-msg day-preserving cap!
         final finalChat = StorageService.getLastChatSession();
-        expect(finalChat.length, 60);
+        expect(finalChat.length, 62);
         expect(finalChat.last['text'], 'Newest A2');
       }, () => MockClient((req) async {
             final key = req.url.pathSegments.last.replaceAll('.json', '');
@@ -1046,6 +1047,72 @@ void main() {
 
       final mockClient = MockClient((req) async {
         final path = req.url.path;
+        if (path == '/versions' && req.method == 'GET') {
+          final list = <Map<String, dynamic>>[
+            for (final entry in versionsDb.entries)
+              if (entry.value is Map)
+                {
+                  ...(entry.value as Map<String, dynamic>),
+                  'id': entry.key,
+                },
+          ];
+          return http.Response(jsonEncode({'versions': list}), 200);
+        }
+        if (path == '/admin/status' && req.method == 'GET') {
+          return http.Response(
+            jsonEncode({'configured': true, 'passwordVersion': 1}),
+            200,
+          );
+        }
+        if (path == '/admin/login' && req.method == 'POST') {
+          final body = jsonDecode(req.body) as Map<String, dynamic>;
+          if (body['password'] == 'SecretPass123!') {
+            return http.Response(
+              jsonEncode({
+                'adminToken': 'central-session-token',
+                'expiresAt': DateTime.now()
+                    .toUtc()
+                    .add(const Duration(minutes: 15))
+                    .toIso8601String(),
+                'passwordVersion': 1,
+              }),
+              200,
+            );
+          }
+          return http.Response(jsonEncode({'error': 'Invalid password'}), 401);
+        }
+        if (path == '/admin/versions' && req.method == 'POST') {
+          final body = jsonDecode(req.body) as Map<String, dynamic>;
+          final requestedId = body['id']?.toString();
+          final id = (requestedId != null && requestedId.isNotEmpty)
+              ? requestedId
+              : 'v_${DateTime.now().millisecondsSinceEpoch}';
+          final record = {
+            ...body,
+            'id': id,
+            'description': body['notes'] ?? body['description'] ?? '',
+            'date': DateTime.now().toIso8601String(),
+          };
+          versionsDb[id] = record;
+          return http.Response(jsonEncode({'id': id, 'record': record}), 201);
+        }
+        if (path.startsWith('/admin/versions/') &&
+            (req.method == 'PATCH' || req.method == 'PUT')) {
+          final id = req.url.pathSegments.last;
+          final cur = Map<String, dynamic>.from(versionsDb[id] as Map);
+          final body = Map<String, dynamic>.from(jsonDecode(req.body) as Map);
+          cur.addAll(body);
+          if (body.containsKey('notes')) {
+            cur['description'] = body['notes'];
+          }
+          versionsDb[id] = cur;
+          return http.Response(jsonEncode({'id': id, 'record': cur}), 200);
+        }
+        if (path.startsWith('/admin/versions/') && req.method == 'DELETE') {
+          final id = req.url.pathSegments.last;
+          versionsDb.remove(id);
+          return http.Response(jsonEncode({'deleted': id}), 200);
+        }
         if (path.endsWith('/luna/versions.json') && req.method == 'GET') {
           return http.Response(jsonEncode(versionsDb), 200);
         }
@@ -1073,6 +1140,11 @@ void main() {
         return http.Response('not found', 404);
       });
 
+      AdminAuthService.resetForTest();
+      AdminAuthService.gatewayBaseUrlOverride = 'https://admin.example.test';
+      AdminAuthService.clientOverride = mockClient;
+      addTearDown(AdminAuthService.resetForTest);
+
       await http.runWithClient(() async {
         await tester.pumpWidget(
           MaterialApp(
@@ -1098,7 +1170,7 @@ void main() {
         expect(y12, lessThan(y128));
         expect(y128, lessThan(y124));
 
-        // 5-tap title to unlock Admin Mode
+        // 5-tap title to open central Admin Verification dialog and authenticate
         final title = find.text('Luna Updates');
         for (int i = 0; i < 5; i++) {
           await tester.tap(title);
@@ -1106,6 +1178,14 @@ void main() {
         }
         await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
         await tester.pump(const Duration(milliseconds: 200));
+        expect(find.text('Central Admin Access'), findsOneWidget);
+        await tester.enterText(
+          find.byKey(const ValueKey('central-admin-password-field')),
+          'SecretPass123!',
+        );
+        await tester.tap(find.text('Unlock Admin'));
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 60)));
+        await tester.pump(const Duration(milliseconds: 250));
         expect(find.text('ADMIN'), findsOneWidget);
 
         // Clear the 'Admin Mode Unlocked' SnackBar and center widgets in ListView before tapping
@@ -1125,7 +1205,7 @@ void main() {
         await tester.pump(const Duration(milliseconds: 100));
 
         await tester.scrollUntilVisible(
-          find.text('Publish Version to Firebase 🚀'),
+          find.text('Publish Version to Firebase'),
           200,
           scrollable: find.byType(Scrollable).first,
         );
@@ -1144,11 +1224,11 @@ void main() {
         await tester.enterText(
             find.widgetWithText(TextField, 'Direct APK download URL'), 'ftp://bad-url');
         await Scrollable.ensureVisible(
-          tester.element(find.text('Publish Version to Firebase 🚀')),
+          tester.element(find.text('Publish Version to Firebase')),
           alignment: 0.5,
         );
         await tester.pump();
-        await tester.tap(find.text('Publish Version to Firebase 🚀'));
+        await tester.tap(find.text('Publish Version to Firebase'));
         await tester.pump(const Duration(milliseconds: 300));
         expect(find.text('Download URL must be a valid http/https URL'), findsOneWidget);
         expect(versionsDb.keys.any((k) => k.startsWith('v_')), isFalse);
@@ -1165,11 +1245,11 @@ void main() {
             find.widgetWithText(TextField, 'Direct APK download URL'),
             'https://github.com/vakya/luna/releases/download/v1.3.0/Luna-arm64-v8a.apk');
         await Scrollable.ensureVisible(
-          tester.element(find.text('Publish Version to Firebase 🚀')),
+          tester.element(find.text('Publish Version to Firebase')),
           alignment: 0.5,
         );
         await tester.pump();
-        await tester.tap(find.text('Publish Version to Firebase 🚀'));
+        await tester.tap(find.text('Publish Version to Firebase'));
         await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
         await tester.pump(const Duration(milliseconds: 200));
         ScaffoldMessenger.of(tester.element(find.byType(Scaffold))).clearSnackBars();
@@ -1209,8 +1289,17 @@ void main() {
         await tester.tap(find.text('Save Changes'));
         await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
         await tester.pump(const Duration(milliseconds: 200));
+        expect(tester.takeException(), isNull);
+        expect(
+          versionsDb.values.any((v) => v is Map && v['version'] == 'v1.3.1'),
+          isTrue,
+        );
         ScaffoldMessenger.of(tester.element(find.byType(Scaffold))).clearSnackBars();
         await tester.pump();
+        if (find.text('v1.3.1').evaluate().isEmpty) {
+          await tester.drag(find.byType(ListView).first, const Offset(0, 300));
+          await tester.pump();
+        }
         expect(find.text('v1.3.1'), findsOneWidget);
         expect(find.text('v1.3.0'), findsNothing);
 

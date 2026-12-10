@@ -1,12 +1,13 @@
 import 'dart:convert';
 import 'dart:io';
-import 'package:flutter/foundation.dart' show listEquals, visibleForTesting;
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path_provider/path_provider.dart';
 import '../models/log_entry.dart';
 import '../models/luna_memory_entry.dart';
 import '../models/period_entry.dart';
 import '../models/user_profile.dart';
 import 'cycle_engine.dart';
+import 'chat_history_service.dart';
 import 'storage_service.dart';
 
 class VaultSnapshotData {
@@ -19,6 +20,7 @@ class VaultSnapshotData {
   final String dietPreference;
   final bool onboardingComplete;
   final List<Map<String, dynamic>> chatSession;
+  final List<Map<String, dynamic>> customScienceTiles;
   final Map<String, dynamic> syncMeta;
   final Map<String, dynamic> notifications;
   final Map<String, int> refinement;
@@ -35,6 +37,7 @@ class VaultSnapshotData {
     required this.dietPreference,
     required this.onboardingComplete,
     required this.chatSession,
+    this.customScienceTiles = const [],
     required this.syncMeta,
     required this.notifications,
     required this.refinement,
@@ -63,6 +66,9 @@ class VaultSnapshotData {
       dietPreference: StorageService.dietPreference,
       onboardingComplete: StorageService.onboardingComplete,
       chatSession: StorageService.getLastChatSession(),
+      customScienceTiles: StorageService.getCustomScienceTiles()
+          .map((e) => e.toCustomMap())
+          .toList(),
       syncMeta: StorageService.getSyncMeta(),
       notifications: StorageService.getNotificationPreferencesMap(),
       refinement: StorageService.getRefinementPreferencesMap(),
@@ -121,6 +127,8 @@ class VaultSnapshotData {
           'notifications': notifications,
         },
         'chat_session': chatSession,
+        if (customScienceTiles.isNotEmpty)
+          'custom_science_tiles': customScienceTiles,
         'snapshot_at': timestampUtc.toIso8601String(),
       },
     };
@@ -187,6 +195,10 @@ class VaultSnapshotData {
     final chat = ((snapshot['chat_session'] as List?) ?? const [])
         .map((e) => Map<String, dynamic>.from(e as Map))
         .toList();
+    final customScience = ((snapshot['custom_science_tiles'] as List?) ?? const [])
+        .whereType<Map>()
+        .map((e) => Map<String, dynamic>.from(e))
+        .toList();
 
     final rawNotif = settings['notifications'];
     final notif = rawNotif is Map
@@ -219,6 +231,7 @@ class VaultSnapshotData {
           'veg',
       onboardingComplete: settings['onboarding_complete'] as bool? ?? true,
       chatSession: chat,
+      customScienceTiles: customScience,
       syncMeta: data['sync_meta'] is Map
           ? Map<String, dynamic>.from(data['sync_meta'] as Map)
           : const <String, dynamic>{},
@@ -396,6 +409,10 @@ class VaultMergePlan {
     );
 
     final mergedChat = _mergeChats(local.chatSession, incoming.chatSession);
+    final mergedScienceTiles = _mergeCustomScienceTiles(
+      local.customScienceTiles,
+      incoming.customScienceTiles,
+    );
     final mergedLogs = logByDay.values.toList()
       ..sort((a, b) => b.date.compareTo(a.date));
     final mergedMems = memById.values.toList()
@@ -440,6 +457,7 @@ class VaultMergePlan {
           useIncomingProf ? incoming.dietPreference : local.dietPreference,
       onboardingComplete: local.onboardingComplete || incoming.onboardingComplete,
       chatSession: mergedChat,
+      customScienceTiles: mergedScienceTiles,
       syncMeta: mergedRevs,
       notifications: {
         ...local.notifications,
@@ -762,6 +780,7 @@ class VaultMergePlanner {
       'legacy_starts_migrated': true,
       'diet_preference': resolved.dietPreference,
       'last_chat_session': jsonEncode(resolved.chatSession),
+      'custom_science_tiles': jsonEncode(resolved.customScienceTiles),
       if (syncId != null && syncId.trim().isNotEmpty)
         'cloud_sync_id': syncId.trim(),
       'last_cloud_sync_time': now.toIso8601String(),
@@ -885,31 +904,36 @@ String _summarizeLog(LogEntry e) {
   return parts.join(' · ');
 }
 
+List<Map<String, dynamic>> _mergeCustomScienceTiles(
+  List<Map<String, dynamic>> localTiles,
+  List<Map<String, dynamic>> incomingTiles,
+) {
+  if (localTiles.isEmpty) return incomingTiles;
+  if (incomingTiles.isEmpty) return localTiles;
+  final seen = <String>{};
+  final merged = <Map<String, dynamic>>[];
+  for (final t in [...localTiles, ...incomingTiles]) {
+    final id = t['id']?.toString() ?? '';
+    final qKey = (t['question']?.toString() ?? '').trim().toLowerCase();
+    final key = id.isNotEmpty ? 'id:$id' : 'q:$qKey';
+    if (seen.add(key)) {
+      if (qKey.isEmpty || seen.add('q:$qKey')) {
+        merged.add(t);
+      }
+    }
+  }
+  return merged;
+}
+
 List<Map<String, dynamic>> _mergeChats(
   List<Map<String, dynamic>> localChat,
   List<Map<String, dynamic>> incomingChat,
 ) {
-  if (localChat.isEmpty) return incomingChat;
-  if (incomingChat.isEmpty) return localChat;
-  final seen = <String>{};
-  final combined = <Map<String, dynamic>>[];
-  for (final msg in [...localChat, ...incomingChat]) {
-    final key = '${msg['time'] ?? ''}|${msg['isUser'] ?? ''}|${msg['text'] ?? ''}';
-    if (seen.add(key)) {
-      combined.add(msg);
-    }
-  }
-  if (combined.every(
-      (m) => m['time'] is String && DateTime.tryParse(m['time'] as String) != null)) {
-    combined.sort((a, b) => DateTime.parse(a['time'] as String)
-        .toUtc()
-        .compareTo(DateTime.parse(b['time'] as String).toUtc()));
-  } else {
-    return listEquals(
-            localChat.map((e) => e['text']).toList(),
-            incomingChat.map((e) => e['text']).toList())
-        ? localChat
-        : (incomingChat.length > localChat.length ? incomingChat : localChat);
-  }
-  return combined.length > 60 ? combined.sublist(combined.length - 60) : combined;
+  if (localChat.isEmpty) return ChatHistoryService.migrateAndNormalize(incomingChat);
+  if (incomingChat.isEmpty) return ChatHistoryService.migrateAndNormalize(localChat);
+  final normalized = ChatHistoryService.migrateAndNormalize([...localChat, ...incomingChat]);
+  return ChatHistoryService.trimPreservingWholeDays(
+    normalized,
+    maxMessages: ChatHistoryService.maxPersistedMessages,
+  );
 }

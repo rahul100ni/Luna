@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
+
+import '../../core/theme/luna_tokens.dart';
 
 /// Persistent first-launch welcome choices rendered after the brief Luna splash
 /// reveal on fresh installs (`onboardingComplete == false`).
@@ -15,7 +16,10 @@ class FirstLaunchWelcomeActions extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final compact = MediaQuery.sizeOf(context).height < 660;
+    final compact = LunaTokens.isCompactHeight(context) ||
+        LunaTokens.isCompactWidth(context);
+    final largeText = LunaTokens.isLargeText(context);
+    final superTight = LunaTokens.isCompactHeight(context) && largeText;
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -24,111 +28,73 @@ class FirstLaunchWelcomeActions extends StatelessWidget {
         Text(
           'Private, science-led cycle care, right where you are.',
           textAlign: TextAlign.center,
-          style: GoogleFonts.dmSans(
-            fontSize: compact ? 13 : 14,
-            color: const Color(0xFFF5F1FC).withValues(alpha: 0.72),
-            height: compact ? 1.35 : 1.45,
+          style: LunaTypography.body(
+            const Color(0xFFF5F1FC).withValues(alpha: 0.74),
+            fontSize: superTight ? 11.5 : (compact ? 13 : 14),
+            height: superTight ? 1.3 : 1.4,
           ),
         ),
-        SizedBox(height: compact ? 14 : 20),
+        SizedBox(height: superTight ? 10 : (compact ? 14 : 18)),
         ElevatedButton(
           onPressed: onStartNew,
           style: ElevatedButton.styleFrom(
             backgroundColor: const Color(0xFF9B84D4),
             foregroundColor: Colors.white,
-            minimumSize: Size.fromHeight(compact ? 48 : 54),
+            minimumSize: Size.fromHeight(superTight ? 50 : (compact ? 54 : 56)),
             padding: EdgeInsets.symmetric(
               horizontal: 20,
-              vertical: compact ? 12 : 15,
+              vertical: superTight ? 11 : (compact ? 14 : 16),
             ),
             shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(18),
+              borderRadius: BorderRadius.circular(LunaTokens.radiusButton),
             ),
             elevation: 0,
           ),
           child: Text(
             "I'm new to Luna",
             textAlign: TextAlign.center,
-            style: GoogleFonts.dmSans(
-              fontSize: 16,
-              fontWeight: FontWeight.w600,
-              letterSpacing: 0.2,
+            style: LunaTypography.label(
+              Colors.white,
+              fontSize: superTight ? 14 : 15.5,
+              fontWeight: FontWeight.w700,
             ),
           ),
         ),
-        SizedBox(height: compact ? 10 : 12),
+        SizedBox(height: superTight ? 6 : (compact ? 8 : 10)),
         MergeSemantics(
-          child: Semantics(
-            button: true,
-            child: Material(
-              color: const Color(0xFF1B1426),
-              borderRadius: BorderRadius.circular(18),
+          child: Center(
+            child: Semantics(
+              button: true,
+              label: 'Already using Luna? Restore your history',
               child: InkWell(
                 onTap: onRestoreHistory,
-                borderRadius: BorderRadius.circular(18),
-                child: Container(
-                  width: double.infinity,
-                  constraints: BoxConstraints(minHeight: compact ? 52 : 56),
+                borderRadius: BorderRadius.circular(LunaTokens.radiusPill),
+                child: Padding(
                   padding: EdgeInsets.symmetric(
-                    horizontal: compact ? 14 : 16,
-                    vertical: compact ? 11 : 14,
-                  ),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(18),
-                    border: Border.all(
-                      color: const Color(0xFF9B84D4).withValues(alpha: 0.45),
-                      width: 1.2,
-                    ),
+                    horizontal: compact ? 8 : 12,
+                    vertical: (superTight || compact || largeText) ? 4 : 7,
                   ),
                   child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    mainAxisAlignment: MainAxisAlignment.center,
                     children: [
-                      Container(
-                        width: compact ? 36 : 40,
-                        height: compact ? 36 : 40,
-                        decoration: BoxDecoration(
-                          color:
-                              const Color(0xFF9B84D4).withValues(alpha: 0.16),
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: const Icon(
-                          Icons.history_rounded,
-                          size: 20,
-                          color: Color(0xFFCBB8F6),
-                        ),
+                      const Icon(
+                        Icons.history_rounded,
+                        size: 14,
+                        color: Color(0xFFCBB8F6),
                       ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(
-                              'Already using Luna? Restore your history',
-                              style: GoogleFonts.dmSans(
-                                fontSize: compact ? 14 : 14.5,
-                                fontWeight: FontWeight.w600,
-                                color: const Color(0xFFF5F1FC),
-                                height: 1.25,
-                              ),
-                            ),
-                            const SizedBox(height: 3),
-                            Text(
-                              'Google Vault, .luna backup file, or Sync ID',
-                              style: GoogleFonts.dmSans(
-                                fontSize: compact ? 11.5 : 12,
-                                color: const Color(0xFFF5F1FC)
-                                    .withValues(alpha: 0.65),
-                                height: 1.3,
-                              ),
-                            ),
-                          ],
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(
+                          'Already using Luna? Restore your history',
+                          textAlign: TextAlign.center,
+                          style: LunaTypography.label(
+                            const Color(0xFFDCD0F8),
+                            fontSize: (superTight || compact || largeText) ? 11.5 : 12.5,
+                            fontWeight: FontWeight.w500,
+                            height: 1.2,
+                          ),
                         ),
-                      ),
-                      const SizedBox(width: 8),
-                      Icon(
-                        Icons.chevron_right_rounded,
-                        size: 20,
-                        color: const Color(0xFFCBB8F6).withValues(alpha: 0.75),
                       ),
                     ],
                   ),

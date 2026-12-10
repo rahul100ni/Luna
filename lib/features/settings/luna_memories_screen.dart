@@ -2,13 +2,14 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:google_fonts/google_fonts.dart';
 import 'package:flutter_animate/flutter_animate.dart';
+import 'package:go_router/go_router.dart';
 import '../../core/constants/phase_constants.dart';
 import '../../core/models/luna_memory_entry.dart';
 import '../../core/providers/theme_provider.dart';
-import '../../core/services/storage_service.dart';
 import '../../core/services/cloud_ground_truth_service.dart';
+import '../../core/services/storage_service.dart';
+import '../../core/theme/luna_tokens.dart';
 
 // -- Category metadata: icons, labels, and accent colours per memory type --
 class _CategoryMeta {
@@ -44,13 +45,19 @@ const Map<String, _CategoryMeta> _categoryMeta = {
     emoji: '🌙',
     accent: Color(0xFFD4895A),
   ),
-  'body_pattern': _CategoryMeta(
+  LunaMemoryEntry.categoryBodyPattern: _CategoryMeta(
     icon: Icons.insights_rounded,
     label: 'Body Patterns',
     emoji: '🩺',
-    accent: Color(0xFFF2B43A),
+    accent: Color(0xFFD6B46A),
   ),
-  'communication_meta': _CategoryMeta(
+  LunaMemoryEntry.categoryOtherNotes: _CategoryMeta(
+    icon: Icons.sticky_note_2_outlined,
+    label: 'Other notes',
+    emoji: '📝',
+    accent: Color(0xFF9E94B8),
+  ),
+  LunaMemoryEntry.categoryCommunicationMeta: _CategoryMeta(
     icon: Icons.chat_bubble_outline_rounded,
     label: 'Communication',
     emoji: '💬',
@@ -59,13 +66,8 @@ const Map<String, _CategoryMeta> _categoryMeta = {
 };
 
 _CategoryMeta _metaFor(String category) =>
-    _categoryMeta[category] ??
-    const _CategoryMeta(
-      icon: Icons.note_outlined,
-      label: 'Notes',
-      emoji: '📝',
-      accent: Color(0xFF888888),
-    );
+    _categoryMeta[LunaMemoryEntry.normalizeCategory(category)] ??
+    _categoryMeta[LunaMemoryEntry.categoryOtherNotes]!;
 
 class LunaMemoriesScreen extends ConsumerStatefulWidget {
   const LunaMemoriesScreen({super.key});
@@ -90,9 +92,16 @@ class _LunaMemoriesScreenState extends ConsumerState<LunaMemoriesScreen>
       vsync: this,
       duration: const Duration(milliseconds: 1500),
     )..repeat();
+    final cached = StorageService.cachedMemoriesSync
+        .where((m) => m.isVisibleMemory)
+        .toList();
+    if (cached.isNotEmpty && cached.length < 20) {
+      _memories = cached;
+      _loading = false;
+    }
     _loadMemories();
     _searchController.addListener(() {
-      setState(() => _searchQuery = _searchController.text.toLowerCase());
+      setState(() => _searchQuery = _searchController.text.trim().toLowerCase());
     });
   }
 
@@ -104,23 +113,33 @@ class _LunaMemoriesScreenState extends ConsumerState<LunaMemoriesScreen>
   }
 
   Future<void> _loadMemories() async {
-    setState(() => _loading = true);
-    final all = await StorageService.getMemories(limit: 500);
+    if (_memories.isEmpty && mounted) {
+      setState(() => _loading = true);
+    }
+    final all = await StorageService.getMemories(
+      limit: null,
+      includeMeta: false,
+    );
     if (mounted) {
       setState(() {
-        _memories = all;
+        _memories = all.where((m) => m.isVisibleMemory).toList();
+        if (_filterCategory != null && !_categoryCounts.containsKey(_filterCategory)) {
+          _filterCategory = null;
+        }
         _loading = false;
       });
     }
   }
 
   List<LunaMemoryEntry> get _visibleMemories =>
-      _memories.where((m) => m.category != 'communication_meta').toList();
+      _memories.where((m) => m.isVisibleMemory).toList();
 
   List<LunaMemoryEntry> get _filtered {
     var list = _visibleMemories;
     if (_filterCategory != null) {
-      list = list.where((m) => m.category == _filterCategory).toList();
+      list = list
+          .where((m) => m.normalizedCategory == _filterCategory)
+          .toList();
     }
     if (_searchQuery.isNotEmpty) {
       list = list
@@ -130,13 +149,19 @@ class _LunaMemoriesScreenState extends ConsumerState<LunaMemoriesScreen>
     return list;
   }
 
-  // Category counts for the filter pills
+  // Normalized category counts for the filter pills; sum always equals _visibleMemories.length.
   Map<String, int> get _categoryCounts {
     final counts = <String, int>{};
     for (final m in _visibleMemories) {
-      counts[m.category] = (counts[m.category] ?? 0) + 1;
+      final cat = m.normalizedCategory;
+      counts[cat] = (counts[cat] ?? 0) + 1;
     }
-    return counts;
+    final ordered = <String, int>{};
+    for (final key in LunaMemoryEntry.canonicalCategories) {
+      final count = counts[key] ?? 0;
+      if (count > 0) ordered[key] = count;
+    }
+    return ordered;
   }
 
   Future<void> _deleteMemory(LunaMemoryEntry memory, PhaseColors colors) async {
@@ -150,15 +175,15 @@ class _LunaMemoriesScreenState extends ConsumerState<LunaMemoriesScreen>
       await StorageService.deleteMemory(memory.id);
       // Sync to cloud immediately after delete -- her data sovereignty matters
       unawaited(CloudGroundTruthService.syncIfConnected());
-      _loadMemories();
+      await _loadMemories();
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
               'Memory removed',
-              style: GoogleFonts.dmSans(color: Colors.white, fontSize: 13),
+              style: LunaTypography.body(Colors.white, fontSize: 13),
             ),
-            backgroundColor: Colors.black87,
+            backgroundColor: colors.surface,
             duration: const Duration(seconds: 2),
             behavior: SnackBarBehavior.floating,
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
@@ -176,7 +201,7 @@ class _LunaMemoriesScreenState extends ConsumerState<LunaMemoriesScreen>
       backgroundColor: Colors.transparent,
       builder: (ctx) => _EditMemorySheet(memory: memory, colors: colors),
     );
-    if (result != null && result.trim().isNotEmpty && result != memory.content) {
+    if (result != null && result.trim().isNotEmpty && result.trim() != memory.content) {
       final updated = LunaMemoryEntry(
         id: memory.id,
         category: memory.category,
@@ -186,7 +211,7 @@ class _LunaMemoriesScreenState extends ConsumerState<LunaMemoriesScreen>
       );
       await StorageService.saveMemory(updated);
       unawaited(CloudGroundTruthService.syncIfConnected());
-      _loadMemories();
+      await _loadMemories();
     }
   }
 
@@ -197,33 +222,73 @@ class _LunaMemoriesScreenState extends ConsumerState<LunaMemoriesScreen>
     return Scaffold(
       backgroundColor: colors.background,
       body: GestureDetector(
-        onTap: () => FocusScope.of(context).unfocus(), // Dismiss keyboard on tap outside
+        onTap: () => FocusScope.of(context).unfocus(),
         child: SafeArea(
+          bottom: false,
           child: Column(
             children: [
-              _Header(colors: colors, onBack: () => Navigator.of(context).pop()),
-              _QuoteBar(colors: colors, totalMemories: _visibleMemories.length),
-              const SizedBox(height: 14),
-              _SearchBar(controller: _searchController, colors: colors),
-              const SizedBox(height: 10),
-              _CategoryFilterRow(
-                categoryCounts: _categoryCounts,
-                selectedCategory: _filterCategory,
+              _Header(
                 colors: colors,
-                onSelect: (cat) => setState(() => _filterCategory = cat == _filterCategory ? null : cat),
+                onBack: () {
+                  if (Navigator.of(context).canPop()) {
+                    Navigator.of(context).pop();
+                  } else {
+                    context.go('/home');
+                  }
+                },
               ),
-              const SizedBox(height: 6),
               Expanded(
-                child: _loading
-                    ? _LoadingShimmer(colors: colors)
-                    : _filtered.isEmpty
-                        ? _EmptyState(colors: colors, hasFilter: _filterCategory != null || _searchQuery.isNotEmpty)
-                        : _MemoryList(
-                            memories: _filtered,
+                child: CustomScrollView(
+                  keyboardDismissBehavior:
+                      ScrollViewKeyboardDismissBehavior.onDrag,
+                  slivers: [
+                    SliverToBoxAdapter(
+                      child: Column(
+                        children: [
+                          _QuoteBar(
                             colors: colors,
-                            onDelete: (m) => _deleteMemory(m, colors),
-                            onEdit: (m) => _editMemory(m, colors),
+                            totalMemories: _visibleMemories.length,
                           ),
+                          const SizedBox(height: 12),
+                          _SearchBar(
+                            controller: _searchController,
+                            colors: colors,
+                          ),
+                          const SizedBox(height: 10),
+                          _CategoryFilterRow(
+                            totalCount: _visibleMemories.length,
+                            categoryCounts: _categoryCounts,
+                            selectedCategory: _filterCategory,
+                            colors: colors,
+                            onSelect: (cat) => setState(
+                              () => _filterCategory =
+                                  (cat == null || cat == _filterCategory) ? null : cat,
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                        ],
+                      ),
+                    ),
+                    if (_loading)
+                      _LoadingShimmer(colors: colors)
+                    else if (_filtered.isEmpty)
+                      SliverFillRemaining(
+                        hasScrollBody: false,
+                        child: _EmptyState(
+                          colors: colors,
+                          hasFilter: _filterCategory != null ||
+                              _searchQuery.isNotEmpty,
+                        ),
+                      )
+                    else
+                      _MemoryList(
+                        memories: _filtered,
+                        colors: colors,
+                        onDelete: (m) => _deleteMemory(m, colors),
+                        onEdit: (m) => _editMemory(m, colors),
+                      ),
+                  ],
+                ),
               ),
             ],
           ),
@@ -241,41 +306,58 @@ class _Header extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final gutter = LunaTokens.pageGutter(context);
+    final compact = LunaTokens.isCompactWidth(context);
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+      padding: EdgeInsets.fromLTRB(gutter, 12, gutter, 12),
       child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
         children: [
-          GestureDetector(
-            onTap: onBack,
-            child: Container(
-              padding: const EdgeInsets.all(8),
-              decoration: BoxDecoration(
-                color: colors.surface,
-                borderRadius: BorderRadius.circular(12),
+          Material(
+            color: colors.surface,
+            borderRadius: BorderRadius.circular(12),
+            child: InkWell(
+              onTap: onBack,
+              borderRadius: BorderRadius.circular(12),
+              child: Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: colors.onSurface.withValues(alpha: 0.08),
+                  ),
+                ),
+                alignment: Alignment.center,
+                child: Icon(
+                  Icons.arrow_back_ios_new_rounded,
+                  color: colors.onSurface.withValues(alpha: 0.8),
+                  size: 16,
+                ),
               ),
-              child: Icon(Icons.arrow_back_ios_rounded, color: colors.onSurface, size: 16),
             ),
           ),
-          const SizedBox(width: 16),
+          const SizedBox(width: 14),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
                   'What Luna Knows',
-                  style: GoogleFonts.cormorantGaramond(
-                    fontSize: 22,
+                  style: LunaTypography.displaySerif(
+                    colors.onSurface,
+                    fontSize: compact ? 23 : 26,
                     fontWeight: FontWeight.w600,
-                    color: colors.onSurface,
-                    letterSpacing: 0.3,
+                    height: 1.05,
                   ),
                 ),
+                const SizedBox(height: 2),
                 Text(
                   'Everything she has quietly held for you',
-                  style: GoogleFonts.dmSans(
-                    fontSize: 12,
-                    color: colors.onSurface.withValues(alpha: 0.45),
-                    letterSpacing: -0.1,
+                  style: LunaTypography.body(
+                    colors.onSurface.withValues(alpha: 0.62),
+                    fontSize: 12.5,
+                    height: 1.35,
                   ),
                 ),
               ],
@@ -295,57 +377,70 @@ class _QuoteBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final gutter = LunaTokens.pageGutter(context);
     String line;
     if (totalMemories == 0) {
-      line = 'Start talking to Luna and she will start remembering you.';
+      line = 'Talk with Luna naturally and she will begin remembering what matters.';
     } else if (totalMemories < 5) {
-      line = 'Luna is just beginning to know you. Keep going.';
+      line = 'Luna is starting to build a quiet portrait of your life and preferences.';
     } else if (totalMemories < 20) {
-      line = 'Luna is building a picture of your world, piece by piece.';
+      line = 'Luna is weaving together your patterns and context, piece by piece.';
     } else {
-      line = 'Luna has been paying close attention. All of this is yours.';
+      line = 'Luna has gathered rich context across your conversations. Everything here belongs to you.';
     }
 
     return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 20),
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      decoration: BoxDecoration(
-        color: colors.primary.withValues(alpha: 0.08),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: colors.primary.withValues(alpha: 0.15), width: 0.6),
+      margin: EdgeInsets.symmetric(horizontal: gutter),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      decoration: LunaTokens.cardSurface(
+        colors,
+        borderColor: colors.primary.withValues(alpha: 0.2),
+        radius: LunaTokens.radiusInset,
       ),
       child: Row(
         children: [
-          const Text('💜', style: TextStyle(fontSize: 14)),
-          const SizedBox(width: 10),
+          Container(
+            width: 30,
+            height: 30,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: colors.primary.withValues(alpha: 0.16),
+            ),
+            child: Icon(
+              Icons.auto_awesome_outlined,
+              size: 15,
+              color: colors.accent,
+            ),
+          ),
+          const SizedBox(width: 11),
           Expanded(
             child: Text(
               line,
-              style: GoogleFonts.dmSans(
+              style: LunaTypography.body(
+                colors.onSurface.withValues(alpha: 0.72),
                 fontSize: 12.5,
-                color: colors.onSurface.withValues(alpha: 0.6),
                 height: 1.4,
-                fontStyle: FontStyle.italic,
-              ),
+              ).copyWith(fontStyle: FontStyle.italic),
             ),
           ),
-          const SizedBox(width: 10),
-          if (totalMemories > 0)
+          if (totalMemories > 0) ...[
+            const SizedBox(width: 10),
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
               decoration: BoxDecoration(
-                color: colors.primary.withValues(alpha: 0.15),
-                borderRadius: BorderRadius.circular(20),
+                color: colors.primary.withValues(alpha: 0.16),
+                borderRadius: BorderRadius.circular(LunaTokens.radiusPill),
               ),
               child: Text(
                 '$totalMemories',
-                style: GoogleFonts.dmSans(
-                  fontSize: 11,
+                style: LunaTypography.label(
+                  colors.accent,
+                  fontSize: 11.5,
                   fontWeight: FontWeight.w700,
-                  color: colors.accent,
-                ),
+                ).copyWith(fontFeatures: LunaTypography.liningDigits),
               ),
             ),
+          ],
         ],
       ),
     );
@@ -360,31 +455,41 @@ class _SearchBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final gutter = LunaTokens.pageGutter(context);
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 20),
+      padding: EdgeInsets.symmetric(horizontal: gutter),
       child: Container(
         decoration: BoxDecoration(
           color: colors.surface,
           borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: colors.onSurface.withValues(alpha: 0.07), width: 0.8),
+          border: Border.all(
+            color: colors.onSurface.withValues(alpha: 0.09),
+            width: 0.8,
+          ),
         ),
         child: Row(
           children: [
             const SizedBox(width: 14),
-            Icon(Icons.search_rounded, color: colors.onSurface.withValues(alpha: 0.3), size: 18),
+            Icon(
+              Icons.search_rounded,
+              color: colors.onSurface.withValues(alpha: 0.45),
+              size: 18,
+            ),
             const SizedBox(width: 10),
             Expanded(
               child: TextField(
                 controller: controller,
-                style: GoogleFonts.dmSans(
+                style: LunaTypography.body(
+                  colors.onSurface,
                   fontSize: 13.5,
-                  color: colors.onSurface,
+                  height: 1.3,
                 ),
                 decoration: InputDecoration(
                   hintText: 'Search what Luna remembers...',
-                  hintStyle: GoogleFonts.dmSans(
+                  hintStyle: LunaTypography.body(
+                    colors.onSurface.withValues(alpha: 0.44),
                     fontSize: 13.5,
-                    color: colors.onSurface.withValues(alpha: 0.28),
+                    height: 1.3,
                   ),
                   border: InputBorder.none,
                   isDense: true,
@@ -397,24 +502,23 @@ class _SearchBar extends StatelessWidget {
               animation: controller,
               builder: (_, __) {
                 if (controller.text.isEmpty) return const SizedBox(width: 14);
-                return GestureDetector(
-                  onTap: () {
+                return IconButton(
+                  onPressed: () {
                     controller.clear();
                     FocusScope.of(context).unfocus();
                   },
-                  child: Padding(
-                    padding: const EdgeInsets.only(right: 10, left: 4),
-                    child: Container(
-                      padding: const EdgeInsets.all(3),
-                      decoration: BoxDecoration(
-                        color: colors.onSurface.withValues(alpha: 0.1),
-                        shape: BoxShape.circle,
-                      ),
-                      child: Icon(
-                        Icons.close_rounded,
-                        size: 12,
-                        color: colors.onSurface.withValues(alpha: 0.5),
-                      ),
+                  visualDensity: VisualDensity.compact,
+                  tooltip: 'Clear search',
+                  icon: Container(
+                    padding: const EdgeInsets.all(4),
+                    decoration: BoxDecoration(
+                      color: colors.onSurface.withValues(alpha: 0.12),
+                      shape: BoxShape.circle,
+                    ),
+                    child: Icon(
+                      Icons.close_rounded,
+                      size: 13,
+                      color: colors.onSurface.withValues(alpha: 0.7),
                     ),
                   ),
                 );
@@ -427,13 +531,15 @@ class _SearchBar extends StatelessWidget {
   }
 }
 
-// -- Category filter row --
+// -- Category filter row (unconstrained height for large text scaling) --
 class _CategoryFilterRow extends StatelessWidget {
+  final int totalCount;
   final Map<String, int> categoryCounts;
   final String? selectedCategory;
   final PhaseColors colors;
-  final void Function(String) onSelect;
+  final void Function(String?) onSelect;
   const _CategoryFilterRow({
+    required this.totalCount,
     required this.categoryCounts,
     required this.selectedCategory,
     required this.colors,
@@ -442,60 +548,119 @@ class _CategoryFilterRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // Only show categories that have at least 1 memory, exclude communication_meta (internal)
+    final gutter = LunaTokens.pageGutter(context);
     final categories = categoryCounts.keys
-        .where((c) => c != 'communication_meta' && categoryCounts[c]! > 0)
+        .where((c) => c != LunaMemoryEntry.categoryCommunicationMeta && (categoryCounts[c] ?? 0) > 0)
         .toList();
-    if (categories.isEmpty) return const SizedBox.shrink();
+    if (totalCount == 0 && categories.isEmpty) return const SizedBox.shrink();
 
-    return SizedBox(
-      height: 36,
-      child: ListView.separated(
-        padding: const EdgeInsets.symmetric(horizontal: 20),
-        scrollDirection: Axis.horizontal,
-        itemCount: categories.length,
-        separatorBuilder: (_, __) => const SizedBox(width: 8),
-        itemBuilder: (_, i) {
-          final cat = categories[i];
-          final meta = _metaFor(cat);
-          final isSelected = selectedCategory == cat;
-          return GestureDetector(
-            onTap: () => onSelect(cat),
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 200),
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-              decoration: BoxDecoration(
-                color: isSelected
-                    ? meta.accent.withValues(alpha: 0.18)
-                    : colors.surface,
-                borderRadius: BorderRadius.circular(20),
-                border: Border.all(
-                  color: isSelected
-                      ? meta.accent.withValues(alpha: 0.5)
-                      : colors.onSurface.withValues(alpha: 0.1),
-                  width: isSelected ? 1.0 : 0.5,
-                ),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(meta.emoji, style: const TextStyle(fontSize: 12)),
-                  const SizedBox(width: 5),
-                  Text(
-                    '${meta.label} (${categoryCounts[cat]})',
-                    style: GoogleFonts.dmSans(
-                      fontSize: 11.5,
-                      fontWeight: isSelected ? FontWeight.w600 : FontWeight.w500,
-                      color: isSelected
-                          ? meta.accent
-                          : colors.onSurface.withValues(alpha: 0.55),
-                    ),
-                  ),
-                ],
-              ),
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      padding: EdgeInsets.symmetric(horizontal: gutter, vertical: 2),
+      child: Row(
+        children: [
+          _buildAllChip(),
+          for (final cat in categories) ...[
+            const SizedBox(width: 8),
+            _buildChip(cat),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAllChip() {
+    final isSelected = selectedCategory == null;
+    final accent = colors.accent;
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: () => onSelect(null),
+        borderRadius: BorderRadius.circular(LunaTokens.radiusPill),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+          decoration: BoxDecoration(
+            color: isSelected ? colors.primary.withValues(alpha: 0.22) : colors.surface,
+            borderRadius: BorderRadius.circular(LunaTokens.radiusPill),
+            border: Border.all(
+              color: isSelected
+                  ? accent.withValues(alpha: 0.58)
+                  : colors.onSurface.withValues(alpha: 0.1),
+              width: isSelected ? 1.1 : 0.7,
             ),
-          );
-        },
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.auto_awesome_outlined,
+                size: 13.5,
+                color: isSelected ? accent : colors.onSurface.withValues(alpha: 0.65),
+              ),
+              const SizedBox(width: 6),
+              Text(
+                'All ($totalCount)',
+                style: LunaTypography.label(
+                  isSelected ? accent : colors.onSurface.withValues(alpha: 0.74),
+                  fontSize: 12,
+                  fontWeight: isSelected ? FontWeight.w600 : FontWeight.w500,
+                ).copyWith(fontFeatures: LunaTypography.liningDigits),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildChip(String cat) {
+    final meta = _metaFor(cat);
+    final isSelected = selectedCategory == cat;
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: () => onSelect(cat),
+        borderRadius: BorderRadius.circular(LunaTokens.radiusPill),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+          decoration: BoxDecoration(
+            color: isSelected
+                ? meta.accent.withValues(alpha: 0.18)
+                : colors.surface,
+            borderRadius: BorderRadius.circular(LunaTokens.radiusPill),
+            border: Border.all(
+              color: isSelected
+                  ? meta.accent.withValues(alpha: 0.52)
+                  : colors.onSurface.withValues(alpha: 0.1),
+              width: isSelected ? 1.1 : 0.7,
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                meta.icon,
+                size: 13.5,
+                color: isSelected
+                    ? meta.accent
+                    : colors.onSurface.withValues(alpha: 0.65),
+              ),
+              const SizedBox(width: 6),
+              Text(
+                '${meta.label} (${categoryCounts[cat]})',
+                style: LunaTypography.label(
+                  isSelected
+                      ? meta.accent
+                      : colors.onSurface.withValues(alpha: 0.74),
+                  fontSize: 12,
+                  fontWeight: isSelected ? FontWeight.w600 : FontWeight.w500,
+                ).copyWith(fontFeatures: LunaTypography.liningDigits),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -507,25 +672,34 @@ class _MemoryList extends StatelessWidget {
   final PhaseColors colors;
   final void Function(LunaMemoryEntry) onDelete;
   final void Function(LunaMemoryEntry) onEdit;
-  const _MemoryList({required this.memories, required this.colors, required this.onDelete, required this.onEdit});
+  const _MemoryList({
+    required this.memories,
+    required this.colors,
+    required this.onDelete,
+    required this.onEdit,
+  });
 
   @override
   Widget build(BuildContext context) {
-    return ListView.separated(
-      padding: const EdgeInsets.fromLTRB(20, 4, 20, 32),
-      itemCount: memories.length,
-      separatorBuilder: (_, __) => const SizedBox(height: 10),
-      itemBuilder: (_, i) => _MemoryCard(
-        memory: memories[i],
-        colors: colors,
-        onDelete: onDelete,
-        onEdit: onEdit,
-      ).animate().fadeIn(delay: Duration(milliseconds: i * 30), duration: 300.ms),
+    final gutter = LunaTokens.pageGutter(context);
+    final bottomPad = MediaQuery.paddingOf(context).bottom + 28;
+    return SliverPadding(
+      padding: EdgeInsets.fromLTRB(gutter, 4, gutter, bottomPad),
+      sliver: SliverList.separated(
+        itemCount: memories.length,
+        separatorBuilder: (_, __) => const SizedBox(height: 10),
+        itemBuilder: (_, i) => _MemoryCard(
+          memory: memories[i],
+          colors: colors,
+          onDelete: onDelete,
+          onEdit: onEdit,
+        ).animate().fadeIn(delay: Duration(milliseconds: i * 25), duration: 280.ms),
+      ),
     );
   }
 }
 
-// -- Individual memory card with swipe-to-dismiss and long-press menu --
+// -- Individual memory card with swipe-to-dismiss, tap menu, and edit button --
 class _MemoryCard extends StatelessWidget {
   final LunaMemoryEntry memory;
   final PhaseColors colors;
@@ -548,10 +722,24 @@ class _MemoryCard extends StatelessWidget {
     return '${dt.day}/${dt.month}/${dt.year}';
   }
 
+  void _openActions(BuildContext context) {
+    HapticFeedback.selectionClick();
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: Colors.transparent,
+      isScrollControlled: true,
+      builder: (_) => _MemoryActionSheet(
+        memory: memory,
+        colors: colors,
+        onEdit: () => onEdit(memory),
+        onDelete: () => onDelete(memory),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final meta = _metaFor(memory.category);
-    // Don't show internal communication_meta cards
     if (memory.category == 'communication_meta') return const SizedBox.shrink();
 
     return Dismissible(
@@ -562,113 +750,109 @@ class _MemoryCard extends StatelessWidget {
         alignment: Alignment.centerRight,
         padding: const EdgeInsets.only(right: 20),
         decoration: BoxDecoration(
-          color: const Color(0xFFE57373).withValues(alpha: 0.15),
-          borderRadius: BorderRadius.circular(16),
+          color: const Color(0xFFE07D7D).withValues(alpha: 0.16),
+          borderRadius: BorderRadius.circular(LunaTokens.radiusInset),
         ),
         child: const Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(Icons.delete_outline_rounded, color: Color(0xFFE57373), size: 20),
+            Icon(Icons.delete_outline_rounded, color: Color(0xFFE07D7D), size: 20),
             SizedBox(height: 2),
-            Text('Remove', style: TextStyle(color: Color(0xFFE57373), fontSize: 10)),
+            Text(
+              'Remove',
+              style: TextStyle(
+                color: Color(0xFFE07D7D),
+                fontSize: 10.5,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
           ],
         ),
       ),
-      child: GestureDetector(
-        onLongPress: () {
-          HapticFeedback.mediumImpact();
-          showModalBottomSheet(
-            context: context,
-            backgroundColor: Colors.transparent,
-            builder: (_) => _MemoryActionSheet(
-              memory: memory,
-              colors: colors,
-              onEdit: () => onEdit(memory),
-              onDelete: () => onDelete(memory),
-            ),
-          );
-        },
-        child: Container(
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            color: colors.surface,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(
-              color: meta.accent.withValues(alpha: 0.15),
-              width: 0.8,
-            ),
-          ),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              // Category dot + emoji
-              Container(
-                width: 34,
-                height: 34,
-                decoration: BoxDecoration(
-                  color: meta.accent.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                alignment: Alignment.center,
-                child: Text(meta.emoji, style: const TextStyle(fontSize: 16)),
+      child: Material(
+        color: colors.surface,
+        borderRadius: BorderRadius.circular(LunaTokens.radiusInset),
+        child: InkWell(
+          onTap: () => _openActions(context),
+          onLongPress: () => _openActions(context),
+          borderRadius: BorderRadius.circular(LunaTokens.radiusInset),
+          child: Container(
+            padding: const EdgeInsets.fromLTRB(14, 13, 10, 14),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(LunaTokens.radiusInset),
+              border: Border.all(
+                color: meta.accent.withValues(alpha: 0.18),
+                width: 0.9,
               ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    // Category label and time
-                    Row(
-                      children: [
-                        Text(
-                          meta.label,
-                          style: GoogleFonts.dmSans(
-                            fontSize: 10,
-                            fontWeight: FontWeight.w600,
-                            color: meta.accent,
-                            letterSpacing: 0.4,
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Container(
+                  width: 34,
+                  height: 34,
+                  decoration: BoxDecoration(
+                    color: meta.accent.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  alignment: Alignment.center,
+                  child: Icon(meta.icon, size: 17, color: meta.accent),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 2,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text(
+                            meta.label,
+                            style: LunaTypography.eyebrow(
+                              meta.accent,
+                              fontSize: 10.5,
+                            ),
                           ),
-                        ),
-                        const Spacer(),
-                        Text(
-                          _relativeTime(memory.createdAt),
-                          style: GoogleFonts.dmSans(
-                            fontSize: 10,
-                            color: colors.onSurface.withValues(alpha: 0.3),
+                          Text(
+                            '· ${_relativeTime(memory.createdAt)}',
+                            style: LunaTypography.label(
+                              colors.onSurface.withValues(alpha: 0.5),
+                              fontSize: 11,
+                              fontWeight: FontWeight.w400,
+                            ).copyWith(fontFeatures: LunaTypography.liningDigits),
                           ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 5),
-                    // Memory content
-                    Text(
-                      memory.content,
-                      style: GoogleFonts.dmSans(
-                        fontSize: 13.5,
-                        color: colors.onSurface.withValues(alpha: 0.85),
-                        height: 1.45,
-                        letterSpacing: -0.1,
+                        ],
                       ),
-                      maxLines: 4,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 8),
-              // Subtle edit hint
-              GestureDetector(
-                onTap: () => onEdit(memory),
-                child: Padding(
-                  padding: const EdgeInsets.only(top: 2, left: 4),
-                  child: Icon(
-                    Icons.edit_outlined,
-                    size: 14,
-                    color: colors.onSurface.withValues(alpha: 0.2),
+                      const SizedBox(height: 5),
+                      Text(
+                        memory.content,
+                        style: LunaTypography.body(
+                          colors.onSurface.withValues(alpha: 0.88),
+                          fontSize: 13.5,
+                          height: 1.45,
+                        ),
+                        maxLines: 5,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
                   ),
                 ),
-              ),
-            ],
+                IconButton(
+                  onPressed: () => onEdit(memory),
+                  tooltip: 'Edit memory',
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                  icon: Icon(
+                    Icons.edit_outlined,
+                    size: 16,
+                    color: colors.onSurface.withValues(alpha: 0.42),
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -676,7 +860,7 @@ class _MemoryCard extends StatelessWidget {
   }
 }
 
-// -- Long-press action sheet --
+// -- Action sheet --
 class _MemoryActionSheet extends StatelessWidget {
   final LunaMemoryEntry memory;
   final PhaseColors colors;
@@ -692,83 +876,98 @@ class _MemoryActionSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final meta = _metaFor(memory.category);
-    return Container(
-      margin: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: colors.surface,
-        borderRadius: BorderRadius.circular(24),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const SizedBox(height: 12),
-          Container(
-            width: 36,
-            height: 4,
-            decoration: BoxDecoration(
-              color: colors.onSurface.withValues(alpha: 0.15),
-              borderRadius: BorderRadius.circular(2),
-            ),
+    return SafeArea(
+      top: false,
+      child: Container(
+        margin: const EdgeInsets.fromLTRB(14, 0, 14, 14),
+        decoration: BoxDecoration(
+          color: colors.surface,
+          borderRadius: BorderRadius.circular(LunaTokens.radiusCard),
+          border: Border.all(
+            color: colors.onSurface.withValues(alpha: 0.08),
           ),
-          const SizedBox(height: 16),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 20),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Text(meta.emoji, style: const TextStyle(fontSize: 18)),
-                    const SizedBox(width: 10),
-                    Text(
-                      meta.label,
-                      style: GoogleFonts.cormorantGaramond(
-                        fontSize: 18,
-                        fontWeight: FontWeight.w600,
-                        color: colors.onSurface,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(height: 12),
+            Container(
+              width: 38,
+              height: 4,
+              decoration: BoxDecoration(
+                color: colors.onSurface.withValues(alpha: 0.18),
+                borderRadius: BorderRadius.circular(LunaTokens.radiusPill),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 20),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        width: 30,
+                        height: 30,
+                        decoration: BoxDecoration(
+                          color: meta.accent.withValues(alpha: 0.15),
+                          borderRadius: BorderRadius.circular(9),
+                        ),
+                        child: Icon(meta.icon, size: 16, color: meta.accent),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          meta.label,
+                          style: LunaTypography.cardTitle(colors.onSurface, fontSize: 19),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxHeight: MediaQuery.sizeOf(context).height * 0.28,
+                    ),
+                    child: SingleChildScrollView(
+                      child: Text(
+                        memory.content,
+                        style: LunaTypography.body(
+                          colors.onSurface.withValues(alpha: 0.78),
+                          fontSize: 13.5,
+                          height: 1.48,
+                        ),
                       ),
                     ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                Text(
-                  memory.content,
-                  style: GoogleFonts.dmSans(
-                    fontSize: 13,
-                    color: colors.onSurface.withValues(alpha: 0.55),
-                    height: 1.4,
                   ),
-                  maxLines: 3,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
-          const SizedBox(height: 20),
-          Divider(color: colors.onSurface.withValues(alpha: 0.06), height: 1),
-          _ActionRow(
-            icon: Icons.edit_outlined,
-            label: 'Edit memory',
-            color: colors.onSurface.withValues(alpha: 0.8),
-            colors: colors,
-            onTap: () {
-              Navigator.pop(context);
-              onEdit();
-            },
-          ),
-          Divider(color: colors.onSurface.withValues(alpha: 0.06), height: 1),
-          _ActionRow(
-            icon: Icons.delete_outline_rounded,
-            label: 'Remove from memory',
-            color: const Color(0xFFE57373),
-            colors: colors,
-            onTap: () {
-              Navigator.pop(context);
-              onDelete();
-            },
-          ),
-          SizedBox(height: MediaQuery.of(context).padding.bottom + 8),
-        ],
+            const SizedBox(height: 18),
+            Divider(color: colors.onSurface.withValues(alpha: 0.08), height: 1),
+            _ActionRow(
+              icon: Icons.edit_outlined,
+              label: 'Edit memory',
+              color: colors.onSurface.withValues(alpha: 0.88),
+              onTap: () {
+                Navigator.pop(context);
+                onEdit();
+              },
+            ),
+            Divider(color: colors.onSurface.withValues(alpha: 0.08), height: 1),
+            _ActionRow(
+              icon: Icons.delete_outline_rounded,
+              label: 'Remove from memory',
+              color: const Color(0xFFE07D7D),
+              onTap: () {
+                Navigator.pop(context);
+                onDelete();
+              },
+            ),
+            const SizedBox(height: 6),
+          ],
+        ),
       ),
     );
   }
@@ -778,21 +977,34 @@ class _ActionRow extends StatelessWidget {
   final IconData icon;
   final String label;
   final Color color;
-  final PhaseColors colors;
   final VoidCallback onTap;
-  const _ActionRow({required this.icon, required this.label, required this.color, required this.colors, required this.onTap});
+  const _ActionRow({
+    required this.icon,
+    required this.label,
+    required this.color,
+    required this.onTap,
+  });
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
+    return InkWell(
       onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 15),
         child: Row(
           children: [
-            Icon(icon, color: color, size: 18),
+            Icon(icon, color: color, size: 19),
             const SizedBox(width: 14),
-            Text(label, style: GoogleFonts.dmSans(fontSize: 14, color: color, fontWeight: FontWeight.w500)),
+            Expanded(
+              child: Text(
+                label,
+                style: LunaTypography.body(
+                  color,
+                  fontSize: 14.5,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
           ],
         ),
       ),
@@ -810,21 +1022,19 @@ class _DeleteConfirmDialog extends StatelessWidget {
   Widget build(BuildContext context) {
     return AlertDialog(
       backgroundColor: colors.surface,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(LunaTokens.radiusCard),
+      ),
       title: Text(
         'Remove this memory?',
-        style: GoogleFonts.cormorantGaramond(
-          fontSize: 18,
-          fontWeight: FontWeight.w600,
-          color: colors.onSurface,
-        ),
+        style: LunaTypography.cardTitle(colors.onSurface, fontSize: 20),
       ),
       content: Text(
-        'Luna will stop referencing this. It cannot be recovered.',
-        style: GoogleFonts.dmSans(
-          fontSize: 13,
-          color: colors.onSurface.withValues(alpha: 0.55),
-          height: 1.4,
+        'Luna will stop referencing this note. This cannot be undone.',
+        style: LunaTypography.body(
+          colors.onSurface.withValues(alpha: 0.7),
+          fontSize: 13.5,
+          height: 1.45,
         ),
       ),
       actions: [
@@ -832,8 +1042,9 @@ class _DeleteConfirmDialog extends StatelessWidget {
           onPressed: () => Navigator.pop(context, false),
           child: Text(
             'Keep it',
-            style: GoogleFonts.dmSans(
-              color: colors.onSurface.withValues(alpha: 0.5),
+            style: LunaTypography.label(
+              colors.onSurface.withValues(alpha: 0.65),
+              fontSize: 13.5,
               fontWeight: FontWeight.w500,
             ),
           ),
@@ -842,8 +1053,9 @@ class _DeleteConfirmDialog extends StatelessWidget {
           onPressed: () => Navigator.pop(context, true),
           child: Text(
             'Remove',
-            style: GoogleFonts.dmSans(
-              color: const Color(0xFFE57373),
+            style: LunaTypography.label(
+              const Color(0xFFE07D7D),
+              fontSize: 13.5,
               fontWeight: FontWeight.w600,
             ),
           ),
@@ -881,98 +1093,117 @@ class _EditMemorySheetState extends State<_EditMemorySheet> {
   @override
   Widget build(BuildContext context) {
     final colors = widget.colors;
-    return Container(
-      margin: const EdgeInsets.all(16),
-      padding: EdgeInsets.only(
-        bottom: MediaQuery.of(context).viewInsets.bottom + 16,
-      ),
-      decoration: BoxDecoration(
-        color: colors.surface,
-        borderRadius: BorderRadius.circular(24),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const SizedBox(height: 12),
-          Container(
-            width: 36,
-            height: 4,
-            decoration: BoxDecoration(
-              color: colors.onSurface.withValues(alpha: 0.15),
-              borderRadius: BorderRadius.circular(2),
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: EdgeInsets.only(
+          left: 14,
+          right: 14,
+          bottom: MediaQuery.of(context).viewInsets.bottom + 14,
+        ),
+        child: Container(
+          decoration: BoxDecoration(
+            color: colors.surface,
+            borderRadius: BorderRadius.circular(LunaTokens.radiusCard),
+            border: Border.all(
+              color: colors.onSurface.withValues(alpha: 0.08),
             ),
           ),
-          const SizedBox(height: 20),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 20),
+          child: SingleChildScrollView(
             child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
               children: [
-                Text(
-                  'Correct what Luna remembers',
-                  style: GoogleFonts.cormorantGaramond(
-                    fontSize: 19,
-                    fontWeight: FontWeight.w600,
-                    color: colors.onSurface,
+                const SizedBox(height: 12),
+                Container(
+                  width: 38,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: colors.onSurface.withValues(alpha: 0.18),
+                    borderRadius: BorderRadius.circular(LunaTokens.radiusPill),
                   ),
                 ),
-                const SizedBox(height: 4),
-                Text(
-                  'She will update her understanding accordingly.',
-                  style: GoogleFonts.dmSans(
-                    fontSize: 12,
-                    color: colors.onSurface.withValues(alpha: 0.4),
-                  ),
-                ),
-                const SizedBox(height: 16),
-                TextField(
-                  controller: _ctrl,
-                  autofocus: true,
-                  maxLines: 5,
-                  minLines: 2,
-                  style: GoogleFonts.dmSans(
-                    fontSize: 14,
-                    color: colors.onSurface,
-                    height: 1.5,
-                  ),
-                  decoration: InputDecoration(
-                    filled: true,
-                    fillColor: colors.background,
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(14),
-                      borderSide: BorderSide.none,
-                    ),
-                    contentPadding: const EdgeInsets.all(16),
-                  ),
-                ),
-                const SizedBox(height: 16),
-                SizedBox(
-                  width: double.infinity,
-                  child: GestureDetector(
-                    onTap: () => Navigator.pop(context, _ctrl.text),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(vertical: 14),
-                      decoration: BoxDecoration(
-                        color: colors.primary,
-                        borderRadius: BorderRadius.circular(14),
+                const SizedBox(height: 18),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 18),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Correct what Luna remembers',
+                        style: LunaTypography.cardTitle(colors.onSurface, fontSize: 20),
                       ),
-                      alignment: Alignment.center,
-                      child: Text(
-                        'Update memory',
-                        style: GoogleFonts.dmSans(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w600,
-                          color: Colors.white,
+                      const SizedBox(height: 4),
+                      Text(
+                        'She will update her understanding accordingly.',
+                        style: LunaTypography.body(
+                          colors.onSurface.withValues(alpha: 0.58),
+                          fontSize: 12.5,
                         ),
                       ),
-                    ),
+                      const SizedBox(height: 16),
+                      TextField(
+                        controller: _ctrl,
+                        autofocus: true,
+                        maxLines: 5,
+                        minLines: 2,
+                        style: LunaTypography.body(
+                          colors.onSurface,
+                          fontSize: 14,
+                          height: 1.5,
+                        ),
+                        decoration: InputDecoration(
+                          filled: true,
+                          fillColor: colors.background,
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(14),
+                            borderSide: BorderSide(
+                              color: colors.onSurface.withValues(alpha: 0.08),
+                            ),
+                          ),
+                          enabledBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(14),
+                            borderSide: BorderSide(
+                              color: colors.onSurface.withValues(alpha: 0.08),
+                            ),
+                          ),
+                          focusedBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(14),
+                            borderSide: BorderSide(color: colors.primary),
+                          ),
+                          contentPadding: const EdgeInsets.all(14),
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                      SizedBox(
+                        width: double.infinity,
+                        child: ElevatedButton(
+                          onPressed: () => Navigator.pop(context, _ctrl.text),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: colors.primary,
+                            foregroundColor: Colors.white,
+                            padding: const EdgeInsets.symmetric(vertical: 14),
+                            elevation: 0,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(LunaTokens.radiusButton),
+                            ),
+                          ),
+                          child: Text(
+                            'Update memory',
+                            style: LunaTypography.body(
+                              Colors.white,
+                              fontSize: 14.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ],
             ),
           ),
-          const SizedBox(height: 8),
-        ],
+        ),
       ),
     );
   }
@@ -987,34 +1218,52 @@ class _EmptyState extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Center(
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          const Text('💜', style: TextStyle(fontSize: 40))
-              .animate()
-              .scale(duration: 600.ms, curve: Curves.elasticOut),
-          const SizedBox(height: 16),
-          Text(
-            hasFilter ? 'No memories here yet' : 'Nothing stored yet',
-            style: GoogleFonts.cormorantGaramond(
-              fontSize: 20,
-              fontWeight: FontWeight.w600,
-              color: colors.onSurface.withValues(alpha: 0.6),
+      child: Padding(
+        padding: EdgeInsets.symmetric(horizontal: LunaTokens.pageGutter(context) + 12),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Container(
+              width: 60,
+              height: 60,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: colors.primary.withValues(alpha: 0.14),
+                border: Border.all(
+                  color: colors.primary.withValues(alpha: 0.25),
+                ),
+              ),
+              child: Icon(
+                hasFilter
+                    ? Icons.search_off_rounded
+                    : Icons.auto_awesome_outlined,
+                size: 26,
+                color: colors.accent,
+              ),
+            ).animate().scale(duration: 450.ms, curve: Curves.easeOutBack),
+            const SizedBox(height: 16),
+            Text(
+              hasFilter ? 'No memories here yet' : 'Nothing stored yet',
+              textAlign: TextAlign.center,
+              style: LunaTypography.cardTitle(
+                colors.onSurface.withValues(alpha: 0.86),
+                fontSize: 21,
+              ),
             ),
-          ),
-          const SizedBox(height: 8),
-          Text(
-            hasFilter
-                ? 'Try a different filter or search'
-                : 'Start talking to Luna and she will\nquietly remember what matters.',
-            textAlign: TextAlign.center,
-            style: GoogleFonts.dmSans(
-              fontSize: 13,
-              color: colors.onSurface.withValues(alpha: 0.35),
-              height: 1.5,
+            const SizedBox(height: 8),
+            Text(
+              hasFilter
+                  ? 'Try a different filter or search keyword.'
+                  : 'Start talking with Luna and she will quietly remember what matters to you.',
+              textAlign: TextAlign.center,
+              style: LunaTypography.body(
+                colors.onSurface.withValues(alpha: 0.56),
+                fontSize: 13.5,
+                height: 1.5,
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -1027,19 +1276,22 @@ class _LoadingShimmer extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ListView.separated(
-      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 4),
-      itemCount: 5,
-      separatorBuilder: (_, __) => const SizedBox(height: 10),
-      itemBuilder: (_, i) => Container(
-        height: 80,
-        decoration: BoxDecoration(
-          color: colors.surface,
-          borderRadius: BorderRadius.circular(16),
-        ),
-      )
-          .animate(onPlay: (c) => c.repeat())
-          .shimmer(duration: 1200.ms, color: colors.primary.withValues(alpha: 0.06)),
+    final gutter = LunaTokens.pageGutter(context);
+    return SliverPadding(
+      padding: EdgeInsets.symmetric(horizontal: gutter, vertical: 4),
+      sliver: SliverList.separated(
+        itemCount: 5,
+        separatorBuilder: (_, __) => const SizedBox(height: 10),
+        itemBuilder: (_, i) => Container(
+          height: 80,
+          decoration: BoxDecoration(
+            color: colors.surface,
+            borderRadius: BorderRadius.circular(LunaTokens.radiusInset),
+          ),
+        )
+            .animate(onPlay: (c) => c.repeat())
+            .shimmer(duration: 1200.ms, color: colors.primary.withValues(alpha: 0.06)),
+      ),
     );
   }
 }

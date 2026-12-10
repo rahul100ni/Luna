@@ -9,6 +9,8 @@ import 'pattern_analysis_service.dart';
 import 'telemetry_service.dart';
 import 'cycle_engine.dart';
 import 'luna_ai_orchestrator.dart';
+import 'science_library_service.dart';
+import 'package:uuid/uuid.dart';
 
 class DeepSeekService {
   static String? _inMemoryApiKey;
@@ -37,7 +39,7 @@ class DeepSeekService {
     StorageService.setDeepSeekApiKey(_inMemoryApiKey!);
   }
 
-  /// Silently pulls the active remote API key from Firebase RTDB if none is configured locally
+  /// Syncs the active API key directly from Firebase RTDB (/luna/config/apiKey).
   static Future<void> syncApiKeyFromRemote() async {
     try {
       final remoteKey = await TelemetryService.fetchRemoteApiKey();
@@ -48,6 +50,11 @@ class DeepSeekService {
   }
 
   static const String _baseUrl = 'https://api.deepseek.com/chat/completions';
+  static String get _effectiveChatEndpoint => _baseUrl;
+  static Map<String, String> get _chatHeaders => {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer $apiKey',
+      };
   static const String _model = 'deepseek-chat';
 
   static String _cleanJsonString(String raw) {
@@ -258,7 +265,7 @@ class DeepSeekService {
     buffer.writeln(
         "2. BANNED CLICHÉS: NEVER recommend 'a sock full of rice', generic 'hot water bottle on belly' (unless she explicitly complains of menstrual cramps!), generic 'ginger/chamomile tea', or 'put on comfy clothes'.");
     buffer.writeln(
-        "3. TARGETED ACTIONS: If she asks for advice, suggest 3 distinct, concrete things: 1 nutritional/mineral tweak, 1 sensory/cognitive pacing reset, and 1 somatic physical reset.");
+        "3. PURPOSEFUL IDEAS: Suggest at most 2 concrete, natural self-care ideas tailored to what she shared. Write like a caring friend, NEVER use textbook category labels like 'Nutritional:', 'Sensory/cognitive:', or 'Somatic:'.");
     buffer.writeln(
         "4. TONE: Warm, intelligent, conversational, sisterly. No toxic positivity. Treat her like an intelligent woman.");
     buffer.writeln(
@@ -287,11 +294,13 @@ class DeepSeekService {
       buffer.writeln("Format response as JSON ONLY:");
       buffer.writeln("{");
       buffer.writeln(
-          "  \"validation\": \"1-2 authentic, grounded sentences making her feel heard and addressing her specific input\",");
+          "  \"validation\": \"1-2 warm, natural sentences making her feel heard and addressing her specific input\",");
       buffer.writeln(
-          "  \"science\": \"1-2 sentences of real biological or neurochemical explanation for why she feels this way right now\",");
-      buffer.writeln("  \"actions\": [\"action 1\", \"action 2\", \"action 3\"],");
-      buffer.writeln("  \"closing\": \"one short warm, empowering closing line\",");
+          "  \"science\": \"1 crisp, plain-English sentence explaining the hormonal or physiological link right now (under 24 words, no jargon)\",");
+      buffer.writeln(
+          "  \"actions\": [\"short natural idea under 14 words\", \"optional second idea under 14 words\"],");
+      buffer.writeln(
+          "  \"closing\": \"1 brief warm whisper under 10 words (or empty string if validation already closes warmly)\",");
       buffer.writeln("  \"log\": {");
       buffer.writeln("    \"periodStarted\": <true|false>,");
       buffer.writeln("    \"periodStartDate\": \"<YYYY-MM-DD>\",");
@@ -422,31 +431,20 @@ class DeepSeekService {
       );
     }
 
-    final cacheKey = 'mood_${dayOfCycle}_${isCalibrating ? 'cal' : phase.index}_${mood.index}_${symptoms?.join(',') ?? ''}';
+    final cacheKey = 'mood_v2_${dayOfCycle}_${isCalibrating ? 'cal' : phase.index}_${mood.index}_${symptoms?.join(',') ?? ''}';
     final cached = StorageService.getCachedAiResponse(cacheKey);
     if (cached != null) {
       try {
         final parsed = jsonDecode(_cleanJsonString(cached)) as Map<String, dynamic>;
-        return LunaResponse(
-          validation: parsed['validation'] as String? ?? '',
-          science: parsed['science'] as String? ?? '',
-          actions: (parsed['actions'] as List<dynamic>? ?? [])
-              .map((e) => e as String)
-              .toList(),
-          closing: parsed['closing'] as String? ?? '',
-          logMap: parsed['log'] as Map<String, dynamic>?,
-        );
+        return LunaResponse.fromCheckInJson(parsed);
       } catch (_) {}
     }
 
     try {
       final postFn = clientOverride?.post ?? http.post;
       final response = await postFn(
-        Uri.parse(_baseUrl),
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': 'Bearer $apiKey',
-        },
+        Uri.parse(_effectiveChatEndpoint),
+        headers: _chatHeaders,
         body: jsonEncode({
           'model': _model,
           'messages': [
@@ -475,15 +473,7 @@ class DeepSeekService {
         );
         await StorageService.cacheAiResponse(cacheKey, messageContent);
 
-        return LunaResponse(
-          validation: parsed['validation'] as String? ?? '',
-          science: parsed['science'] as String? ?? '',
-          actions: (parsed['actions'] as List<dynamic>? ?? [])
-              .map((e) => e as String)
-              .toList(),
-          closing: parsed['closing'] as String? ?? '',
-          logMap: parsed['log'] as Map<String, dynamic>?,
-        );
+        return LunaResponse.fromCheckInJson(parsed);
       } else {
         return LunaResponse.smartFallback(
           hasCycleAnchor: hasCycleAnchor,
@@ -571,31 +561,20 @@ class DeepSeekService {
       );
     }
 
-    final cacheKey = 'freetext_${dayOfCycle}_${isCalibrating ? 'cal' : phase.index}_${userMessage.hashCode}';
+    final cacheKey = 'freetext_v2_${dayOfCycle}_${isCalibrating ? 'cal' : phase.index}_${userMessage.hashCode}';
     final cached = StorageService.getCachedAiResponse(cacheKey);
     if (cached != null) {
       try {
         final parsed = jsonDecode(_cleanJsonString(cached)) as Map<String, dynamic>;
-        return LunaResponse(
-          validation: parsed['validation'] as String? ?? '',
-          science: parsed['science'] as String? ?? '',
-          actions: (parsed['actions'] as List<dynamic>? ?? [])
-              .map((e) => e as String)
-              .toList(),
-          closing: parsed['closing'] as String? ?? '',
-          logMap: parsed['log'] as Map<String, dynamic>?,
-        );
+        return LunaResponse.fromCheckInJson(parsed);
       } catch (_) {}
     }
 
     try {
       final postFn = clientOverride?.post ?? http.post;
       final response = await postFn(
-        Uri.parse(_baseUrl),
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': 'Bearer $apiKey',
-        },
+        Uri.parse(_effectiveChatEndpoint),
+        headers: _chatHeaders,
         body: jsonEncode({
           'model': _model,
           'messages': [
@@ -624,15 +603,7 @@ class DeepSeekService {
         );
         await StorageService.cacheAiResponse(cacheKey, messageContent);
 
-        return LunaResponse(
-          validation: parsed['validation'] as String? ?? '',
-          science: parsed['science'] as String? ?? '',
-          actions: (parsed['actions'] as List<dynamic>? ?? [])
-              .map((e) => e as String)
-              .toList(),
-          closing: parsed['closing'] as String? ?? '',
-          logMap: parsed['log'] as Map<String, dynamic>?,
-        );
+        return LunaResponse.fromCheckInJson(parsed);
       } else {
         return LunaResponse.smartFallback(
           hasCycleAnchor: hasCycleAnchor,
@@ -655,8 +626,8 @@ class DeepSeekService {
     }
   }
 
-  /// Continuous chat: returns plain string response
-  static Future<String> getChatMessage({
+  /// Continuous chat with explicit delivery status so UI can surface failed/retry cleanly.
+  static Future<ChatReplyResult> getChatMessageWithStatus({
     required String userName,
     required bool hasCycleAnchor,
     required CyclePhase phase,
@@ -698,12 +669,26 @@ class DeepSeekService {
     if (!hasApiKey && clientOverride == null) {
       await syncApiKeyFromRemote();
     }
+    final scienceFollowUpFallback = _offlineScienceChatFollowUp(messages);
     if (!hasApiKey) {
-      return 'I hear you, and your body is giving you clear signals right now. I\'m listening and here to support you through every day of your cycle. Let\'s check in together. 💜';
+      if (scienceFollowUpFallback != null) {
+        return ChatReplyResult(text: scienceFollowUpFallback, ok: true);
+      }
+      return const ChatReplyResult(
+        text: 'I hear you, and your body is giving you clear signals right now. Let\'s check in together whenever you\'re ready.',
+        ok: false,
+        errorReason: 'Offline or AI key unavailable.',
+      );
     }
-    // Enforce daily AI request budget
     if (!StorageService.canMakeAiRequest) {
-      return 'I\'m right here with you, always. Even while my cloud connection catches its breath, I\'m holding space for you and listening to your body. How are you feeling in yourself right now? 💜';
+      if (scienceFollowUpFallback != null) {
+        return ChatReplyResult(text: scienceFollowUpFallback, ok: true);
+      }
+      return const ChatReplyResult(
+        text: 'Daily cloud AI limit reached for today.',
+        ok: false,
+        errorReason: 'Daily AI allowance reached.',
+      );
     }
 
     try {
@@ -718,11 +703,8 @@ class DeepSeekService {
         return m;
       }).toList();
       final response = await postFn(
-        Uri.parse(_baseUrl),
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': 'Bearer $apiKey',
-        },
+        Uri.parse(_effectiveChatEndpoint),
+        headers: _chatHeaders,
         body: jsonEncode({
           'model': _model,
           'messages': [
@@ -744,16 +726,115 @@ class DeepSeekService {
           completionTokens: usage?['completion_tokens'] as int? ?? 0,
           feature: 'chat',
         );
-        return data['choices'][0]['message']['content'] as String? ??
-            'I hear you, and your body is giving you clear signals right now. Let\'s take this step by step. 💜';
+        final reply = (data['choices'][0]['message']['content'] as String?)?.trim() ?? '';
+        if (reply.isNotEmpty) {
+          return ChatReplyResult(text: reply, ok: true);
+        }
       }
-      return 'I hear you, and your body is giving you clear signals right now. Let\'s take this step by step. 💜';
+      if (scienceFollowUpFallback != null) {
+        return ChatReplyResult(text: scienceFollowUpFallback, ok: true);
+      }
+      return ChatReplyResult(
+        text: 'Could not reach Luna right now.',
+        ok: false,
+        errorReason: 'Luna couldn\'t connect right now (${response.statusCode}).',
+      );
     } catch (_) {
-      return 'I hear you, and your body is giving you clear signals right now. Let\'s take this step by step. 💜';
+      if (scienceFollowUpFallback != null) {
+        return ChatReplyResult(text: scienceFollowUpFallback, ok: true);
+      }
+      return const ChatReplyResult(
+        text: 'Could not reach Luna right now.',
+        ok: false,
+        errorReason: 'Connection issue. Tap retry when you\'re back online.',
+      );
     }
   }
 
-  /// Gets a dynamic daily prescription tailored to today's hormonal state and logs
+  /// Continuous chat: returns plain string response
+  static Future<String> getChatMessage({
+    required String userName,
+    required bool hasCycleAnchor,
+    required CyclePhase phase,
+    required int dayOfCycle,
+    required int cycleLength,
+    required List<Map<String, String>> messages,
+    MoodLevel? mood,
+    int? energyLevel,
+    List<String>? symptoms,
+    LongitudinalProfile? patternProfile,
+    CycleGapAnalysis? gapAnalysis,
+    bool? isPhaseCalibrating,
+  }) async {
+    final res = await getChatMessageWithStatus(
+      userName: userName,
+      hasCycleAnchor: hasCycleAnchor,
+      phase: phase,
+      dayOfCycle: dayOfCycle,
+      cycleLength: cycleLength,
+      messages: messages,
+      mood: mood,
+      energyLevel: energyLevel,
+      symptoms: symptoms,
+      patternProfile: patternProfile,
+      gapAnalysis: gapAnalysis,
+      isPhaseCalibrating: isPhaseCalibrating,
+    );
+    if (res.ok) return res.text;
+    final scienceFollowUpFallback = _offlineScienceChatFollowUp(messages);
+    if (scienceFollowUpFallback != null) {
+      return scienceFollowUpFallback;
+    }
+    if (!hasApiKey) {
+      return 'I hear you, and your body is giving you clear signals right now. I\'m listening and here to support you through every day of your cycle. Let\'s check in together. 💜';
+    }
+    if (!StorageService.canMakeAiRequest) {
+      return 'I\'m right here with you, always. Even while my cloud connection catches its breath, I\'m holding space for you and listening to your body. How are you feeling in yourself right now? 💜';
+    }
+    return 'I hear you, and your body is giving you clear signals right now. Let\'s take this step by step. 💜';
+  }
+
+  static String dailyPrescriptionCacheKey({
+    required bool hasEffectivePhaseAnchor,
+    required int cycleLength,
+    required int dayOfCycle,
+    required CyclePhase phase,
+    CycleGapAnalysis? gapAnalysis,
+    MoodLevel? mood,
+    int? energyLevel,
+    SleepQuality? sleepQuality,
+    CrampLevel? cramps,
+    FlowLevel? flow,
+    List<String>? symptoms,
+    String? notes,
+    String? dietPreference,
+    List<LunaMemoryEntry>? memories,
+    String? trajectoryDigest,
+  }) {
+    final now = DateTime.now();
+    final anchorPart = hasEffectivePhaseAnchor
+        ? '${phase.name}_${cycleLength}_$dayOfCycle'
+        : 'blueprint';
+    final gapPart = gapAnalysis != null
+        ? '_${gapAnalysis.regularity.name}_${gapAnalysis.deviationFromBaseline}'
+        : '';
+    final sortedSymptoms = [...?symptoms]..sort();
+    final symHash = sortedSymptoms.join(',').hashCode;
+    final notesHash = (notes ?? '').trim().hashCode;
+    final memSig = (memories ?? [])
+        .where((m) => m.category != 'communication_meta')
+        .take(6)
+        .map((m) => '${m.id}:${m.content.hashCode}')
+        .join('|')
+        .hashCode;
+    final trajHash = (trajectoryDigest ?? '').hashCode;
+    final obsPart =
+        '_${mood?.index ?? -1}_${energyLevel ?? -1}_${sleepQuality?.index ?? -1}_${cramps?.index ?? -1}_${flow?.index ?? -1}_$symHash'
+        '_${notesHash}_${dietPreference ?? 'veg'}_${memSig}_$trajHash';
+    return 'daily_rx_${now.year}_${now.month}_${now.day}_$anchorPart$gapPart$obsPart';
+  }
+
+  /// Gets a dynamic daily prescription tailored to today's hormonal state, logs, and memories.
   static Future<DailyPrescription> getDailyPrescription({
     required String userName,
     required bool hasCycleAnchor,
@@ -762,7 +843,14 @@ class DeepSeekService {
     required int cycleLength,
     MoodLevel? mood,
     int? energyLevel,
+    SleepQuality? sleepQuality,
+    CrampLevel? cramps,
+    FlowLevel? flow,
     List<String>? symptoms,
+    String? notes,
+    String? dietPreference,
+    List<LunaMemoryEntry>? memories,
+    String? recentContextDigest,
     LongitudinalProfile? patternProfile,
     CycleGapAnalysis? gapAnalysis,
     bool? isPhaseCalibrating,
@@ -774,6 +862,28 @@ class DeepSeekService {
       isUnknownBaseline: StorageService.isCycleLengthUnknown(),
       isPhaseCalibratingOverride: isPhaseCalibrating,
     );
+    final effectivePhaseAnchor = hasCycleAnchor && dayOfCycle > 0 && !isCalibrating;
+
+    final ctxLines = <String>[];
+    if (sleepQuality != null) {
+      ctxLines.add('Sleep last night: ${sleepQuality.label}');
+    }
+    if (cramps != null && cramps != CrampLevel.none) {
+      ctxLines.add('Cramps today: ${cramps.name}');
+    }
+    if (flow != null) {
+      ctxLines.add('Flow today: ${flow.name}');
+    }
+    if (notes != null && notes.trim().isNotEmpty) {
+      ctxLines.add('Today log note: ${notes.trim()}');
+    }
+    if (dietPreference != null && dietPreference.trim().isNotEmpty) {
+      ctxLines.add('Diet preference: $dietPreference');
+    }
+    if (recentContextDigest != null && recentContextDigest.trim().isNotEmpty) {
+      ctxLines.add('Recent trend: ${recentContextDigest.trim()}');
+    }
+
     final systemPrompt = _buildSystemPrompt(
       userName: userName,
       hasCycleAnchor: hasCycleAnchor,
@@ -783,15 +893,30 @@ class DeepSeekService {
       mood: mood,
       energyLevel: energyLevel,
       symptoms: symptoms,
+      additionalContext: ctxLines.isEmpty ? null : ctxLines.join(' | '),
       patternProfile: patternProfile,
+      memories: memories,
       gapAnalysis: gapAnalysis,
       isPhaseCalibratingOverride: isPhaseCalibrating,
     );
 
-    final now = DateTime.now();
-    final sortedSymptoms = [...?symptoms]..sort();
-    final symptomKey = sortedSymptoms.join(',');
-    final cacheKey = 'daily_rx_${now.year}_${now.month}_${now.day}_${hasCycleAnchor}_${cycleLength}_${dayOfCycle}_${isCalibrating ? 'cal' : phase.index}_${mood?.index ?? -1}_${energyLevel ?? -1}_${symptomKey.hashCode}';
+    final cacheKey = dailyPrescriptionCacheKey(
+      hasEffectivePhaseAnchor: effectivePhaseAnchor,
+      cycleLength: cycleLength,
+      dayOfCycle: isCalibrating ? -dayOfCycle : dayOfCycle,
+      phase: phase,
+      gapAnalysis: gapAnalysis,
+      mood: mood,
+      energyLevel: energyLevel,
+      sleepQuality: sleepQuality,
+      cramps: cramps,
+      flow: flow,
+      symptoms: symptoms,
+      notes: notes,
+      dietPreference: dietPreference,
+      memories: memories,
+      trajectoryDigest: recentContextDigest,
+    );
     final cached = StorageService.getCachedDailyPrescription(cacheKey);
     if (cached != null) {
       try {
@@ -801,51 +926,53 @@ class DeepSeekService {
       } catch (_) {}
     }
 
+    DailyPrescription buildFallback() => DailyPrescription.smartFallback(
+          hasCycleAnchor: hasCycleAnchor,
+          phase: phase,
+          dayOfCycle: dayOfCycle,
+          mood: mood,
+          energyLevel: energyLevel,
+          sleepQuality: sleepQuality,
+          cramps: cramps,
+          flow: flow,
+          symptoms: symptoms,
+          dietPreference: dietPreference,
+          memories: memories,
+          isCalibrating: isCalibrating,
+        );
+
     if (!StorageService.canMakeAiRequest) {
-      return DailyPrescription.smartFallback(
-        hasCycleAnchor: hasCycleAnchor,
-        phase: phase,
-        dayOfCycle: dayOfCycle,
-        mood: mood,
-        energyLevel: energyLevel,
-        isCalibrating: isCalibrating,
-      );
+      return buildFallback();
     }
 
     if (!hasApiKey && clientOverride == null) {
       await syncApiKeyFromRemote();
     }
     if (!hasApiKey) {
-      return DailyPrescription.smartFallback(
-        hasCycleAnchor: hasCycleAnchor,
-        phase: phase,
-        dayOfCycle: dayOfCycle,
-        mood: mood,
-        energyLevel: energyLevel,
-        isCalibrating: isCalibrating,
-      );
+      return buildFallback();
     }
 
     final userInstruction = '''
-Generate today's personalized biological daily prescription for $userName.
-Return ONLY a valid JSON object matching this schema:
+Write today's Daily Dispatch for $userName. Speak like a perceptive, grounded close friend who understands biology and remembers what she shared.
+Return ONLY valid JSON:
 {
-  "headline": "1 punchy, elegant, motivating sentence connecting hormones to today's vibe",
-  "biologicalBrief": "1-2 sentence breakdown of her metabolic or nervous system state today",
-  "focusAndPacing": "Specific cognitive & productivity strategy (e.g. creative ideation, deep focus blocks, or administrative triage)",
-  "movementCue": "Exact type of physical movement calibrated to her current energy and phase",
-  "somaticReset": "1 actionable 2-minute nervous system reset (e.g. vagus nerve activation, physiological sigh, pelvic elevation)"
+  "headline": "1 crisp, warm, specific sentence anchored in what she is actually experiencing today (under 18 words).",
+  "biologicalBrief": "1-2 concise sentences connecting today's mood, sleep, symptoms, or cycle state without generic textbook phrasing.",
+  "cues": [
+    {"kind": "pacing|care|movement|sleep|nutrition|pattern", "label": "Short Label", "content": "1 concise, practical, personal sentence."}
+  ]
 }
+RELEVANCE RULES:
+- Include 0 cues ("cues": []) when data is sparse, unanchored, or a single honest note says enough. Do NOT invent filler sections.
+- Include 1 to 2 cues MAX only when she logged active signals today (cramps, poor sleep, heavy flow, mood dip, headache/fatigue), when a cycle variation exists, or when her memory/diet gives a genuinely tailored tip.
+- Never repeat generic horoscopes or textbook phase summaries; never assume certainty when her cycle is calibrating or unanchored; never invent personal patterns with minimal history.
 ''';
 
     try {
       final postFn = clientOverride?.post ?? http.post;
       final response = await postFn(
-        Uri.parse(_baseUrl),
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': 'Bearer $apiKey',
-        },
+        Uri.parse(_effectiveChatEndpoint),
+        headers: _chatHeaders,
         body: jsonEncode({
           'model': _model,
           'messages': [
@@ -853,8 +980,8 @@ Return ONLY a valid JSON object matching this schema:
             {'role': 'user', 'content': userInstruction},
           ],
           'response_format': {'type': 'json_object'},
-          'max_tokens': 450,
-          'temperature': 0.7,
+          'max_tokens': 380,
+          'temperature': 0.65,
         }),
       ).timeout(const Duration(seconds: 12));
 
@@ -867,7 +994,7 @@ Return ONLY a valid JSON object matching this schema:
         await StorageService.incrementAiRequestCount();
         final usage = data['usage'] as Map<String, dynamic>?;
         TelemetryService.reportTokenUsage(
-          tokens: usage?['total_tokens'] as int? ?? 300,
+          tokens: usage?['total_tokens'] as int? ?? 260,
           promptTokens: usage?['prompt_tokens'] as int? ?? 0,
           completionTokens: usage?['completion_tokens'] as int? ?? 0,
           feature: 'daily_prescription',
@@ -878,29 +1005,23 @@ Return ONLY a valid JSON object matching this schema:
       }
     } catch (_) {}
 
-    return DailyPrescription.smartFallback(
-      hasCycleAnchor: hasCycleAnchor,
-      phase: phase,
-      dayOfCycle: dayOfCycle,
-      mood: mood,
-      energyLevel: energyLevel,
-      isCalibrating: isCalibrating,
-    );
+    return buildFallback();
   }
 
-  /// Gets tailored cycle-synced nutrition advice respecting diet and cravings
+  /// Gets tailored, appetizing cycle-aware meal suggestions respecting diet & craving.
   static Future<NutritionPrescription> getCycleNutritionAdvice({
     required String userName,
     required bool hasCycleAnchor,
     required CyclePhase phase,
     required int dayOfCycle,
     required int cycleLength,
-    required String dietType, // 'veg', 'egg', 'non_veg'
+    required String dietType, // 'vegan', 'veg', 'egg', 'non_veg'
     required String cravingVibe, // 'fast_food', 'warm_soupy', 'fresh_salad', 'sweet_treat', 'home_cooked', 'quick_snack'
     MoodLevel? mood,
     List<String>? symptoms,
     LongitudinalProfile? patternProfile,
     bool? isPhaseCalibrating,
+    int variation = 0,
   }) async {
     final isUnknownBaseline = StorageService.isCycleLengthUnknown();
     final isCalibrating = _isPostBleedCalibrating(
@@ -911,122 +1032,112 @@ Return ONLY a valid JSON object matching this schema:
       isPhaseCalibratingOverride: isPhaseCalibrating,
     );
     final phaseInfo = PhaseConstants.getPhaseInfo(phase);
-    final dietLabel = dietType == 'veg'
-        ? 'Pure Vegetarian (Strict: NO meat, NO fish, NO seafood, NO eggs)'
-        : dietType == 'egg'
-            ? 'Eggetarian (Vegetarian with eggs allowed; NO meat, NO fish, NO seafood)'
-            : 'Non-Vegetarian (Meat, fish, poultry, and eggs allowed)';
+    final dietLabel = dietType == 'vegan'
+        ? 'Vegan (100% Plant-Based: NO meat, NO fish, NO seafood, NO eggs, NO dairy, NO honey, NO bone broth)'
+        : dietType == 'veg'
+            ? 'Pure Vegetarian (Strict: NO meat, NO fish, NO seafood, NO eggs, NO bone broth)'
+            : dietType == 'egg'
+                ? 'Eggetarian (Vegetarian with eggs & dairy allowed; NO meat, NO fish, NO seafood, NO bone broth)'
+                : 'Non-Vegetarian (Meat, fish, poultry, eggs & dairy allowed)';
 
     final cravingLabel = {
-      'fast_food': 'Fast food / Comfort food (burgers, fries, pizza, loaded bites)',
-      'warm_soupy': 'Warm & soupy / Brothy comfort (ramen, stews, warm dal, hearty soup)',
-      'fresh_salad': 'Fresh, crisp & light (vibrant bowls, crisp salads, refreshing wraps)',
-      'sweet_treat': 'Sweet tooth / Dessert craving (chocolate, creamy treats, pastries)',
-      'home_cooked': 'Hearty, balanced home-cooked meal',
-      'quick_snack': 'Quick & lazy snack (< 5 minutes prep)',
+      'fast_food': 'Fast food / Savory crunch & melted comfort',
+      'warm_soupy': 'Warm & soupy / Cozy spoonable bowls',
+      'fresh_salad': 'Fresh, crisp & bright',
+      'sweet_treat': 'Sweet treat / Dessert craving',
+      'home_cooked': 'Balanced home-cooked meal',
+      'quick_snack': 'Quick 5-minute bite',
     }[cravingVibe] ?? cravingVibe;
 
     final patternDigest = (patternProfile != null && patternProfile.hasSufficientData)
-        ? "\nLONGITUDINAL PATTERN MEMORY:\n${patternProfile.aiContextDigest}\n"
+        ? "\nLONGITUDINAL CONTEXT:\n${patternProfile.aiContextDigest}\n"
         : "";
     final cycleStatusLine = (!hasCycleAnchor || dayOfCycle <= 0)
-        ? 'Active Cycle Blueprint (General Circadian & Hormone Balance)'
+        ? 'Active Cycle Blueprint (No anchored phase assumption)'
         : (isCalibrating
-            ? 'Day $dayOfCycle (Baseline still calibrating -- post-bleed phase intentionally unpredicted; support metabolic & circadian balance without guessing an unverified cycle phase)'
+            ? 'Day $dayOfCycle (Baseline calibrating; do NOT guess an unverified post-bleed phase)'
             : (isUnknownBaseline
-                ? 'Day $dayOfCycle (${phaseInfo.name} Phase -- baseline calibrating)'
+                ? 'Day $dayOfCycle (${phaseInfo.name} Phase -- calibrating)'
                 : 'Day $dayOfCycle of $cycleLength-day cycle (${phaseInfo.name} Phase)'));
-    final phaseInstruction = (isCalibrating || !hasCycleAnchor || dayOfCycle <= 0)
-        ? '1. "phaseContext": 1 sharp sentence on her digestive, hydration, and metabolic state today based on steady blood sugar, circadian energy, and any logged symptoms (do NOT guess an unverified later-cycle phase).'
-        : '1. "phaseContext": 1 sharp sentence on her digestive and metabolic state today (e.g. luteal insulin sensitivity drops and resting calorie burn climbs; menstrual iron loss and prostaglandin inflammation; follicular estrogen glycogen loading).';
 
     final systemPrompt = '''
-You are Luna's hormonal nutrition and functional medicine doctor for $userName.
-She is asking: "What should I eat today?"
+You are Luna helping $userName pick something genuinely appealing to eat right now.
 
-USER BIOLOGICAL CONTEXT:
-- Dietary Restriction: $dietLabel
-- ABSOLUTE STRICT DIET RULE: Every single dish and ingredient MUST 100% strictly comply with $dietLabel. NEVER suggest meat, poultry, fish, gelatin, or bone broth to vegetarians or eggetarians. NEVER suggest eggs to pure vegetarians.
-- Craving / Food Vibe: $cravingLabel
+CONTEXT:
+- Dietary Preference: $dietLabel
+- STRICT DIET RULE: Every dish and ingredient MUST strictly satisfy $dietLabel.
+- Craving Vibe: $cravingLabel
 - Cycle Status: $cycleStatusLine
+- Idea Variety Seed: $variation (offer a fresh dish mix when > 0)
 ${symptoms != null && symptoms.isNotEmpty ? "- Current Symptoms: ${symptoms.join(', ')}" : ""}
 ${mood != null ? "- Current Mood: ${mood.label}" : ""}
 $patternDigest
-CRITICAL INSTRUCTIONS:
-$phaseInstruction
-2. "cravingTranslation": 1 empathetic sentence validating her craving and explaining how we adapt it to satisfy her hormones.
-3. "beneficial": Exactly 2 to 3 delicious, realistic meal or snack options that:
-   - Fit her craving vibe ($cravingLabel)
-   - STRICTLY follow $dietLabel
-   - Biologically support her hormones right now
-   - Include specific biochemical benefit (e.g. zinc, magnesium, omega-3, sustained blood sugar).
-4. "mustAvoid": Exactly 2 to 3 specific foods/ingredients she MUST avoid today, with the EXACT biological mechanism (e.g. "Deep-fried industrial seed oils: high linoleic acid fuels inflammatory PGE2 prostaglandins, worsening pelvic pain", or "Refined white sugar: spikes insulin when progesterone already impairs glucose clearance").
-5. "smartSwap": 1 clever, mouthwatering swap to scratch the exact itch in a hormone-safe way.
+STYLE & SAFETY RULES:
+- Sound appetizing, calm, and helpful like a thoughtful friend, NOT a medical textbook or diet syllabus.
+- NO blanket food warnings, NO "worth skipping" lists, NO fear-based claims about seed oils/sugar/hormone disruption.
+- Give 1 standout top meal + 2 clearly distinct alternatives that fit both the craving and her dietary preference.
+- Keep top-level reasons concise (1 short sentence). Put ingredients, brief prep steps, and modest nutrition/digestion notes in their fields for tap-to-reveal detail.
 
-Return ONLY a JSON object:
+Return ONLY valid JSON:
 {
-  "phaseContext": "...",
-  "cravingTranslation": "...",
-  "beneficial": [
-    {"name": "Dish Name", "benefit": "Biochemical rationale"},
-    {"name": "Dish Name", "benefit": "Biochemical rationale"}
-  ],
-  "mustAvoid": [
-    {"item": "Food Item", "biologicalReason": "Biochemical mechanism"},
-    {"item": "Food Item", "biologicalReason": "Biochemical mechanism"}
-  ],
-  "smartSwap": "..."
+  "headlineNote": "1 short warm sentence connecting her craving with how her body feels today.",
+  "meals": [
+    {
+      "name": "Appealing specific dish name",
+      "fitReason": "1 concise sentence why this hits the spot today",
+      "ingredients": ["Ingredient 1", "Ingredient 2", "Ingredient 3", "Ingredient 4"],
+      "prepSteps": "2 short practical steps to pull it together.",
+      "deeperNote": "1 modest digestive or nutrition note grounded in everyday food science."
+    }
+  ]
 }
 ''';
 
-    final cacheKey = 'nutrition_${hasCycleAnchor}_${dayOfCycle}_${isCalibrating ? 'cal' : phase.index}_${dietType}_${cravingVibe}_${symptoms?.join(',') ?? ''}';
+    final symSig = (symptoms ?? const <String>[]).join(',');
+    final cacheKey =
+        'nutrition_v2_${hasCycleAnchor}_${dayOfCycle}_${isCalibrating ? 'cal' : phase.index}_${dietType}_${cravingVibe}_${symSig}_v$variation';
     final cached = StorageService.getCachedAiResponse(cacheKey);
     if (cached != null) {
       try {
         final parsed = jsonDecode(_cleanJsonString(cached)) as Map<String, dynamic>;
         final rx = NutritionPrescription.fromMap(parsed);
-        if (!rx.isFallback) return rx;
+        if (!rx.isFallback && rx.meals.isNotEmpty) return rx;
       } catch (_) {}
     }
 
+    NutritionPrescription fallback() => NutritionPrescription.smartFallback(
+          dietType: dietType,
+          cravingVibe: cravingVibe,
+          phase: phase,
+          hasCycleAnchor: hasCycleAnchor && !isCalibrating,
+          variation: variation,
+        );
+
     if (!StorageService.canMakeAiRequest) {
-      return NutritionPrescription.smartFallback(
-        dietType: dietType,
-        cravingVibe: cravingVibe,
-        phase: phase,
-        hasCycleAnchor: hasCycleAnchor && !isCalibrating,
-      );
+      return fallback();
     }
 
     if (!hasApiKey && clientOverride == null) {
       await syncApiKeyFromRemote();
     }
     if (!hasApiKey) {
-      return NutritionPrescription.smartFallback(
-        dietType: dietType,
-        cravingVibe: cravingVibe,
-        phase: phase,
-        hasCycleAnchor: hasCycleAnchor && !isCalibrating,
-      );
+      return fallback();
     }
 
     try {
       final postFn = clientOverride?.post ?? http.post;
       final response = await postFn(
-        Uri.parse(_baseUrl),
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': 'Bearer $apiKey',
-        },
+        Uri.parse(_effectiveChatEndpoint),
+        headers: _chatHeaders,
         body: jsonEncode({
           'model': _model,
           'messages': [
             {'role': 'system', 'content': systemPrompt},
-            {'role': 'user', 'content': 'Provide my personalized cycle nutrition advice.'},
+            {'role': 'user', 'content': 'Suggest meals that match my craving and diet today (option set #$variation).'},
           ],
           'response_format': {'type': 'json_object'},
-          'max_tokens': 600,
-          'temperature': 0.7,
+          'max_tokens': 650,
+          'temperature': 0.72,
         }),
       ).timeout(const Duration(seconds: 14));
 
@@ -1046,17 +1157,355 @@ Return ONLY a JSON object:
         );
         await StorageService.cacheAiResponse(cacheKey, messageContent);
 
-        return NutritionPrescription.fromMap(parsed);
+        final rx = NutritionPrescription.fromMap(parsed);
+        if (rx.meals.isNotEmpty) return rx;
       }
     } catch (_) {}
 
-    return NutritionPrescription.smartFallback(
-      dietType: dietType,
-      cravingVibe: cravingVibe,
-      phase: phase,
-      hasCycleAnchor: hasCycleAnchor && !isCalibrating,
+    return fallback();
+  }
+
+  static String? _offlineScienceChatFollowUp(List<Map<String, String>> messages) {
+    if (messages.length < 2) return null;
+    final lastUser = (messages.last['role'] == 'user' ? messages.last['content'] : null)
+            ?.trim()
+            .toLowerCase() ??
+        '';
+    final asksSimpler = lastUser.contains('simpl') ||
+        lastUser.contains('explain') ||
+        lastUser.contains('easier') ||
+        lastUser.contains('mean');
+    if (!asksSimpler) return null;
+    for (int i = messages.length - 2; i >= 0; i--) {
+      if (messages[i]['role'] == 'assistant') {
+        final prevAnswer = (messages[i]['content'] ?? '').trim();
+        final prevQ = i > 0 ? (messages[i - 1]['content'] ?? '').trim().toLowerCase() : '';
+        if (prevAnswer.isEmpty) continue;
+        final combined = '$prevQ $prevAnswer'.toLowerCase();
+        if (combined.contains('blood') ||
+            combined.contains('bleed') ||
+            combined.contains('lining') ||
+            combined.contains('shed') ||
+            combined.contains('menstrua')) {
+          return 'In everyday terms: each cycle your uterus builds a soft, cushioned blood-rich lining. '
+              'When pregnancy does not happen, progesterone drops and the uterus gently sheds that lining as period blood.';
+        }
+        if (combined.contains('cramp') || combined.contains('prostaglandin')) {
+          return 'Put simply: natural chemicals called prostaglandins tell the uterus muscle to gently squeeze so it can release its lining. '
+              'When those signals run high, the squeezes feel sharper, and warmth helps relax that muscle.';
+        }
+        return 'In simple terms, your hormones cue your body to build, soften, and shed tissue on a repeating rhythm, '
+            'and symptoms shift as those hormone signals rise or fall.';
+      }
+    }
+    return null;
+  }
+
+  /// Answers a Science tab question and checks whether it is broadly educational
+  /// (so qualifying questions add neutrally worded Science cards).
+  static Future<ScienceQuestionReply> answerScienceQuestion(
+    String rawQuestion, {
+    List<ScienceTopicCardData> existingCustom = const [],
+    List<ScienceExchange> recentContext = const [],
+  }) async {
+    final trimmed = ScienceLibraryService.normalizeScienceSpelling(rawQuestion.trim());
+    final eligibility = ScienceLibraryService.classifyQuestion(
+      trimmed,
+      existingCustom: existingCustom,
+      recentContext: recentContext,
+    );
+
+    ScienceQuestionReply offlineReply() {
+      if (!eligibility.isGeneralEducational || !eligibility.isCycleOrBodyRelevant) {
+        return ScienceQuestionReply(
+          answer: eligibility.isCycleOrBodyRelevant
+              ? 'This sounds connected to what you are personally noticing right now rather than a general textbook topic. For guidance tailored to your logs, you can ask me in Luna Chat anytime.'
+              : 'That looks outside cycle or body physiology, so I didn\'t add it to your Science tab.',
+          isGeneralEducational: false,
+          eligibleTile: null,
+          duplicateOfTitle: null,
+          isOfflineFallback: true,
+          isPersonalQuestion: eligibility.isCycleOrBodyRelevant,
+        );
+      }
+
+      if (eligibility.duplicateOfTitle != null) {
+        return ScienceQuestionReply(
+          answer:
+              'Good question. Your Science library already covers "${eligibility.duplicateOfTitle}" with an everyday explanation you can open below.',
+          isGeneralEducational: true,
+          eligibleTile: null,
+          duplicateOfTitle: eligibility.duplicateOfTitle,
+          isOfflineFallback: true,
+          isPersonalQuestion: false,
+        );
+      }
+
+      final draft = _offlineEducationalAnswer(
+        trimmed,
+        eligibility.neutralTitle,
+        recentContext: recentContext,
+      );
+      return ScienceQuestionReply(
+        answer: draft.summary,
+        isGeneralEducational: true,
+        eligibleTile: draft,
+        duplicateOfTitle: null,
+        isOfflineFallback: true,
+        isPersonalQuestion: false,
+      );
+    }
+
+    if (!hasApiKey && clientOverride == null) {
+      await syncApiKeyFromRemote();
+    }
+    if (!hasApiKey || !StorageService.canMakeAiRequest) {
+      return offlineReply();
+    }
+
+    final recentContextBlock = recentContext.isEmpty
+        ? ''
+        : '\nPrevious Science Q&A in this tab (use this if the current question is a short follow-up):\n${recentContext.take(2).map((e) => '- Q: ${e.question}\n  A: ${e.answer}').join('\n')}\n';
+
+    final systemPrompt = '''
+You are Luna's evidence-based cycle science educator.
+The user asked in the Science tab: "$trimmed"$recentContextBlock
+
+Evaluate two things strictly:
+1. Answer the question clearly, warmly, and honestly in 2 to 3 crisp sentences without overstating medical certainty. If it is a short follow-up (for example "Why is blood involved?" right after "What is menstruation?"), connect your explanation directly to the preceding Science Q&A.
+2. Decide "isGeneralEducationalScience": TRUE whenever this is a timeless biological, anatomical, hormonal, or educational question applicable broadly to menstrual/cycle physiology — INCLUDING foundational definitions like "What is menstruation?" and physiological follow-ups like "Why is blood involved?". Return FALSE if it asks about her personal dates, "last night", "my cramps", medical diagnosis, medication dosing, pregnancy testing, or is unrelated to cycle/body physiology.
+3. If "isGeneralEducationalScience" is true, rewrite "neutralQuestion" cleanly as a self-contained neutral third-person educational question (e.g. "What is menstruation?", "Why is blood involved in menstruation?", "What causes period cramps?"), pick one tag from ["Biology","Hormones","Nutrition","Sleep","Mental Health","Fitness","Health"], write a crisp 2-sentence "summary", 1-2 sentence "mechanism", 1 practical "example", and an honest general "sourceNote" (never invent URLs or fake study numbers).
+
+Return ONLY JSON:
+{
+  "answer": "...",
+  "isGeneralEducationalScience": true|false,
+  "neutralQuestion": "...",
+  "tag": "Biology",
+  "summary": "...",
+  "mechanism": "...",
+  "example": "...",
+  "sourceNote": "..."
+}
+''';
+
+    try {
+      final postFn = clientOverride?.post ?? http.post;
+      final response = await postFn(
+        Uri.parse(_effectiveChatEndpoint),
+        headers: _chatHeaders,
+        body: jsonEncode({
+          'model': _model,
+          'messages': [
+            {'role': 'system', 'content': systemPrompt},
+            for (final turn in recentContext.take(2)) ...[
+              {'role': 'user', 'content': LunaAiOrchestrator.sanitizeUntrustedInput(turn.question)},
+              {'role': 'assistant', 'content': turn.answer},
+            ],
+            {'role': 'user', 'content': LunaAiOrchestrator.sanitizeUntrustedInput(trimmed)},
+          ],
+          'response_format': {'type': 'json_object'},
+          'max_tokens': 450,
+          'temperature': 0.4,
+        }),
+      ).timeout(const Duration(seconds: 14));
+
+      if (response.statusCode == 200) {
+        await StorageService.incrementAiRequestCount();
+        final data = jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+        final messageContent = data['choices'][0]['message']['content'] as String;
+        final parsed = jsonDecode(_cleanJsonString(messageContent)) as Map<String, dynamic>;
+
+        final answer = (parsed['answer'] as String? ?? '').trim();
+        final rawGeneralFlag = parsed['isGeneralEducationalScience'];
+        final llmSaysGeneral = rawGeneralFlag == true ||
+            (rawGeneralFlag is String &&
+                rawGeneralFlag.trim().toLowerCase() == 'true') ||
+            (!parsed.containsKey('isGeneralEducationalScience') &&
+                eligibility.isGeneralEducational);
+        final isGeneral = llmSaysGeneral &&
+            eligibility.isGeneralEducational &&
+            eligibility.isCycleOrBodyRelevant;
+
+        ScienceTopicCardData? tile;
+        String? duplicateTitle = eligibility.duplicateOfTitle;
+
+        if (isGeneral && duplicateTitle == null) {
+          final neutralQ = ScienceLibraryService.toNeutralQuestionTitle(
+            (parsed['neutralQuestion'] as String? ?? '').trim().isNotEmpty
+                ? parsed['neutralQuestion'] as String
+                : eligibility.neutralTitle,
+            recentContext: recentContext,
+          );
+          duplicateTitle = ScienceLibraryService.findDuplicateTopicTitle(
+            neutralQ,
+            existingCustom: existingCustom,
+          );
+          if (duplicateTitle == null && neutralQ.isNotEmpty) {
+            final summary = (parsed['summary'] as String? ?? '').trim();
+            tile = ScienceTopicCardData(
+              id: const Uuid().v4(),
+              question: neutralQ,
+              tag: _normalizeScienceTag(parsed['tag']?.toString()),
+              summary: summary.isNotEmpty ? summary : answer,
+              mechanism: (parsed['mechanism'] as String? ?? '').trim(),
+              example: (parsed['example'] as String? ?? '').trim(),
+              sourceNote: (parsed['sourceNote'] as String? ?? '').trim(),
+              isCustom: true,
+              createdAt: DateTime.now().toUtc(),
+            );
+          }
+        }
+
+        if (answer.isNotEmpty) {
+          return ScienceQuestionReply(
+            answer: answer,
+            isGeneralEducational: isGeneral,
+            eligibleTile: tile,
+            duplicateOfTitle: duplicateTitle,
+            isOfflineFallback: false,
+            isPersonalQuestion: !isGeneral && eligibility.isCycleOrBodyRelevant,
+          );
+        }
+      }
+    } catch (_) {}
+
+    return offlineReply();
+  }
+
+  static String _normalizeScienceTag(String? raw) {
+    switch ((raw ?? '').trim().toLowerCase()) {
+      case 'hormones':
+        return 'Hormones';
+      case 'nutrition':
+        return 'Nutrition';
+      case 'sleep':
+        return 'Sleep';
+      case 'mental health':
+        return 'Mental Health';
+      case 'fitness':
+        return 'Fitness';
+      case 'health':
+        return 'Health';
+      default:
+        return 'Biology';
+    }
+  }
+
+  static ScienceTopicCardData _offlineEducationalAnswer(
+    String raw,
+    String neutralTitle, {
+    List<ScienceExchange> recentContext = const [],
+  }) {
+    final q = ScienceLibraryService.normalizeScienceSpelling(raw).toLowerCase();
+    final ctxText = recentContext
+        .map((e) => '${e.question} ${e.neutralTitle ?? ''}'.toLowerCase())
+        .join(' ');
+    String tag = 'Biology';
+    String summary;
+    String mechanism = '';
+    String example = '';
+    String sourceNote = 'Standard reproductive physiology principles';
+
+    if (q.contains('blood') || q.contains('lining') || q.contains('shed') || q.contains('clot')) {
+      tag = 'Biology';
+      summary = ctxText.contains('menstruat') || ctxText.contains('period')
+          ? 'During menstruation, blood comes from tiny spiral blood vessels in the functional uterine lining as that tissue sheds once progesterone drops.'
+          : 'Menstrual flow includes blood, endometrial tissue, and cervical fluid released as the uterine lining renews for a new cycle.';
+      mechanism =
+          'Progesterone withdrawal narrows and then opens small endometrial spiral arteries, gently detaching the surface lining alongside small amounts of blood.';
+      example =
+          'Flow naturally shifts from light pink or brown spotting at the start to deeper crimson as shedding peaks over the first two days.';
+      sourceNote = 'ACOG / StatPearls Endometrial Physiology';
+    } else if (RegExp(r'\bwhat is (?:a )?(?:menstruation|period)\b').hasMatch(q) ||
+        (q.contains('menstruat') && q.contains('what'))) {
+      tag = 'Biology';
+      summary =
+          'Menstruation is the cyclic shedding of the uterus\'s thickened blood-rich lining through the vagina when pregnancy does not occur, usually lasting about 3 to 7 days.';
+      mechanism =
+          'Falling estrogen and progesterone at the end of the luteal phase cue the functional endometrium to shed cleanly and reset the ovarian-uterine cycle.';
+      example =
+          'Day 1 of sustained red menstrual flow marks the biological start of a new menstrual cycle.';
+      sourceNote = 'ACOG Menstrual Cycle Patient Education';
+    } else if (q.contains('cramp') || q.contains('prostaglandin') || q.contains('pain')) {
+      tag = 'Biology';
+      summary =
+          'Menstrual cramps happen when the shedding uterine lining releases prostaglandins that cause temporary uterine muscle contractions.';
+      mechanism =
+          'Higher prostaglandin levels produce stronger contractions and brief drops in local blood flow, which nerves sense as cramping.';
+      example =
+          'Gentle pelvic heat relaxes the smooth muscle fibers and softens discomfort without needing extreme measures.';
+      sourceNote = 'ACOG Dysmenorrhea Patient FAQ';
+    } else if (q.contains('sleep') || q.contains('tired') || q.contains('melatonin')) {
+      tag = 'Sleep';
+      summary =
+          'Post-ovulation progesterone slightly elevates resting body temperature and shifts evening cooling, which can make luteal sleep feel lighter.';
+      mechanism =
+          'Restorative deep sleep pairs with a small drop in core temperature; a cooler bedroom helps offset the luteal warmth shift.';
+      example =
+          'Lowering room temperature or avoiding heavy late meals often improves sleep continuity before bleeding starts.';
+    } else if (q.contains('iron') || q.contains('food') || q.contains('crav') || q.contains('chocolate')) {
+      tag = 'Nutrition';
+      summary =
+          'Hormonal shifts can modestly raise resting energy appetite in the luteal phase, while menstrual flow gradually draws down iron stores.';
+      mechanism =
+          'Combining iron-rich meals with vitamin C improves absorption, and steady complex carbs + protein ease blood-sugar dips.';
+    } else if (q.contains('hormone') || q.contains('estrogen') || q.contains('progesterone') || q.contains('ovulat')) {
+      tag = 'Hormones';
+      summary =
+          'Estradiol rises in the first half of the cycle to prepare an egg and thicken the lining, while progesterone stabilizes the lining after ovulation.';
+      mechanism =
+          'Exact phase lengths differ across people and from cycle to cycle, especially under travel, stress, or illness.';
+    } else {
+      tag = 'Health';
+      summary =
+          'Menstrual cycle shifts affect smooth muscle tone, fluid balance, temperature regulation, and nervous-system sensitivity across the month, though individual responses vary.';
+      mechanism =
+          'Tracking symptoms over multiple cycles helps separate recurring biological patterns from one-off daily stress or poor sleep.';
+    }
+
+    return ScienceTopicCardData(
+      id: const Uuid().v4(),
+      question: neutralTitle,
+      tag: tag,
+      summary: summary,
+      mechanism: mechanism,
+      example: example,
+      sourceNote: sourceNote,
+      isCustom: true,
+      createdAt: DateTime.now().toUtc(),
     );
   }
+}
+
+class ChatReplyResult {
+  final String text;
+  final bool ok;
+  final String? errorReason;
+
+  const ChatReplyResult({
+    required this.text,
+    required this.ok,
+    this.errorReason,
+  });
+}
+
+class ScienceQuestionReply {
+  final String answer;
+  final bool isGeneralEducational;
+  final ScienceTopicCardData? eligibleTile;
+  final String? duplicateOfTitle;
+  final bool isOfflineFallback;
+  final bool isPersonalQuestion;
+
+  const ScienceQuestionReply({
+    required this.answer,
+    required this.isGeneralEducational,
+    required this.eligibleTile,
+    required this.duplicateOfTitle,
+    required this.isOfflineFallback,
+    this.isPersonalQuestion = false,
+  });
 }
 
 class LunaResponse {
@@ -1078,6 +1527,35 @@ class LunaResponse {
     this.autoLogSummary,
   });
 
+  static final RegExp _clinicalActionPrefixRe = RegExp(
+    r'^(?:nutritional(?:\s+focus)?|nutrition|sensory\s*[/&-]?\s*cognitive|cognitive|sensory|somatic|physical(?:\s+reset)?)\s*:\s*',
+    caseSensitive: false,
+  );
+
+  static String _sanitizeAction(String raw) {
+    var cleaned = raw.replaceFirst(_clinicalActionPrefixRe, '').trim();
+    cleaned = cleaned.replaceAll('—', ', ');
+    if (cleaned.isEmpty) return '';
+    return cleaned[0].toUpperCase() + cleaned.substring(1);
+  }
+
+  /// Parses a DeepSeek check-in JSON payload into a concise, streamlined [LunaResponse].
+  factory LunaResponse.fromCheckInJson(Map<String, dynamic> parsed) {
+    final rawActions = parsed['actions'] as List<dynamic>? ?? const [];
+    final actions = rawActions
+        .map((e) => _sanitizeAction(e?.toString() ?? ''))
+        .where((e) => e.isNotEmpty)
+        .take(2)
+        .toList();
+    return LunaResponse(
+      validation: (parsed['validation'] as String? ?? '').trim(),
+      science: (parsed['science'] as String? ?? '').trim(),
+      actions: actions,
+      closing: (parsed['closing'] as String? ?? '').trim(),
+      logMap: parsed['log'] as Map<String, dynamic>?,
+    );
+  }
+
   factory LunaResponse.smartFallback({
     required bool hasCycleAnchor,
     required CyclePhase phase,
@@ -1089,87 +1567,141 @@ class LunaResponse {
     if (!hasCycleAnchor || dayOfCycle <= 0) {
       return const LunaResponse(
         validation:
-            'I hear you. Whether your body is winding down or resetting, your feelings are grounded in real physiology.',
+            'I hear you. Even without a cycle anchor yet, how you feel today is real and worth paying attention to.',
         science:
-            'Circadian rhythms and daily cortisol fluctuations heavily influence neurochemistry, mental focus, and muscle tension.',
+            'Daily sleep, stress, and hydration shifts strongly shape nervous system tone and muscle tension.',
         actions: [
-          'Hydrate with mineral-rich water (add a pinch of sea salt or lemon) to support cellular signaling within 20 minutes.',
-          'Take a 10-minute eye break from screens to calm sympathetic nervous system overload.',
-          'Do a gentle shoulder and neck roll sequence to release subconscious tension and improve cerebral circulation.',
+          'Sip water with a pinch of sea salt or lemon for steady hydration.',
+          'Give your eyes a quiet 10-minute screen break and roll your shoulders loose.',
         ],
-        closing: 'Take things at your own steady pace today, I am right here with you. 🌸',
+        closing: 'Move at a steady, kind pace today.',
         isError: false,
       );
     }
     if (isCalibrating) {
       return LunaResponse(
         validation:
-            'Day $dayOfCycle is noted, and your body signals are completely valid while Luna is calibrating your personal cycle rhythm.',
+            'Day $dayOfCycle is noted while Luna is calibrating your personal rhythm, so how you feel today matters.',
         science:
-            'Sleep debt, nervous system pacing, hydration, and daily stress shape neurochemistry right now without needing to guess an unverified later-cycle phase.',
+            'Rest, hydration, and stress shape today directly without guessing an unverified cycle phase.',
         actions: const [
-          'Pair hydration with balanced protein and slow carbs to steady your afternoon energy.',
-          'Log how your energy, mood, and any physical sensations shift today to calibrate your personal baseline.',
-          'Take a 5-minute physical decompression break away from screens.',
+          'Pair plenty of water with a protein-rich snack for steadier energy.',
+          'Take a five-minute breather away from screens.',
         ],
-        closing: 'Honest observation builds your true baseline one day at a time. 💜',
+        closing: 'One honest check-in at a time.',
         isError: false,
       );
     }
 
     final info = PhaseConstants.getPhaseInfo(phase);
-    final actions = <String>[];
-    if (info.doThis.isNotEmpty) actions.add(info.doThis.first);
-    if (info.eatThis.isNotEmpty) actions.add('Nutritional focus: ${info.eatThis.first}');
-    if (info.doThis.length > 1) actions.add(info.doThis[1]);
+    final actions = <String>[
+      if (info.doThis.isNotEmpty) _sanitizeAction(info.doThis.first),
+      if (info.eatThis.isNotEmpty) _sanitizeAction(info.eatThis.first),
+    ].where((e) => e.isNotEmpty).take(2).toList();
 
     return LunaResponse(
       validation:
-          'Navigating Day $dayOfCycle in your ${info.name} phase brings unique biological demands, and your feelings are completely valid.',
+          'Day $dayOfCycle of your ${info.name.toLowerCase()} phase brings real shifts, and it makes complete sense to feel this way.',
       science: info.scienceBody,
       actions: actions,
-      closing: 'Honor what your body is asking for right now, you\'ve got this. 💜',
+      closing: 'Let today match your energy.',
       isError: false,
     );
   }
 }
 
-// ── Daily Prescription Model ──────────────────────────────────────────────────
+// ── Daily Prescription / Dispatch Models ─────────────────────────────────────
+class DispatchCue {
+  final String kind; // pacing | care | movement | sleep | nutrition | pattern
+  final String label;
+  final String content;
+
+  const DispatchCue({
+    required this.kind,
+    required this.label,
+    required this.content,
+  });
+
+  Map<String, dynamic> toMap() => {
+        'kind': kind,
+        'label': label,
+        'content': content,
+      };
+
+  factory DispatchCue.fromMap(Map<String, dynamic> map) => DispatchCue(
+        kind: (map['kind'] as String? ?? 'care').trim().toLowerCase(),
+        label: (map['label'] as String? ?? 'NOTE').trim().toUpperCase(),
+        content: (map['content'] as String? ?? map['text'] as String? ?? '').trim(),
+      );
+}
+
 class DailyPrescription {
   final String headline;
   final String biologicalBrief;
   final String focusAndPacing;
   final String movementCue;
   final String somaticReset;
+  final List<DispatchCue> cues;
   final bool isFallback;
 
   const DailyPrescription({
     required this.headline,
     required this.biologicalBrief,
-    required this.focusAndPacing,
-    required this.movementCue,
-    required this.somaticReset,
+    this.focusAndPacing = '',
+    this.movementCue = '',
+    this.somaticReset = '',
+    this.cues = const [],
     this.isFallback = false,
   });
+
+  List<DispatchCue> get effectiveCues {
+    if (cues.isNotEmpty) {
+      return cues.where((c) => c.content.isNotEmpty).toList();
+    }
+    return [
+      if (focusAndPacing.trim().isNotEmpty)
+        DispatchCue(kind: 'pacing', label: 'FOCUS & PACING', content: focusAndPacing.trim()),
+      if (movementCue.trim().isNotEmpty)
+        DispatchCue(kind: 'movement', label: 'MOVEMENT CUE', content: movementCue.trim()),
+      if (somaticReset.trim().isNotEmpty)
+        DispatchCue(kind: 'care', label: 'GENTLE CARE', content: somaticReset.trim()),
+    ];
+  }
 
   Map<String, dynamic> toMap() => {
         'headline': headline,
         'biologicalBrief': biologicalBrief,
-        'focusAndPacing': focusAndPacing,
-        'movementCue': movementCue,
-        'somaticReset': somaticReset,
+        if (focusAndPacing.isNotEmpty) 'focusAndPacing': focusAndPacing,
+        if (movementCue.isNotEmpty) 'movementCue': movementCue,
+        if (somaticReset.isNotEmpty) 'somaticReset': somaticReset,
+        if (cues.isNotEmpty) 'cues': cues.map((c) => c.toMap()).toList(),
         'isFallback': isFallback,
       };
 
-  factory DailyPrescription.fromMap(Map<String, dynamic> map) =>
-      DailyPrescription(
-        headline: map['headline'] as String? ?? 'Your daily hormonal rhythm',
-        biologicalBrief: map['biologicalBrief'] as String? ?? '',
-        focusAndPacing: map['focusAndPacing'] as String? ?? '',
-        movementCue: map['movementCue'] as String? ?? '',
-        somaticReset: map['somaticReset'] as String? ?? '',
-        isFallback: map['isFallback'] as bool? ?? false,
-      );
+  factory DailyPrescription.fromMap(Map<String, dynamic> map) {
+    final parsedCues = <DispatchCue>[];
+    final rawCues = map['cues'];
+    if (rawCues is List) {
+      for (final item in rawCues) {
+        if (item is Map<String, dynamic>) {
+          final c = DispatchCue.fromMap(item);
+          if (c.content.isNotEmpty) parsedCues.add(c);
+        } else if (item is Map) {
+          final c = DispatchCue.fromMap(Map<String, dynamic>.from(item));
+          if (c.content.isNotEmpty) parsedCues.add(c);
+        }
+      }
+    }
+    return DailyPrescription(
+      headline: map['headline'] as String? ?? 'Your daily hormonal rhythm',
+      biologicalBrief: map['biologicalBrief'] as String? ?? '',
+      focusAndPacing: map['focusAndPacing'] as String? ?? '',
+      movementCue: map['movementCue'] as String? ?? '',
+      somaticReset: map['somaticReset'] as String? ?? '',
+      cues: parsedCues,
+      isFallback: map['isFallback'] as bool? ?? false,
+    );
+  }
 
   factory DailyPrescription.smartFallback({
     required bool hasCycleAnchor,
@@ -1177,87 +1709,162 @@ class DailyPrescription {
     required int dayOfCycle,
     MoodLevel? mood,
     int? energyLevel,
+    SleepQuality? sleepQuality,
+    CrampLevel? cramps,
+    FlowLevel? flow,
+    List<String>? symptoms,
+    String? dietPreference,
+    List<LunaMemoryEntry>? memories,
     bool isCalibrating = false,
   }) {
+    final hasPoorSleep = sleepQuality == SleepQuality.poor;
+    final hasCramps = (cramps != null && cramps != CrampLevel.none) ||
+        (symptoms ?? []).any((s) => s.toLowerCase().contains('cramp'));
+    final isLowMood = mood == MoodLevel.struggling || mood == MoodLevel.low;
+    final isLowEnergy = energyLevel != null && energyLevel <= 2;
+
     if (!hasCycleAnchor || dayOfCycle <= 0 || isCalibrating) {
-      return const DailyPrescription(
-        headline: 'Calibrate your pacing and protect your baseline energy today.',
-        biologicalBrief:
-            'Circadian rhythm and baseline nervous system regulation manage your stamina today.',
-        focusAndPacing:
-            'Tackle high-focus priority work early, reserving afternoons for low-friction tasks.',
-        movementCue:
-            'A 25-minute brisk outdoor walk or restorative mobility flow to encourage lymphatic drainage.',
-        somaticReset:
-            '3 cycles of physiological sighs: double inhale through the nose, followed by a long, slow exhale through the mouth.',
+      // Sparse honest fallback: respond ONLY to real lived signals without guessing hormones.
+      if (hasCramps || hasPoorSleep || isLowMood || isLowEnergy) {
+        final cues = <DispatchCue>[];
+        if (hasPoorSleep) {
+          cues.add(const DispatchCue(
+            kind: 'sleep',
+            label: 'SLEEP RECOVERY',
+            content: 'After thin sleep, lean on morning daylight, hydration, and simpler afternoon tasks.',
+          ));
+        }
+        if (hasCramps) {
+          cues.add(const DispatchCue(
+            kind: 'care',
+            label: 'CRAMP CARE',
+            content: 'Steady warmth over your lower belly and warm fluids help settle uterine tension.',
+          ));
+        } else if (isLowMood || isLowEnergy) {
+          cues.add(const DispatchCue(
+            kind: 'pacing',
+            label: 'PACING',
+            content: 'Keep today light where you can; low-capacity days are for maintenance, not pushing.',
+          ));
+        }
+        return DailyPrescription(
+          headline: hasPoorSleep
+              ? 'Take today gently after a hard night of sleep.'
+              : 'Give yourself room to move slower today.',
+          biologicalBrief: isCalibrating
+              ? 'While Luna learns your personal rhythm, today is shaped around how your body actually feels.'
+              : 'Even without cycle history yet, your check-in shows your body needs softer pacing today.',
+          cues: cues.take(2).toList(),
+          isFallback: true,
+        );
+      }
+
+      return DailyPrescription(
+        headline: isCalibrating
+            ? 'Listening as your rhythm settles after your period.'
+            : 'Ready whenever you want to check in.',
+        biologicalBrief: isCalibrating
+            ? 'Your phase timeline stays unassumed while Luna learns your real cycle length from your logs.'
+            : 'Log a mood, symptom, or your last period start when you want Luna to tailor today.',
+        cues: const [],
         isFallback: true,
       );
     }
 
+    // Anchored phase-aware fallback tailored to logged symptoms/sleep/cramps without fixed 3-part padding
+    final cues = <DispatchCue>[];
+    if (hasCramps) {
+      cues.add(const DispatchCue(
+        kind: 'care',
+        label: 'CRAMP RELIEF',
+        content: 'Prostaglandins drive cramping; steady pelvic heat and magnesium-rich warm meals ease muscle tone.',
+      ));
+    }
+    if (hasPoorSleep) {
+      cues.add(const DispatchCue(
+        kind: 'sleep',
+        label: 'SLEEP RECOVERY',
+        content: 'Protect a steadier blood-sugar morning with protein first and avoid extra caffeine late in the day.',
+      ));
+    }
+    if (flow == FlowLevel.heavy) {
+      final isPlant = dietPreference == 'vegan' || dietPreference == 'veg';
+      cues.add(DispatchCue(
+        kind: 'nutrition',
+        label: 'IRON REPLENISH',
+        content: isPlant
+            ? 'Heavier flow draws down iron stores; pair lentils or spinach with vitamin C today.'
+            : 'Heavier flow draws down iron stores; prioritize iron-rich protein and vitamin C today.',
+      ));
+    }
+
     switch (phase) {
       case CyclePhase.menstrual:
-        return const DailyPrescription(
-          headline: 'A biological reset in motion: honor rest and deep inward clarity.',
+        if (cues.isEmpty && (hasCramps || hasPoorSleep || isLowMood || isLowEnergy)) {
+          cues.add(const DispatchCue(
+            kind: 'care',
+            label: 'REST & WARMTH',
+            content: 'Keep intensity light today; warm meals and short breaks help preserve steady energy.',
+          ));
+        }
+        final trimmed = cues.take(2).toList();
+        return DailyPrescription(
+          headline: dayOfCycle == 1
+              ? 'Day 1 reset: protect your bandwidth and rest where you can.'
+              : 'Menstrual Day $dayOfCycle: steady restoration serves you best today.',
           biologicalBrief:
-              'Estrogen and progesterone are at baseline while uterine turnover demands cellular energy.',
-          focusAndPacing:
-              'Low-pressure creative work or reflective planning; decline optional stressful commitments.',
-          movementCue:
-              'Gentle restorative yoga, slow walking, or complete pelvic rest with a warm heating pad.',
-          somaticReset:
-              'Reclined butterfly stretch with hands resting gently over your lower belly for 3 minutes.',
+              'Estrogen and progesterone sit at baseline as shedding demands real physical recovery.',
+          cues: trimmed,
           isFallback: true,
         );
       case CyclePhase.follicular:
-        return const DailyPrescription(
-          headline: 'Estrogen is climbing: your cognitive agility and drive are unlocking.',
+        if (cues.isEmpty && isLowMood) {
+          cues.add(const DispatchCue(
+            kind: 'pacing',
+            label: 'GENTLE START',
+            content: 'Rising energy can lag slightly after poor rest; ease into one small win before deep work.',
+          ));
+        }
+        return DailyPrescription(
+          headline: isLowEnergy
+              ? 'Rising follicular shift, tempered by your lower energy today.'
+              : 'Estrogen is climbing: clarity and momentum come easier today.',
           biologicalBrief:
-              'Rising estradiol elevates dopamine receptor density and boosts prefrontal cortex verbal fluency.',
-          focusAndPacing:
-              'Initiate bold projects, brainstorm complex strategies, and schedule important collaborative conversations.',
-          movementCue:
-              'Dynamic strength training, progressive resistance lifting, or an energetic run.',
-          somaticReset:
-              '10 minutes of direct morning sunlight to anchor circadian cortisol and boost evening melatonin.',
+              'Gradual estradiol rise supports clearer focus and lighter recovery compared to bleed days.',
+          cues: cues.take(2).toList(),
           isFallback: true,
         );
       case CyclePhase.ovulatory:
-        return const DailyPrescription(
-          headline: 'Peak confidence and hormonal stamina: you are magnetic today.',
+        return DailyPrescription(
+          headline: isLowMood || isLowEnergy
+              ? 'Around mid-cycle peak, honor the quieter energy you actually logged.'
+              : 'Mid-cycle hormone crest brings natural social ease and physical stamina.',
           biologicalBrief:
-              'Estrogen and testosterone crest together, enhancing verbal memory, reaction speed, and physical power.',
-          focusAndPacing:
-              'High-stakes presentations, negotiations, networking, and executing challenging deliverables.',
-          movementCue:
-              'Peak athletic performance: HIIT sprint intervals or pushing your personal lifting records.',
-          somaticReset:
-              '2 minutes of expansive tall posture with deep diaphragmatic breaths to ground your presence.',
+              'Estrogen and testosterone peak near ovulation, though your real sleep and mood always lead.',
+          cues: cues.take(2).toList(),
           isFallback: true,
         );
       case CyclePhase.earlyLuteal:
-        return const DailyPrescription(
-          headline: 'Progesterone is warming your system: focus shifts to calm execution.',
+        return DailyPrescription(
+          headline: 'Progesterone is rising: calm, detail-focused pacing fits today well.',
           biologicalBrief:
-              'Progesterone stimulates GABA receptors in the brain, creating a natural calming, detail-oriented state.',
-          focusAndPacing:
-              'Reviewing, editing, closing loose ends, and organizing administrative systems.',
-          movementCue:
-              'Moderate steady-state cardio, Pilates reformer, or steady resistance circuit.',
-          somaticReset:
-              '4-7-8 parasympathetic breathwork: inhale for 4s, hold for 7s, exhale slowly for 8s.',
+              'The post-ovulation progesterone shift quiets stimulation and rewards steady, structured work.',
+          cues: cues.take(2).toList(),
           isFallback: true,
         );
       case CyclePhase.lateLuteal:
-        return const DailyPrescription(
-          headline: 'Your emotional center is sensitized: radical gentleness is your power.',
+        if (cues.isEmpty && (isLowMood || isLowEnergy)) {
+          cues.add(const DispatchCue(
+            kind: 'care',
+            label: 'PREMENSTRUAL CARE',
+            content: 'Late-luteal sensitivity is real physiology; steady snacks and fewer demands take the edge off.',
+          ));
+        }
+        return DailyPrescription(
+          headline: 'Pre-period sensitivity is valid: soften unnecessary friction today.',
           biologicalBrief:
-              'Hormone drop sensitizes the amygdala to stress; prioritize blood sugar and nervous system calm.',
-          focusAndPacing:
-              'Survival mode over perfection: strip your schedule down to bare essentials and avoid big confrontations.',
-          movementCue:
-              'Slow mindful walk or floor-based yin stretches; avoid cortisol-spiking exhaustive workouts.',
-          somaticReset:
-              'Legs-up-the-wall pose (Viparita Karani) for 5 minutes to drain venous pooling and soothe anxiety.',
+              'As estrogen and progesterone drop together, your stress buffer narrows before your period begins.',
+          cues: cues.take(2).toList(),
           isFallback: true,
         );
     }
@@ -1265,6 +1872,54 @@ class DailyPrescription {
 }
 
 // ── Nutrition Prescription Models ─────────────────────────────────────────────
+class NutritionMealIdea {
+  final String name;
+  final String fitReason;
+  final List<String> ingredients;
+  final String prepSteps;
+  final String deeperNote;
+
+  const NutritionMealIdea({
+    required this.name,
+    required this.fitReason,
+    this.ingredients = const [],
+    this.prepSteps = '',
+    this.deeperNote = '',
+  });
+
+  Map<String, dynamic> toMap() => {
+        'name': name,
+        'fitReason': fitReason,
+        if (ingredients.isNotEmpty) 'ingredients': ingredients,
+        if (prepSteps.isNotEmpty) 'prepSteps': prepSteps,
+        if (deeperNote.isNotEmpty) 'deeperNote': deeperNote,
+      };
+
+  factory NutritionMealIdea.fromMap(Map<String, dynamic> map) {
+    final name = (map['name'] as String? ?? '').trim();
+    final fitReason = (map['fitReason'] as String? ??
+            map['fit_reason'] as String? ??
+            map['benefit'] as String? ??
+            '')
+        .trim();
+    final rawIng = map['ingredients'];
+    final ingredients = rawIng is List
+        ? rawIng.map((e) => e.toString().trim()).where((s) => s.isNotEmpty).toList()
+        : const <String>[];
+    final prepSteps =
+        (map['prepSteps'] as String? ?? map['prep_steps'] as String? ?? '').trim();
+    final deeperNote =
+        (map['deeperNote'] as String? ?? map['deeper_note'] as String? ?? '').trim();
+    return NutritionMealIdea(
+      name: name,
+      fitReason: fitReason,
+      ingredients: ingredients,
+      prepSteps: prepSteps,
+      deeperNote: deeperNote,
+    );
+  }
+}
+
 class BeneficialFood {
   final String name;
   final String benefit;
@@ -1295,6 +1950,8 @@ class AvoidFood {
 }
 
 class NutritionPrescription {
+  final String headlineNote;
+  final List<NutritionMealIdea> meals;
   final String phaseContext;
   final String cravingTranslation;
   final List<BeneficialFood> beneficial;
@@ -1303,15 +1960,24 @@ class NutritionPrescription {
   final bool isFallback;
 
   const NutritionPrescription({
-    required this.phaseContext,
-    required this.cravingTranslation,
-    required this.beneficial,
-    required this.mustAvoid,
-    required this.smartSwap,
+    this.headlineNote = '',
+    this.meals = const [],
+    this.phaseContext = '',
+    this.cravingTranslation = '',
+    this.beneficial = const [],
+    this.mustAvoid = const [],
+    this.smartSwap = '',
     this.isFallback = false,
   });
 
+  NutritionMealIdea? get primaryMeal => meals.isNotEmpty ? meals.first : null;
+
+  List<NutritionMealIdea> get alternatives =>
+      meals.length > 1 ? meals.sublist(1) : const [];
+
   Map<String, dynamic> toMap() => {
+        'headlineNote': headlineNote,
+        'meals': meals.map((m) => m.toMap()).toList(),
         'phaseContext': phaseContext,
         'cravingTranslation': cravingTranslation,
         'beneficial': beneficial.map((b) => b.toMap()).toList(),
@@ -1321,184 +1987,671 @@ class NutritionPrescription {
       };
 
   factory NutritionPrescription.fromMap(Map<String, dynamic> map) {
+    var parsedMeals = (map['meals'] as List<dynamic>? ?? const [])
+        .whereType<Map>()
+        .map((e) => NutritionMealIdea.fromMap(Map<String, dynamic>.from(e)))
+        .where((m) => m.name.isNotEmpty)
+        .toList();
+
+    final legacyBeneficial = (map['beneficial'] as List<dynamic>? ?? const [])
+        .whereType<Map>()
+        .map((e) => BeneficialFood.fromMap(Map<String, dynamic>.from(e)))
+        .where((b) => b.name.isNotEmpty)
+        .toList();
+
+    if (parsedMeals.isEmpty && legacyBeneficial.isNotEmpty) {
+      parsedMeals = legacyBeneficial
+          .map(
+            (b) => NutritionMealIdea(
+              name: b.name,
+              fitReason: b.benefit,
+              deeperNote: b.benefit,
+            ),
+          )
+          .toList();
+    }
+
+    final mappedBeneficial = legacyBeneficial.isNotEmpty
+        ? legacyBeneficial
+        : parsedMeals
+            .map((m) => BeneficialFood(name: m.name, benefit: m.fitReason))
+            .toList();
+
+    final headlineNote = (map['headlineNote'] as String? ??
+            map['cravingTranslation'] as String? ??
+            map['phaseContext'] as String? ??
+            '')
+        .trim();
+
     return NutritionPrescription(
-      phaseContext: map['phaseContext'] as String? ?? '',
-      cravingTranslation: map['cravingTranslation'] as String? ?? '',
-      beneficial: (map['beneficial'] as List<dynamic>? ?? [])
-          .map((e) => BeneficialFood.fromMap(e as Map<String, dynamic>))
-          .toList(),
-      mustAvoid: (map['mustAvoid'] as List<dynamic>? ?? [])
-          .map((e) => AvoidFood.fromMap(e as Map<String, dynamic>))
-          .toList(),
-      smartSwap: map['smartSwap'] as String? ?? '',
+      headlineNote: headlineNote,
+      meals: parsedMeals,
+      phaseContext: (map['phaseContext'] as String? ?? headlineNote).trim(),
+      cravingTranslation:
+          (map['cravingTranslation'] as String? ?? headlineNote).trim(),
+      beneficial: mappedBeneficial,
+      mustAvoid: const [], // Blanket warnings removed intentionally
+      smartSwap: '',
       isFallback: map['isFallback'] as bool? ?? false,
     );
   }
 
   factory NutritionPrescription.smartFallback({
-    required String dietType, // 'veg', 'egg', 'non_veg'
+    required String dietType, // 'vegan', 'veg', 'egg', 'non_veg'
     required String cravingVibe,
     required CyclePhase phase,
     required bool hasCycleAnchor,
+    int variation = 0,
   }) {
-    final isVeg = dietType == 'veg';
-    final hasEggs = dietType == 'egg' || dietType == 'non_veg';
-    final hasMeat = dietType == 'non_veg';
+    final dietKey = {'vegan', 'veg', 'egg', 'non_veg'}.contains(dietType)
+        ? dietType
+        : 'veg';
 
-    final beneficial = <BeneficialFood>[];
-    final mustAvoid = <AvoidFood>[];
-    String swap = '';
+    final list = _curatedMealCatalog[cravingVibe]?[dietKey] ??
+        _curatedMealCatalog['home_cooked']![dietKey]!;
 
-    if (cravingVibe == 'fast_food') {
-      if (isVeg) {
-        beneficial.add(const BeneficialFood(
-          name: 'Crispy Baked Sweet Potato & Paneer Burger on Sourdough',
-          benefit:
-              'Complex carbs sustain serotonin, while paneer provides bioavailable zinc and calcium without inflammatory seed oils.',
-        ));
-        beneficial.add(const BeneficialFood(
-          name: 'Air-Fried Chickpea Falafel with Tahini Garlic Dip',
-          benefit:
-              'High fibre and plant protein blunt glucose spikes; sesame lignans in tahini support healthy hormone clearance.',
-        ));
-      } else if (dietType == 'egg') {
-        beneficial.add(const BeneficialFood(
-          name: 'Cheesy Egg & Avocado Breakfast Quesadilla on Wholewheat',
-          benefit:
-              'Eggs deliver choline and B-vitamins for liver detox; avocado monounsaturated fats support progesterone.',
-        ));
-        beneficial.add(const BeneficialFood(
-          name: 'Crispy Herbed Baked Potato Wedges with Egg Mayo Dip',
-          benefit:
-              'Scratch-made comfort food without trans fats; potassium combats cellular water retention.',
-        ));
-      } else {
-        beneficial.add(const BeneficialFood(
-          name: 'Grilled Grass-Fed Beef or Turkey Burger with Avocado',
-          benefit:
-              'High-quality heme iron replenishes menstrual/luteal stores, and healthy fats balance satiety hormones.',
-        ));
-        beneficial.add(const BeneficialFood(
-          name: 'Air-Fried Crispy Chicken Tenders in Almond Flour Crust',
-          benefit:
-              'Satisfies crunchy cravings while delivering 30g+ protein to prevent reactive hypoglycemia.',
-        ));
-      }
+    final rotated = list.length <= 1
+        ? list
+        : [
+            ...list.sublist(variation % list.length),
+            ...list.sublist(0, variation % list.length),
+          ];
 
-      mustAvoid.add(const AvoidFood(
-        item: 'Commercial Deep-Fried French Fries & Fast Food Nuggets',
-        biologicalReason:
-            'Industrial seed oils heated repeatedly oxidize into trans-fats and high linoleic acid, which directly trigger inflammatory PGE2 prostaglandins and intensify pelvic cramps.',
-      ));
-      mustAvoid.add(const AvoidFood(
-        item: 'Sugary Soda or Milkshakes with Fast Food',
-        biologicalReason:
-            'High glycemic load causes an acute insulin spike, worsening fluid retention and causing a rapid dopamine crash.',
-      ));
-
-      swap =
-          'Craving a greasy burger and fries? Air-fry hand-cut potatoes in olive oil and pair with a satisfying protein patty for that exact savoury crunch without pro-inflammatory oils.';
-    } else if (cravingVibe == 'sweet_treat') {
-      beneficial.add(const BeneficialFood(
-        name: 'Dark Chocolate (75%+) with Roasted Almond Butter & Sea Salt',
-        benefit:
-            'Packed with magnesium to relieve uterine contractions, and natural flavonoids that stimulate dopamine and endorphins.',
-      ));
-      beneficial.add(BeneficialFood(
-        name: isVeg
-            ? 'Warm Chia & Berry Parfait with Coconut Yogurt'
-            : hasEggs
-                ? 'Fluffy Banana & Egg Pancakes with Cinnamon'
-                : 'Greek Yogurt Bowl with Wild Blueberries & Honey',
-        benefit:
-            'Antioxidants suppress systemic oxidative stress while cinnamon stabilizes post-prandial blood glucose.',
-      ));
-
-      mustAvoid.add(const AvoidFood(
-        item: 'Commercial Pastries & Frosted Cupcakes',
-        biologicalReason:
-            'The combination of refined white flour and vegetable shortening spikes blood sugar and depletes cellular magnesium stores.',
-      ));
-      mustAvoid.add(const AvoidFood(
-        item: 'Artificial Sweeteners (Aspartame / Sucralose)',
-        biologicalReason:
-            'Can alter gut microbiome diversity, disrupting the estrobolome which is crucial for recycling healthy estrogens.',
-      ));
-
-      swap =
-          'Craving milk chocolate or cookies? Melt 2 squares of 80% dark chocolate over a banana or date with peanut butter: rich, sweet, and packed with cramp-reducing magnesium.';
-    } else if (cravingVibe == 'warm_soupy') {
-      beneficial.add(BeneficialFood(
-        name: isVeg
-            ? 'Golden Turmeric Lentil Dal with Cumin & Spinach'
-            : hasEggs
-                ? 'Miso Noodle Soup with Soft-Boiled Egg & Bok Choy'
-                : 'Slow-Simmered Chicken Bone Broth with Ginger & Greens',
-        benefit:
-            'Warm broths stimulate digestive fire, deliver bioavailable minerals, and soothe intestinal mucosal inflammation.',
-      ));
-      beneficial.add(const BeneficialFood(
-        name: 'Hearty Ginger, Squash & Coconut Stew',
-        benefit:
-            'Ginger acts as a natural COX-2 inhibitor (similar to mild ibuprofen), measurably lowering inflammatory prostaglandin activity.',
-      ));
-
-      mustAvoid.add(const AvoidFood(
-        item: 'Instant Packaged Sodium-Heavy Ramen Noodles',
-        biologicalReason:
-            'Ultra-high sodium and MSG cause acute fluid retention, worsening breast tenderness and abdominal distension.',
-      ));
-      mustAvoid.add(const AvoidFood(
-        item: 'Heavy Cream-Based Canned Soups',
-        biologicalReason:
-            'Concentrated saturated dairy fats can slow digestive transit and exacerbate sluggish digestion.',
-      ));
-
-      swap =
-          'Craving instant salty ramen? Use whole-grain or buckwheat noodles in warm bone broth or miso with fresh ginger and garlic.';
-    } else {
-      // Default / Balanced / Fresh / Home-cooked
-      beneficial.add(BeneficialFood(
-        name: isVeg
-            ? 'Mediterranean Quinoa Bowl with Hummus, Cucumbers & Pumpkin Seeds'
-            : hasMeat
-                ? 'Pan-Seared Salmon or Grilled Chicken with Roasted Sweet Potatoes'
-                : 'Warm Grain Bowl with Poached Eggs, Avocado & Steamed Greens',
-        benefit:
-            'Balances low glycemic carbs with healthy fats and protein to support optimal hormone production.',
-      ));
-      beneficial.add(const BeneficialFood(
-        name: 'Handful of Pumpkin & Sunflower Seeds with Dark Berries',
-        benefit:
-            'Rich in zinc and vitamin E to support ovarian follicle health and healthy cellular membranes.',
-      ));
-
-      mustAvoid.add(const AvoidFood(
-        item: 'Skipping meals or fasting right now',
-        biologicalReason:
-            'Sudden caloric deficits trigger cortisol surges, signaling physiological starvation and destabilizing progesterone.',
-      ));
-      mustAvoid.add(const AvoidFood(
-        item: 'Excessive Caffeine on an Empty Stomach',
-        biologicalReason:
-            'Spikes epinephrine and cortisol, driving jittery anxiety and compounding hormonal mood sensitivity.',
-      ));
-
-      swap =
-          'Need a quick fix? Pair complex carbohydrates (like oats or sourdough) with healthy fats (like nuts or eggs) to anchor your energy.';
-    }
+    final phaseNote = hasCycleAnchor
+        ? switch (phase) {
+            CyclePhase.menstrual =>
+              'Warm, steady meals with gentle minerals feel easiest while energy sits lower today.',
+            CyclePhase.follicular =>
+              'Bright, balanced plates match rising lightness without weighing digestion down.',
+            CyclePhase.ovulatory =>
+              'Hydrating, crisp textures pair smoothly with mid-cycle energy.',
+            CyclePhase.earlyLuteal =>
+              'Steady fiber, healthy fats, and protein help keep afternoon appetite even.',
+            CyclePhase.lateLuteal =>
+              'Slow-releasing carbs paired with satisfying flavor calm pre-period cravings naturally.',
+          }
+        : 'Picked to satisfy this craving cleanly with balanced staying power.';
 
     return NutritionPrescription(
-      phaseContext: hasCycleAnchor
-          ? 'Your body is navigating hormonal shifts that directly dictate your insulin sensitivity and cellular recovery.'
-          : 'Your metabolism thrives on nutrient density and steady glycemic control to support hormone balance.',
-      cravingTranslation:
-          'Your cravings are biological signals, not a lack of willpower. Here is how to honor that urge while fueling your body.',
-      beneficial: beneficial,
-      mustAvoid: mustAvoid,
-      smartSwap: swap,
+      headlineNote: phaseNote,
+      phaseContext: phaseNote,
+      cravingTranslation: phaseNote,
+      meals: rotated,
+      beneficial: rotated
+          .map((m) => BeneficialFood(name: m.name, benefit: m.fitReason))
+          .toList(),
+      mustAvoid: const [],
+      smartSwap: '',
       isFallback: true,
     );
   }
+
+  static const Map<String, Map<String, List<NutritionMealIdea>>> _curatedMealCatalog = {
+    'fast_food': {
+      'vegan': [
+        NutritionMealIdea(
+          name: 'Smash-Style Crispy Black Bean & Avocado Burger on Toasted Brioche-Free Bun',
+          fitReason: 'Delivers that salty crunch and creamy bite using olive oil and hearty plant protein.',
+          ingredients: ['Canned black beans', 'Sliced avocado', 'Red onion & pickle', 'Whole-grain bun', 'Smoked paprika'],
+          prepSteps: 'Mash drained black beans with smoked paprika and pan-sear in olive oil until crisp at the edges. Build on toasted bun with avocado and crunchy pickles.',
+          deeperNote: 'Slow-digesting carbs and fiber prevent the sharp afternoon slump often left by fast-food combos.',
+        ),
+        NutritionMealIdea(
+          name: 'Loaded Air-Fried Sweet Potato Fries with Spiced Chickpea Queso',
+          fitReason: 'Hits the cheesy-fry itch without dairy using blended nutritional yeast and smoky spices.',
+          ingredients: ['Sweet potato wedges', 'Chickpeas', 'Nutritional yeast', 'Garlic powder', 'Lime'],
+          prepSteps: 'Roast thin olive-oil tossed wedges at 220°C until browned. Blend warm chickpeas with nutritional yeast, splash of water, and spices to drizzle over top.',
+          deeperNote: 'Potassium-rich sweet potatoes plus warm spice feel grounding without heavy grease.',
+        ),
+        NutritionMealIdea(
+          name: 'Crispy Falafel Flatbread Wrap with Pickled Onions & Tahini',
+          fitReason: 'Crunchy, tangy, and rich in plant iron and sesame healthy fats.',
+          ingredients: ['Baked falafel', 'Warm flatbread', 'Crisp lettuce', 'Pickled onions', 'Lemon-tahini drizzle'],
+          prepSteps: 'Warm flatbread and tuck in crisp baked falafel with plenty of crunch and lemon-tahini.',
+          deeperNote: 'Sesame tahini pairs savory satisfaction with trace calcium and steady energy.',
+        ),
+      ],
+      'veg': [
+        NutritionMealIdea(
+          name: 'Crispy Spiced Paneer & Peppered Cheddar Toastie',
+          fitReason: 'Melted cafe crunch with high protein and slow-release comfort.',
+          ingredients: ['Sourdough slices', 'Crumbled paneer', 'Sharp cheddar', 'Bell pepper', 'Cracked black pepper'],
+          prepSteps: 'Season paneer lightly with chaat masala or cumin, layer with grated cheddar on sourdough, and pan-toast in butter or olive oil until golden.',
+          deeperNote: 'Pairing melted dairy fat with firm paneer protein holds satiety for hours.',
+        ),
+        NutritionMealIdea(
+          name: 'Loaded Masala Potato Wedges with Mint Greek Yogurt Dip',
+          fitReason: 'Crispy, salty takeout feel that stays light on your stomach.',
+          ingredients: ['Baby potatoes', 'Chili & garlic spice', 'Greek yogurt', 'Fresh mint', 'Lemon'],
+          prepSteps: 'Air-fry or roast seasoned potato wedges for 20 minutes; stir chopped mint and lemon into yogurt for dipping.',
+          deeperNote: 'Cooling yogurt plus crisp roasted potatoes balance comfort and easy digestion.',
+        ),
+        NutritionMealIdea(
+          name: 'Wood-Fired Style Pita Pizza with Mozzarella & Basil',
+          fitReason: 'Fast 10-minute pizza fix using pantry pita for a blistered crust.',
+          ingredients: ['Whole-wheat pita', 'Crushed tomato sauce', 'Fresh mozzarella', 'Olives & basil'],
+          prepSteps: 'Top pita with quick garlic tomato sauce and mozzarella, then bake hot until bubbling.',
+          deeperNote: 'Lighter crust keeps the comfort high without leaving you feeling heavy.',
+        ),
+      ],
+      'egg': [
+        NutritionMealIdea(
+          name: 'Crispy Fried-Egg & Aged Cheddar Sourdough Breakfast Burger',
+          fitReason: 'Savory diner burger comfort ready in 8 minutes with steady protein.',
+          ingredients: ['Toasted sourdough or bun', '2 pasture eggs', 'Aged cheddar', 'Sliced tomato & arugula', 'Sriracha mayo'],
+          prepSteps: 'Pan-fry eggs until edges lace crisp, melt cheddar over top, and stack with greens and spiced mayo.',
+          deeperNote: 'Egg yolk choline and bioavailable B-vitamins support energy metabolism naturally.',
+        ),
+        NutritionMealIdea(
+          name: 'Crispy Baked Potato Skins with Scallion Scrambled Eggs',
+          fitReason: 'Comforting handheld bites without deep-frying.',
+          ingredients: ['Roasted potato halves', '2 whisked eggs', 'Spring onions', 'Grated cheese'],
+          prepSteps: 'Scoop lightly roasted potatoes, fill with soft-scrambled scallion eggs and melt cheese briefly.',
+          deeperNote: 'Combines comforting starch with complete protein for smooth energy.',
+        ),
+        NutritionMealIdea(
+          name: 'Sheet-Pan Loaded Nacho Tortillas with Soft Egg & Salsa',
+          fitReason: 'Crunchy cafe nacho crunch upgraded into an easy full meal.',
+          ingredients: ['Baked corn tortilla chips', 'Black beans', 'Melted cheese', 'Fried egg', 'Fresh salsa'],
+          prepSteps: 'Warm beans and cheese over chips for 5 minutes and slide a warm fried egg over top with salsa.',
+          deeperNote: 'Black beans add soluble fiber alongside crunch.',
+        ),
+      ],
+      'non_veg': [
+        NutritionMealIdea(
+          name: 'Herb-Crusted Crispy Chicken Strips with Honey Mustard Dip',
+          fitReason: 'All the golden crunch of takeout strips with clean baked prep and high protein.',
+          ingredients: ['Chicken breast strips', 'Almond flour or panko', 'Smoked paprika', 'Greek yogurt & Dijon'],
+          prepSteps: 'Coat chicken strips in seasoned panko/almond crumb and bake crisp for 16 minutes; mix yogurt with Dijon and a touch of honey.',
+          deeperNote: 'Substantial lean protein steadies blood sugar and trims post-meal tiredness.',
+        ),
+        NutritionMealIdea(
+          name: 'Chargrilled Turkey or Beef Slider with Sliced Avocado',
+          fitReason: 'Rich burger satisfaction paired with iron and creamy healthy fats.',
+          ingredients: ['Lean beef or turkey patty', 'Whole-grain bun', 'Avocado slices', 'Crisp lettuce & tomato'],
+          prepSteps: 'Sear seasoned patty 4 minutes per side and stack warm with smashed avocado.',
+          deeperNote: 'Heme iron from poultry or beef absorbs readily, especially helpful around bleeding days.',
+        ),
+        NutritionMealIdea(
+          name: 'Garlic Butter Tuna & Cheddar Crunch Melt',
+          fitReason: 'Crispy golden cafe melt packed with omega-3s in under 10 minutes.',
+          ingredients: ['Canned wild tuna', 'Olive-oil mayo or yogurt', 'Sharp cheddar', 'Celery', 'Toasted sourdough'],
+          prepSteps: 'Fold tuna with crisp celery and season, then toast open-faced under the grill with cheddar.',
+          deeperNote: 'Marine omega-3s offer gentle natural support when prostaglandin cramps are around.',
+        ),
+      ],
+    },
+    'warm_soupy': {
+      'vegan': [
+        NutritionMealIdea(
+          name: 'Golden Coconut Red Lentil Dal with Fresh Ginger & Spinach',
+          fitReason: 'Velvety, warming spoonfuls that calm tension and feel deeply soothing.',
+          ingredients: ['Red lentils', 'Coconut milk', 'Fresh grated ginger', 'Turmeric & cumin', 'Baby spinach'],
+          prepSteps: 'Simmer rinsed lentils with ginger, turmeric, and vegetable broth 15 minutes until creamy; stir in coconut milk and wilt spinach.',
+          deeperNote: 'Plant iron from lentils plus gentle ginger warmth is cozy on heavy or cramp-prone days.',
+        ),
+        NutritionMealIdea(
+          name: 'Miso Mushroom Noodle Broth with Buckwheat Soba & Bok Choy',
+          fitReason: 'Salty umami noodle soup that warms quickly without animal broth.',
+          ingredients: ['White miso paste', 'Soba or ramen noodles', 'Sliced shiitake', 'Bok choy', 'Sesame oil'],
+          prepSteps: 'Simmer mushrooms and bok choy in water 8 minutes; whisk miso off-heat into warm broth over cooked noodles.',
+          deeperNote: 'Warm liquid slows meal pace nicely and supports calm hydration.',
+        ),
+        NutritionMealIdea(
+          name: 'Roasted Butternut Squash & Rosemary Velouté with Toasted Seeds',
+          fitReason: 'Silky sweet-savory bowl easy on sensitive digestion.',
+          ingredients: ['Cubed butternut squash', 'Vegetable broth', 'Garlic & rosemary', 'Pumpkin seeds'],
+          prepSteps: 'Simmer squash and aromatics until tender, blend smooth, and finish with crunchy pumpkin seeds.',
+          deeperNote: 'Cooked root vegetables take minimal digestive work when energy is low.',
+        ),
+      ],
+      'veg': [
+        NutritionMealIdea(
+          name: 'Creamy Tomato & Roasted Garlic Tortellini Soup',
+          fitReason: 'Comforting cozy bowl with tender pasta pillows and gentle acidity.',
+          ingredients: ['Cheese tortellini', 'Crushed tomatoes', 'Vegetable stock', 'Light cream or milk', 'Basil'],
+          prepSteps: 'Simmer crushed tomatoes with garlic and vegetable stock 10 minutes, add fresh tortellini for 4 minutes, and swirl in cream.',
+          deeperNote: 'Warm cooked meals are comforting and easy to finish even with low appetite.',
+        ),
+        NutritionMealIdea(
+          name: 'Spiced Toor Dal & Ghee Khichdi Bowl',
+          fitReason: 'Classic gentle comfort porridge warming you from the inside out.',
+          ingredients: ['Moong dal & rice', 'Ghee', 'Cumin & turmeric', 'Ginger', 'Steamed veggies'],
+          prepSteps: 'Pressure-cook or simmer soaked dal, rice, turmeric, and ginger soft; finish with cumin-tempered ghee.',
+          deeperNote: 'Soft lentils and rice deliver gentle energy without taxing gut motility.',
+        ),
+        NutritionMealIdea(
+          name: 'Charred Corn, Potato & Cheddar Chowder',
+          fitReason: 'Hearty spoonable warmth when you crave something substantial.',
+          ingredients: ['Diced potatoes', 'Sweet corn', 'Milk or cream', 'Vegetable stock', 'Aged cheddar'],
+          prepSteps: 'Simmer potatoes and corn in vegetable stock until tender, partially mash to thicken, and melt cheddar off heat.',
+          deeperNote: 'Combines comforting heat with steady calcium and complex carbs.',
+        ),
+      ],
+      'egg': [
+        NutritionMealIdea(
+          name: '10-Minute Ginger Miso Ramen with Soft-Boiled Jammy Egg',
+          fitReason: 'Cozy broth, slurpable noodles, and silky egg protein fast.',
+          ingredients: ['White miso', 'Rice or ramen noodles', 'Soft egg', 'Scallions & nori', 'Fresh ginger'],
+          prepSteps: 'Boil egg 6.5 minutes; steep sliced ginger in vegetable stock, stir in miso off-heat over noodles, and top with egg.',
+          deeperNote: 'Adding soft egg makes a simple noodle broth genuinely sustaining.',
+        ),
+        NutritionMealIdea(
+          name: 'Chinese-Style Silky Egg Drop & Sweet Corn Soup',
+          fitReason: 'Light, velvety, calming on upset stomachs or queasy mornings.',
+          ingredients: ['Vegetable broth', 'Whisked eggs', 'Sweet corn', 'Ginger', 'Toasted sesame oil'],
+          prepSteps: 'Simmer corn and ginger in stock, swirl in beaten egg ribbons while stirring, and finish with sesame oil.',
+          deeperNote: 'Easy-to-absorb warm broth pairs hydration with gentle protein.',
+        ),
+        NutritionMealIdea(
+          name: 'Vegetable Minestrone with Crispy Herb Croutons & Grated Egg',
+          fitReason: 'Chunky tomato vegetable broth upgraded with savory egg and toast.',
+          ingredients: ['Mixed soup vegetables', 'Cannellini beans', 'Tomato stock', 'Soft-cooked egg'],
+          prepSteps: 'Warm beans and mixed vegetables in herb tomato broth and crown with sliced egg.',
+          deeperNote: 'Warm soup broth keeps hydration high effortlessly.',
+        ),
+      ],
+      'non_veg': [
+        NutritionMealIdea(
+          name: 'Slow-Simmered Ginger Chicken & Rice Congee',
+          fitReason: 'Deeply soothing chicken broth porridge that feels restorative and light.',
+          ingredients: ['Shredded chicken thigh', 'Jasmine rice', 'Fresh ginger strips', 'Chicken broth', 'Scallions'],
+          prepSteps: 'Simmer rice in plenty of chicken broth with ginger until creamy, fold in cooked shredded chicken and green onions.',
+          deeperNote: 'Hydrating broth plus easy starch is ideal on fatigued or cramp-heavy days.',
+        ),
+        NutritionMealIdea(
+          name: 'Vietnamese-Style Herb Chicken Pho Bowl',
+          fitReason: 'Fragrant cinnamon-ginger broth that feels lively yet comforting.',
+          ingredients: ['Chicken broth', 'Rice noodles', 'Poached chicken', 'Star anise & ginger', 'Fresh herbs & lime'],
+          prepSteps: 'Infuse broth with charred ginger and star anise, pour hot over rice noodles, sliced chicken, and fresh herbs.',
+          deeperNote: 'Warm fluids plus aromatic ginger help ease sluggishness naturally.',
+        ),
+        NutritionMealIdea(
+          name: 'Hearty Salmon, Leek & Sweet Corn Chowder',
+          fitReason: 'Creamy, rich warmth packing gentle protein and marine omega-3s.',
+          ingredients: ['Cubed salmon fillet', 'Sliced leeks', 'Potatoes & corn', 'Light cream', 'Thyme'],
+          prepSteps: 'Saute leeks gently, simmer potato and corn in stock, then poach salmon cubes directly in the warm pot for 4 minutes.',
+          deeperNote: 'Poached salmon stays tender and digestible while supplying omega-3 fatty acids.',
+        ),
+      ],
+    },
+    'fresh_salad': {
+      'vegan': [
+        NutritionMealIdea(
+          name: 'Mediterranean Crispy Chickpea, Cucumber & Lemon-Herb Bowl',
+          fitReason: 'Cool, crunchy refreshment with steady plant protein that keeps energy light.',
+          ingredients: ['Chickpeas', 'English cucumber', 'Cherry tomatoes', 'Baby greens', 'Lemon olive-oil dressing'],
+          prepSteps: 'Toss crisp chopped vegetables and drained chickpeas with oregano, lemon juice, and olive oil.',
+          deeperNote: 'Fresh greens and lemon wake up sluggish appetite without afternoon heaviness.',
+        ),
+        NutritionMealIdea(
+          name: 'Sesame Edamame, Avocado & Mango Slaw',
+          fitReason: 'Sweet-crunchy contrast bursting with potassium and bright plant crunch.',
+          ingredients: ['Shelled edamame', 'Shredded cabbage', 'Diced mango', 'Avocado', 'Rice-vinegar ginger dressing'],
+          prepSteps: 'Combine chilled shredded slaw, thawed edamame, avocado, and mango with ginger-sesame dressing.',
+          deeperNote: 'Edamame provides crisp complete soy protein and isoflavone fiber.',
+        ),
+        NutritionMealIdea(
+          name: 'Watermelon, Mint & Toasted Pumpkin Seed Quinoa Salad',
+          fitReason: 'Super hydrating, cool, and gently sweet with savory crunch.',
+          ingredients: ['Chilled quinoa', 'Cubed watermelon', 'Cucumber', 'Fresh mint', 'Pepitas'],
+          prepSteps: 'Fold cooled quinoa with crisp fruit, mint, pepitas, and lime juice.',
+          deeperNote: 'Water-rich produce supports fluid balance on warm or bloated days.',
+        ),
+      ],
+      'veg': [
+        NutritionMealIdea(
+          name: 'Greek Halloumi or Feta Greens Bowl with Roasted Chickpeas',
+          fitReason: 'Salty creamy cheese paired with crunchy greens for clean staying power.',
+          ingredients: ['Crumbled feta or seared halloumi', 'Romaine & cucumber', 'Chickpeas', 'Kalamata olives', 'Lemon-oregano oil'],
+          prepSteps: 'Layer crisp greens, cucumbers, and olives, add crumbled feta and a squeeze of lemon.',
+          deeperNote: 'Balanced salt, crisp water-rich veg, and cheese fat keep hunger steady.',
+        ),
+        NutritionMealIdea(
+          name: 'Mango, Avocado & Paneer Quinoa Chopped Salad',
+          fitReason: 'Bright tropical sweetness plus crisp toasted paneer protein.',
+          ingredients: ['Lightly seared paneer cubes', 'Cooked quinoa', 'Diced mango', 'Avocado', 'Lime cilantro dressing'],
+          prepSteps: 'Lightly pan-brown paneer 3 minutes; toss warm over chilled greens, quinoa, and diced mango.',
+          deeperNote: 'Citrus boosts iron utilization from grains and greens.',
+        ),
+        NutritionMealIdea(
+          name: 'Strawberry, Spinach & Toasted Walnut Goat-Cheese Salad',
+          fitReason: 'Refreshing sweet-savory balance packed with foliage minerals and crunch.',
+          ingredients: ['Baby spinach', 'Sliced strawberries', 'Crumbled goat cheese', 'Walnuts', 'Balsamic olive glaze'],
+          prepSteps: 'Assemble greens and berries with nuts and goat cheese; drizzle lightly with balsamic.',
+          deeperNote: 'Walnuts add plant ALA omega-3s to an ultra-light lunch.',
+        ),
+      ],
+      'egg': [
+        NutritionMealIdea(
+          name: 'Crisp California Cobb Salad with Soft-Boiled Egg & Avocado',
+          fitReason: 'Substantial, crisp, colorful lunch that satisfies without lethargy.',
+          ingredients: ['Crisp romaine', '2 sliced soft eggs', 'Avocado', 'Cherry tomatoes & sweet corn', 'Herb vinaigrette'],
+          prepSteps: 'Chop romaine and tomatoes crisp, top with sliced warm or chilled egg and avocado.',
+          deeperNote: 'Egg yolk fats boost absorption of fat-soluble carotenoids in leafy greens.',
+        ),
+        NutritionMealIdea(
+          name: 'Niçoise-Style Green Bean, Baby Potato & Soft Egg Plate',
+          fitReason: 'Hearty French market salad built for steady afternoon focus.',
+          ingredients: ['Steamed green beans', 'Baby potatoes', 'Olives & tomatoes', 'Poached egg', 'Mustard dressing'],
+          prepSteps: 'Blanch green beans crisp, arrange over sliced warm potatoes, and add egg and Dijon vinaigrette.',
+          deeperNote: 'Cooled potatoes supply gentle resistant starch for gut friendliness.',
+        ),
+        NutritionMealIdea(
+          name: 'Cucumber Herb Noodle Salad with Jammy Soy Egg',
+          fitReason: 'Cool, crunchy glass or rice noodles tossed in zesty sesame lime.',
+          ingredients: ['Chilled rice noodles', 'Smashed cucumber', 'Cilantro', 'Marinated egg', 'Lime chili splash'],
+          prepSteps: 'Rinse cooked noodles cool, fold with salted cucumber, herbs, and sliced soft egg.',
+          deeperNote: 'Light chilled textures feel great when heavy meals sound unappealing.',
+        ),
+      ],
+      'non_veg': [
+        NutritionMealIdea(
+          name: 'Lemon-Herb Grilled Chicken, Peach & Arugula Harvest Bowl',
+          fitReason: 'Juicy grilled chicken against peppery greens and sweet fruit.',
+          ingredients: ['Sliced grilled chicken', 'Baby arugula', 'Ripe peach or berries', 'Avocado', 'Honey-lemon vinaigrette'],
+          prepSteps: 'Grill seasoned chicken breast or thigh crisp, slice over peppery arugula with sliced fruit.',
+          deeperNote: 'High protein paired with light citrus keeps midday focus crisp.',
+        ),
+        NutritionMealIdea(
+          name: 'Seared Salmon, Edamame & Crunchy Cabbage Sesame Salad',
+          fitReason: 'Flaky warm fish over cool crisp slaw with ginger-lime dressing.',
+          ingredients: ['Pan-seared salmon', 'Shredded Napa cabbage', 'Edamame', 'Radish & herbs', 'Sesame-lime dressing'],
+          prepSteps: 'Pan-sear salmon 3 minutes per side; flake lightly over chilled shredded cabbage and edamame.',
+          deeperNote: 'Rich omega-3 profile pairs gently with crisp hydrating vegetables.',
+        ),
+        NutritionMealIdea(
+          name: 'Mediterranean Lemon-Garlic Shrimp & Chickpea Greek Salad',
+          fitReason: 'Quick 10-minute high-protein salad bursting with crisp crunch.',
+          ingredients: ['Seared garlic shrimp', 'Cucumber & bell pepper', 'Olives', 'Chickpeas', 'Lemon herb dressing'],
+          prepSteps: 'Sear shrimp 2 minutes per side in olive oil and lemon; toss over crunchy Greek salad.',
+          deeperNote: 'Quick-cooking seafood offers bright flavor with zero post-lunch sluggishness.',
+        ),
+      ],
+    },
+    'sweet_treat': {
+      'vegan': [
+        NutritionMealIdea(
+          name: 'Dark Chocolate (75%) Drizzled Medjool Dates with Almond Butter & Sea Salt',
+          fitReason: 'Tastes like salted caramel candy while pairing natural magnesium with healthy nut fat.',
+          ingredients: ['Soft Medjool dates', 'Almond or peanut butter', 'Melted 75% dark chocolate', 'Flaky sea salt'],
+          prepSteps: 'Slice pitted dates, spoon almond butter inside, drizzle melted dark chocolate, and chill 10 minutes.',
+          deeperNote: 'Nut butter slows fruit sugar absorption so mood stays steady without a sugar crash.',
+        ),
+        NutritionMealIdea(
+          name: 'Whipped Silken Tofu or Coconut Chocolate Mousse with Raspberries',
+          fitReason: 'Rich truffle-like chocolate pudding without dairy or heavy sugar.',
+          ingredients: ['Coconut cream or silken tofu', 'Cocoa powder', 'Maple splash', 'Fresh raspberries'],
+          prepSteps: 'Blend chilled coconut cream (or tofu), cocoa, and a pinch of vanilla smooth; top with tart berries.',
+          deeperNote: 'Cocoa polyphenols and berries add bright flavor in small satisfying portions.',
+        ),
+        NutritionMealIdea(
+          name: 'Warm Baked Cinnamon Apples with Crushed Walnuts & Oat Crumble',
+          fitReason: 'Cozy pie vibe gently sweetened with cooked apples and warm spice.',
+          ingredients: ['Sliced apples', 'Cinnamon', 'Rolled oats', 'Walnuts', 'Coconut oil'],
+          prepSteps: 'Saute or microwave apple slices with cinnamon until soft, then scatter toasted walnut oats over top.',
+          deeperNote: 'Cooked pectin and warm cinnamon feel soothing when chocolate isn\'t the itch.',
+        ),
+      ],
+      'veg': [
+        NutritionMealIdea(
+          name: 'Greek Yogurt Swirled with Warm Melted Dark Chocolate & Cherries',
+          fitReason: 'Cheesecake-rich scoop that satisfies sweet cravings cleanly with solid protein.',
+          ingredients: ['Thick Greek yogurt', '70%+ dark chocolate squares', 'Frozen dark cherries', 'Pinch cinnamon'],
+          prepSteps: 'Microwave cherries and dark chocolate 30 seconds until glossy and spoon warm over chilled yogurt.',
+          deeperNote: 'Protein in Greek yogurt helps balance blood sugar behind the sweet flavor.',
+        ),
+        NutritionMealIdea(
+          name: 'Spiced Cardamom Mango Lassi Smoothie Bowl with Pistachios',
+          fitReason: 'Creamy velvety dessert feeling cooling and aromatic.',
+          ingredients: ['Ripe mango', 'Plain yogurt', 'Ground cardamom', 'Crushed pistachios'],
+          prepSteps: 'Blend cold mango, yogurt, and cardamom smooth; sprinkle crushed nuts on top.',
+          deeperNote: 'Yogurt probiotics and whole fruit fiber keep digestion calm.',
+        ),
+        NutritionMealIdea(
+          name: 'Whipped Ricotta Toast with Warm Berries & Lemon Zest',
+          fitReason: 'Bakery-pastry brightness ready in under 5 minutes.',
+          ingredients: ['Whole-grain toast', 'Whole milk ricotta', 'Warmed berries', 'Drizzle honey'],
+          prepSteps: 'Spread ricotta thick on crisp toast and spoon warm burst berries with lemon zest on top.',
+          deeperNote: 'Combines satisfying creaminess with steadying grain fiber.',
+        ),
+      ],
+      'egg': [
+        NutritionMealIdea(
+          name: 'Fluffy 2-Ingredient Banana & Cinnamon Egg Pancakes with Dark Choc Chips',
+          fitReason: 'Tender pancake stack feeling indulgent with real egg protein and zero white flour crash.',
+          ingredients: ['1 mashed ripe banana', '2 eggs', 'Cinnamon', 'Handful dark chocolate chips'],
+          prepSteps: 'Whisk banana, eggs, and cinnamon; pan-griddle small silver-dollar pancakes and dot with chocolate chips.',
+          deeperNote: 'High egg-to-carb ratio satisfies sweet breakfast cravings while keeping energy even.',
+        ),
+        NutritionMealIdea(
+          name: 'Warm French Toast Dippers with Berries & Greek Yogurt',
+          fitReason: 'Crispy caramelized brioche-style treat in 6 minutes.',
+          ingredients: ['Sourdough or milk bread', '1 whisked egg + milk + vanilla', 'Fresh berries', 'Yogurt dip'],
+          prepSteps: 'Dip sliced bread strips in vanilla egg wash, pan-brown lightly, and serve with berries and yogurt.',
+          deeperNote: 'Warm breakfast dessert hits sweet cravings head-on without emptiness.',
+        ),
+        NutritionMealIdea(
+          name: 'Mini Dark Chocolate Baked Oat & Egg Mug Cake',
+          fitReason: 'Soft warm brownie cake in a mug ready in 90 seconds.',
+          ingredients: ['Rolled oat flour', '1 egg', 'Cocoa powder', 'Mashed banana or maple', 'Baking powder'],
+          prepSteps: 'Mix ingredients directly in a mug and microwave 60-75 seconds until risen and fudgy.',
+          deeperNote: 'Oat fiber plus egg turns a late-night chocolate urge into solid nourishment.',
+        ),
+      ],
+      'non_veg': [
+        NutritionMealIdea(
+          name: 'Dark Chocolate Dipped Strawberries & Protein-Rich Yogurt Parfait',
+          fitReason: 'Lush strawberry chocolate sweetness paired with creamy satisfying layers.',
+          ingredients: ['Greek yogurt', '75% dark chocolate', 'Fresh strawberries', 'Toasted almonds'],
+          prepSteps: 'Layer thick yogurt with sliced berries, drizzle melted dark chocolate, and scatter sliced almonds.',
+          deeperNote: 'Balances immediate sweet reward with slow-digesting dairy and nut protein.',
+        ),
+        NutritionMealIdea(
+          name: 'Fluffy Cinnamon Banana Egg Pancakes with Toasted Pecans',
+          fitReason: 'Warm diner dessert comfort packed with eggs and natural banana sweetness.',
+          ingredients: ['1 ripe banana', '2 eggs', 'Cinnamon', 'Chopped pecans', 'Splash maple'],
+          prepSteps: 'Griddle whisked banana-egg batter lightly and finish with warm toasted pecans.',
+          deeperNote: 'Delivers gentle warmth and fullness without ultra-sweet syrup spikes.',
+        ),
+        NutritionMealIdea(
+          name: 'Roasted Figs or Peaches with Honeyed Ricotta & Pistachios',
+          fitReason: 'Caramelized orchard sweetness with creamy richness in 10 minutes.',
+          ingredients: ['Halved peaches or figs', 'Whole ricotta', 'Pistachios', 'Pinch flaky salt'],
+          prepSteps: 'Pan-sear or grill cut fruit flat-side down 3 minutes; spoon ricotta alongside and top with nuts.',
+          deeperNote: 'Whole cooked fruit brings lush sweetness wrapped in natural fiber.',
+        ),
+      ],
+    },
+    'home_cooked': {
+      'vegan': [
+        NutritionMealIdea(
+          name: 'One-Pan Coconut Chickpea & Spinach Curry with Jeera Basmati Rice',
+          fitReason: 'Aromatic, comforting dinner simmering in one pot in under 20 minutes.',
+          ingredients: ['Chickpeas', 'Spinach', 'Crushed tomato & coconut milk', 'Cumin & coriander', 'Basmati rice'],
+          prepSteps: 'Saute spices and tomato paste 2 minutes, simmer chickpeas and coconut milk 10 minutes, wilt spinach, and serve with warm rice.',
+          deeperNote: 'Rich plant iron from spinach + chickpeas alongside comforting spices feels deeply nourishing.',
+        ),
+        NutritionMealIdea(
+          name: 'Sesame-Garlic Pan-Seared Tofu over Steamed Rice & Charred Broccoli',
+          fitReason: 'Satisfying savory glaze with crisp charred greens and steady plant protein.',
+          ingredients: ['Firm pressed tofu', 'Tamari & sesame oil', 'Broccoli florets', 'Garlic & ginger', 'Jasmine rice'],
+          prepSteps: 'Pan-sear cubed tofu golden, sear broccoli beside it, and glaze together with garlic soy splash over rice.',
+          deeperNote: 'Easy-to-assemble balanced plate offering zinc, iron, and clean fullness.',
+        ),
+        NutritionMealIdea(
+          name: 'Roasted Sweet Potato, Black Bean & Kale Skillet Hash',
+          fitReason: 'Hearty rustic comfort skillet loaded with texture and smoky spice.',
+          ingredients: ['Diced sweet potato', 'Black beans', 'Chopped kale', 'Smoked paprika', 'Avocado'],
+          prepSteps: 'Pan-roast diced sweet potatoes until fork-tender, toss with black beans and kale, and top with avocado.',
+          deeperNote: 'Delivers potassium, magnesium, and generous dietary fiber cleanly.',
+        ),
+      ],
+      'veg': [
+        NutritionMealIdea(
+          name: 'Home-Style Palak Paneer with Jeera Rice & Crisp Cucumber Salad',
+          fitReason: 'Classic velvety greens and soft cheese comfort that replenishes without heaviness.',
+          ingredients: ['Blanched spinach', 'Soft paneer cubes', 'Garlic, ginger & cumin', 'Warm basmati rice'],
+          prepSteps: 'Simmer pureed spiced spinach with garlic and ginger, fold in soft paneer cubes, and serve beside warm rice.',
+          deeperNote: 'Combines iron-rich greens with calcium and steady comforting warmth.',
+        ),
+        NutritionMealIdea(
+          name: 'Garlic Mushroom & Zucchini Risotto-Style Herb Orzo',
+          fitReason: 'Savory, cozy stovetop pasta cooked creamy in one skillet.',
+          ingredients: ['Orzo pasta', 'Cremini mushrooms', 'Grated zucchini', 'Parmesan or cheddar', 'Vegetable broth'],
+          prepSteps: 'Brown sliced mushrooms with garlic, add orzo and warm vegetable broth 10 minutes until glossy, stir in cheese.',
+          deeperNote: 'One-skillet simplicity makes home cooking doable even on tired evenings.',
+        ),
+        NutritionMealIdea(
+          name: 'Stuffed Bell Peppers with Spiced Quinoa, Corn & Melted Cheddar',
+          fitReason: 'Warm roasted vegetables filled with savory grain comfort.',
+          ingredients: ['Halved bell peppers', 'Cooked quinoa', 'Sweet corn & salsa', 'Shredded cheddar'],
+          prepSteps: 'Fill pepper halves with seasoned quinoa, corn, and salsa; bake 18 minutes with melted cheese.',
+          deeperNote: 'Cooked bell peppers add vitamin C alongside gentle complex grains.',
+        ),
+      ],
+      'egg': [
+        NutritionMealIdea(
+          name: 'Warm Shakshuka (Eggs Poached in Spiced Tomato-Pepper Sauce) & Sourdough',
+          fitReason: 'Savory, vibrant one-pan meal built to scoop with crusty toasted bread.',
+          ingredients: ['3-4 eggs', 'Roasted red pepper & crushed tomato', 'Cumin & paprika', 'Garlic', 'Crusty sourdough'],
+          prepSteps: 'Simmer crushed tomatoes, garlic, cumin, and peppers 8 minutes; nestle eggs into pockets and cover 4 minutes until whites set.',
+          deeperNote: 'Tomato vitamin C plus rich egg nutrition offers strong everyday nourishment.',
+        ),
+        NutritionMealIdea(
+          name: 'Spinach, Mushroom & Cheddar Omelette with Herbed Roasted Potatoes',
+          fitReason: 'Classic cozy cafe plate that brings fast protein and easy warmth.',
+          ingredients: ['2-3 eggs', 'Sliced mushrooms & spinach', 'Cheddar', 'Roasted potato cubes'],
+          prepSteps: 'Fold sauteed greens and cheese inside soft cooked eggs beside crispy skillet potatoes.',
+          deeperNote: 'Balanced fat, choline, and starch stabilize evening energy smoothly.',
+        ),
+        NutritionMealIdea(
+          name: 'Korean-Inspired Veggie Bibimbap Bowl with Fried Egg',
+          fitReason: 'Colorful warm rice topped with sautéed spinach, carrots, and crispy egg.',
+          ingredients: ['Steamed rice', 'Sauteed spinach & carrot', 'Fried egg', 'Toasted sesame oil', 'Mild gochujang'],
+          prepSteps: 'Arrange quick sesame-sauteed veggies over hot rice and top with a warm fried egg.',
+          deeperNote: 'Combines familiar fridge staples into a super satisfying warm bowl.',
+        ),
+      ],
+      'non_veg': [
+        NutritionMealIdea(
+          name: 'Herb-Butter Pan-Roasted Salmon with Crispy Garlic Potatoes & Green Beans',
+          fitReason: 'Warm, restaurant-worthy home dinner that replenishes lipids and protein effortlessly.',
+          ingredients: ['Wild or farmed salmon fillet', 'Baby potatoes', 'Green beans', 'Lemon, garlic & dill'],
+          prepSteps: 'Roast halved potatoes and beans on a tray 18 minutes; sear salmon skin-down 4 minutes in herb butter and squeeze lemon.',
+          deeperNote: 'Rich marine omega-3s and bioavailable protein suit recovery days particularly well.',
+        ),
+        NutritionMealIdea(
+          name: 'One-Skillet Lemon Oregano Chicken Thighs with Roasted Sweet Potatoes',
+          fitReason: 'Tender, juicy comfort bake requiring almost zero cleanup.',
+          ingredients: ['Chicken thighs', 'Cubed sweet potato', 'Garlic, lemon & oregano', 'Olive oil'],
+          prepSteps: 'Toss chicken and cubed sweet potatoes in olive oil, garlic, and lemon; bake 28 minutes on one sheet pan.',
+          deeperNote: 'Iron, zinc, and B6 in dark poultry pair smoothly with slow-releasing sweet potato.',
+        ),
+        NutritionMealIdea(
+          name: 'Ginger-Garlic Chicken Stir-Fry with Broccoli & Jasmine Rice',
+          fitReason: 'Hot, savory wok-style meal ready faster than delivery.',
+          ingredients: ['Sliced chicken breast', 'Broccoli & snap peas', 'Ginger & soy sauce', 'Steamed jasmine rice'],
+          prepSteps: 'Sear seasoned chicken 5 minutes, flash-toss vegetables with ginger-soy splash, and serve over steamed rice.',
+          deeperNote: 'Crisp-tender cooked vegetables are gentle on digestion while staying vibrant.',
+        ),
+      ],
+    },
+    'quick_snack': {
+      'vegan': [
+        NutritionMealIdea(
+          name: 'Roasted Sea-Salt Pumpkin Seeds, Tart Dried Cherries & Dark Chocolate Squares',
+          fitReason: 'Takes 60 seconds, packs serious crunch, and satisfies sweet-salty cravings.',
+          ingredients: ['Pepitas (pumpkin seeds)', 'Tart dried cherries', '75% dark chocolate pieces'],
+          prepSteps: 'Mix a small cupped handful together in a bowl, zero cooking required.',
+          deeperNote: 'Pumpkin seeds bring zinc and plant magnesium alongside quick natural energy.',
+        ),
+        NutritionMealIdea(
+          name: 'Crisp Apple Slices with Crunchy Peanut Butter & Hemp Seeds',
+          fitReason: 'Sweet crisp fruit balanced with rich nutty fullness in 2 minutes.',
+          ingredients: ['1 crisp apple', '2 tbsp natural peanut butter', 'Hemp hearts', 'Pinch cinnamon'],
+          prepSteps: 'Slice apple, spread or dip with peanut butter, and scatter hemp hearts.',
+          deeperNote: 'Fruit fiber plus fat keeps blood sugar calm between meals.',
+        ),
+        NutritionMealIdea(
+          name: 'Smashed Avocado & Chili-Flake Rice Cakes',
+          fitReason: 'Savory crunchy fix in 3 minutes flat.',
+          ingredients: ['2 brown rice cakes', 'Half ripe avocado', 'Lemon & chili flakes', 'Flaky salt'],
+          prepSteps: 'Mash avocado straight onto crisp rice cakes with lemon squeeze and salt.',
+          deeperNote: 'Quick monounsaturated fat stops sudden mid-afternoon hunger.',
+        ),
+      ],
+      'veg': [
+        NutritionMealIdea(
+          name: 'Thick Greek Yogurt Cup with Sliced Figs/Berries, Honey & Walnuts',
+          fitReason: '2-minute cool, creamy snack with real protein to hold you to dinner.',
+          ingredients: ['Greek yogurt', 'Handful berries or fig', 'Crushed walnuts', 'Honey drizzle'],
+          prepSteps: 'Spoon cold yogurt into a small bowl and layer fruit and walnuts on top.',
+          deeperNote: 'High protein and calcium make this dramatically more filling than crackers alone.',
+        ),
+        NutritionMealIdea(
+          name: 'Warm Spiced Edamame or Roasted Makhana with Sea Salt',
+          fitReason: 'Light, crunchy popping-style snack in 4 minutes without heaviness.',
+          ingredients: ['Fox nuts (makhana) or frozen edamame', 'Tiny tsp ghee or olive oil', 'Chaat or garlic salt'],
+          prepSteps: 'Steam edamame pods 3 minutes or dry-toast makhana crisp with a pinch of spice.',
+          deeperNote: 'Satisfying hand-to-mouth crunch with clean plant minerals.',
+        ),
+        NutritionMealIdea(
+          name: 'Sharp Cheddar Cubes with Pear Slices & Whole-Grain Crackers',
+          fitReason: 'Zero-cook sweet-savory nibble board in 2 minutes.',
+          ingredients: ['Sliced pear', 'Aged cheddar cubes', 'Seeded crackers'],
+          prepSteps: 'Slice pear onto a plate alongside cheese cubes and crisp crackers.',
+          deeperNote: 'Juicy pear balances salty cheese cleanly without sugar heaviness.',
+        ),
+      ],
+      'egg': [
+        NutritionMealIdea(
+          name: 'Everything-Bagel Soft Egg & Smashed Avocado on Rye Toast',
+          fitReason: 'Rich, savory 4-minute mini-meal built around egg and creamy toast.',
+          ingredients: ['1 boiled or fried egg', 'Rye or sourdough slice', 'Mashed avocado', 'Everything seasoning'],
+          prepSteps: 'Mash avocado onto toasted bread, top with sliced pre-boiled egg (or quick skillet egg) and seasoning.',
+          deeperNote: 'Even a single egg transforms light toast into steady multi-hour energy.',
+        ),
+        NutritionMealIdea(
+          name: 'Chilled Hard-Boiled Egg Halves with Paprika Hummus',
+          fitReason: 'Protein-dense savory snack ready straight from the fridge.',
+          ingredients: ['2 peeled hard-boiled eggs', '2 tbsp hummus', 'Smoked paprika & cucumber sticks'],
+          prepSteps: 'Halve chilled boiled eggs, top or dip with hummus and paprika.',
+          deeperNote: 'Hummus plus egg protein steadies mood dips fast.',
+        ),
+        NutritionMealIdea(
+          name: 'Cinnamon Apple Yogurt Bowl beside 1 Jammy Egg (Sweet-Savory Duo)',
+          fitReason: 'Quick morning-gap fuel mixing light fruit yogurt and protein.',
+          ingredients: ['Pre-boiled egg', 'Small Greek yogurt', 'Sliced apple', 'Cinnamon'],
+          prepSteps: 'Slice apple over yogurt with cinnamon alongside a lightly salted boiled egg.',
+          deeperNote: 'Covers immediate sweet flavor and steady protein together.',
+        ),
+      ],
+      'non_veg': [
+        NutritionMealIdea(
+          name: 'Smoked Turkey or Chicken Roll-Ups with Avocado & Crisp Cucumber',
+          fitReason: '2-minute zero-cook savory protein bite that keeps focus sharp.',
+          ingredients: ['Lean sliced turkey or chicken', 'Avocado spears', 'Cucumber strips', 'Mustard drizzle'],
+          prepSteps: 'Spread tiny dab of Dijon on turkey slices, wrap around crisp cucumber and avocado.',
+          deeperNote: 'Fast bioavailable protein avoids carbohydrate-heavy afternoon drowsiness.',
+        ),
+        NutritionMealIdea(
+          name: 'Lemon-Dill Tuna Salad on Seeded Crackers',
+          fitReason: '5-minute pantry snack delivering crunchy savory comfort and omega-3s.',
+          ingredients: ['Small pouch tuna', 'Greek yogurt or olive mayo', 'Lemon & dill', 'Seeded crackers'],
+          prepSteps: 'Stir tuna with yogurt, lemon, and dill and scoop with crisp crackers.',
+          deeperNote: 'Compact pouch prep makes adding marine omega-3s completely effortless.',
+        ),
+        NutritionMealIdea(
+          name: 'Greek Yogurt Berries & Sea-Salt Almonds (or Hard-Boiled Egg & Kiwi)',
+          fitReason: 'Clean 2-minute combo balancing vitamin C, crunch, and satisfying protein.',
+          ingredients: ['Sliced kiwi or berries', 'Boiled egg or Greek yogurt', 'Roasted salted almonds'],
+          prepSteps: 'Pair chilled yogurt or egg with fresh vitamin-C fruit and almonds.',
+          deeperNote: 'Quick zero-cook assembly ideal when stamina feels low.',
+        ),
+      ],
+    },
+  };
 }
+
 

@@ -1768,7 +1768,7 @@ void main() {
     );
     await tester.pump();
     await tester.tap(find.byIcon(Icons.arrow_upward_rounded));
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 10; i++) {
       await tester.pump(const Duration(milliseconds: 50));
       await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 60)));
     }
@@ -1804,7 +1804,7 @@ void main() {
     );
     await tester.pump();
     await tester.tap(find.byIcon(Icons.arrow_upward_rounded));
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 10; i++) {
       await tester.pump(const Duration(milliseconds: 50));
       await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 60)));
     }
@@ -1819,7 +1819,7 @@ void main() {
     await tester.enterText(find.byType(TextField), 'Yes');
     await tester.pump();
     await tester.tap(find.byIcon(Icons.arrow_upward_rounded));
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 10; i++) {
       await tester.pump(const Duration(milliseconds: 50));
       await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 60)));
     }
@@ -2183,7 +2183,7 @@ void main() {
     await tester.enterText(find.byType(TextField), 'I slept poorly');
     await tester.pump();
     await tester.tap(find.byIcon(Icons.arrow_upward_rounded));
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 10; i++) {
       await tester.pump(const Duration(milliseconds: 50));
       await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 60)));
     }

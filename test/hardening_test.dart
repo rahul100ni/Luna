@@ -614,13 +614,14 @@ void main() {
           );
           await tester.pump();
           await tester.tap(askBtn);
-          for (int i = 0; i < 8 && find.text('Craving: Fast Food').evaluate().isEmpty; i++) {
+          for (int i = 0; i < 8 && find.text('Fast Food').evaluate().isEmpty; i++) {
             await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
             await tester.pump(const Duration(milliseconds: 150));
           }
           await tester.pumpAndSettle();
 
-          expect(find.text('Craving: Fast Food'), findsOneWidget);
+          expect(find.text('PURE VEG'), findsOneWidget);
+          expect(find.text('Fast Food'), findsOneWidget);
         }, () => MockClient((_) async => http.Response('offline', 503)));
       });
     });
@@ -758,7 +759,7 @@ void main() {
         await tester.pump(const Duration(milliseconds: 300));
 
         expect(find.text('v1.1.24.61'), findsNothing);
-        final versionFinder = find.textContaining('v1.1.28');
+        final versionFinder = find.textContaining('v1.2.24');
         await tester.scrollUntilVisible(versionFinder.first, 300);
         expect(versionFinder, findsWidgets);
 

@@ -1414,18 +1414,21 @@ void main() {
           expect(find.text('Day 14 · Calibrating'), findsOneWidget);
           expect(find.textContaining('Ovulation'), findsNothing);
 
-          // InsightsScreen Day 14 shows Day 14 · Calibrating and Learning Your Rhythm (no Phase Science: Ovulation / LH surge).
+          // InsightsScreen Day 14 shows Day 14 · Calibrating (no Ovulation / LH surge).
           await _pumpSharedScreen(tester, container, const InsightsScreen(), tag: 'insights-d14-unknown');
           expect(find.text('Day 14 · Calibrating'), findsOneWidget);
           expect(find.textContaining('Phase Science: Ovulation'), findsNothing);
           expect(find.textContaining('LH surge'), findsNothing);
+          expect(
+            find.textContaining('Luna is learning your rhythm before mapping phase durations'),
+            findsOneWidget,
+          );
           await tester.scrollUntilVisible(
-            find.text('Learning Your Rhythm'),
+            find.text('What Your Check-ins Show'),
             300,
             scrollable: find.byType(Scrollable).first,
           );
-          expect(find.text('Learning Your Rhythm'), findsOneWidget);
-          expect(find.text('Cycle Day 14 · Baseline Pending'), findsOneWidget);
+          expect(find.text('What Your Check-ins Show'), findsOneWidget);
         });
       },
     );

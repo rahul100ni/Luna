@@ -814,7 +814,7 @@ void main() {
         final apiKey =
             (luna['config'] as Map<String, dynamic>)['apiKey'] as Map<String, dynamic>;
         expect(apiKey['.read'], isTrue);
-        expect(apiKey['.write'], isTrue);
+        expect(apiKey['.write'], isFalse);
       },
     );
 

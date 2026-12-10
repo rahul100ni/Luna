@@ -1,11 +1,12 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:flutter_animate/flutter_animate.dart';
-import 'package:google_fonts/google_fonts.dart';
+
 import '../../core/constants/phase_constants.dart';
 import '../../core/services/storage_service.dart';
+import '../../core/theme/luna_tokens.dart';
 import '../vault/vault_sheets.dart';
 import 'welcome_screen.dart';
 
@@ -84,137 +85,166 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
   @override
   Widget build(BuildContext context) {
     final isFreshLaunch = !StorageService.onboardingComplete;
+    final largeText = LunaTokens.isLargeText(context);
+    final gutter = LunaTokens.pageGutter(context);
 
     return Scaffold(
-      backgroundColor: const Color(0xFF120D1A),
-      body: SafeArea(
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            final compact = constraints.maxHeight < 640;
-            final orbSize = compact ? 84.0 : 120.0;
-            final emojiSize = compact ? 34.0 : 48.0;
-            final titleSize = compact ? 40.0 : 52.0;
+      backgroundColor: _splashColors.background,
+      body: DecoratedBox(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [
+              Color(0xFF1B1427),
+              Color(0xFF120D1A),
+              Color(0xFF0B0812),
+            ],
+          ),
+        ),
+        child: SafeArea(
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final compactHeight = constraints.maxHeight < 640;
+              final compactWidth = constraints.maxWidth < 340;
+              final superTight = compactHeight && largeText;
+              final compact = compactHeight || compactWidth || largeText;
+              final orbSize = superTight
+                  ? 64.0
+                  : (compactHeight ? 82.0 : (largeText ? 96.0 : 116.0));
+              final emojiSize =
+                  superTight ? 28.0 : (compactHeight ? 34.0 : 44.0);
+              final titleSize = superTight
+                  ? 32.0
+                  : (compactHeight ? 38.0 : (compactWidth ? 44.0 : 50.0));
 
-            return SingleChildScrollView(
-              child: ConstrainedBox(
-                constraints: BoxConstraints(
-                  minWidth: constraints.maxWidth,
-                  minHeight: constraints.maxHeight,
-                ),
-                child: Padding(
-                  padding: EdgeInsets.symmetric(
-                    horizontal: 24,
-                    vertical: compact ? 12 : 24,
+              return SingleChildScrollView(
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    minWidth: constraints.maxWidth,
+                    minHeight: constraints.maxHeight,
                   ),
-                  child: Column(
-                    mainAxisAlignment: isFreshLaunch
-                        ? MainAxisAlignment.spaceBetween
-                        : MainAxisAlignment.center,
-                    crossAxisAlignment: CrossAxisAlignment.center,
-                    children: [
-                      if (isFreshLaunch) SizedBox(height: compact ? 4 : 20),
-                      Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.center,
-                        children: [
-                          AnimatedBuilder(
-                            animation: _orbController,
-                            builder: (context, child) {
-                              return Container(
-                                width: orbSize,
-                                height: orbSize,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  gradient: RadialGradient(
-                                    colors: [
-                                      Color.lerp(
-                                        const Color(0xFF9B84D4),
-                                        const Color(0xFFE07070),
-                                        _orbController.value,
-                                      )!,
-                                      Color.lerp(
-                                        const Color(0xFF6B5AA0),
-                                        const Color(0xFFB04040),
-                                        _orbController.value,
-                                      )!.withValues(alpha: 0.3),
+                  child: Padding(
+                    padding: EdgeInsets.symmetric(
+                      horizontal: gutter,
+                      vertical: superTight ? 8 : (compact ? 14 : 24),
+                    ),
+                    child: Column(
+                      mainAxisAlignment: isFreshLaunch
+                          ? MainAxisAlignment.spaceBetween
+                          : MainAxisAlignment.center,
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: [
+                        if (isFreshLaunch)
+                          SizedBox(height: superTight ? 0 : (compactHeight ? 6 : 24)),
+                        Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            AnimatedBuilder(
+                              animation: _orbController,
+                              builder: (context, child) {
+                                return Container(
+                                  width: orbSize,
+                                  height: orbSize,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    gradient: RadialGradient(
+                                      colors: [
+                                        Color.lerp(
+                                          const Color(0xFF9B84D4),
+                                          const Color(0xFFE07070),
+                                          _orbController.value,
+                                        )!,
+                                        Color.lerp(
+                                          const Color(0xFF6B5AA0),
+                                          const Color(0xFFB04040),
+                                          _orbController.value,
+                                        )!.withValues(alpha: 0.28),
+                                      ],
+                                    ),
+                                    border: Border.all(
+                                      color: Colors.white.withValues(alpha: 0.1),
+                                    ),
+                                    boxShadow: [
+                                      BoxShadow(
+                                        color: Color.lerp(
+                                          const Color(0xFF9B84D4),
+                                          const Color(0xFFE07070),
+                                          _orbController.value,
+                                        )!.withValues(alpha: 0.36),
+                                        blurRadius:
+                                            38 + (_orbController.value * 18),
+                                        spreadRadius: 8,
+                                      ),
                                     ],
                                   ),
-                                  boxShadow: [
-                                    BoxShadow(
-                                      color: Color.lerp(
-                                        const Color(0xFF9B84D4),
-                                        const Color(0xFFE07070),
-                                        _orbController.value,
-                                      )!.withValues(alpha: 0.4),
-                                      blurRadius: 40 + (_orbController.value * 20),
-                                      spreadRadius: 10,
+                                  child: Center(
+                                    child: Text(
+                                      '🌙',
+                                      style: TextStyle(fontSize: emojiSize),
                                     ),
-                                  ],
-                                ),
-                                child: Center(
-                                  child: Text(
-                                    '🌙',
-                                    style: TextStyle(fontSize: emojiSize),
                                   ),
-                                ),
-                              );
-                            },
-                          ),
-                          SizedBox(height: compact ? 14 : 32),
-                          Text(
-                            'Luna',
-                            textAlign: TextAlign.center,
-                            style: GoogleFonts.cormorantGaramond(
-                              fontSize: titleSize,
-                              fontWeight: FontWeight.w700,
-                              color: Colors.white,
-                              letterSpacing: 2,
+                                );
+                              },
                             ),
-                          ).animate().fadeIn(duration: 550.ms, delay: 300.ms),
-                          const SizedBox(height: 8),
-                          Text(
-                            'Your cycle companion',
-                            textAlign: TextAlign.center,
-                            style: GoogleFonts.dmSans(
-                              fontSize: 16,
-                              color: Colors.white54,
-                              letterSpacing: 1.5,
-                            ),
-                          ).animate().fadeIn(duration: 500.ms, delay: 550.ms),
-                        ],
-                      ),
-                      if (isFreshLaunch) ...[
-                        SizedBox(height: compact ? 14 : 28),
-                        AnimatedOpacity(
-                          opacity: _showWelcomeChoices ? 1.0 : 0.0,
-                          duration: const Duration(milliseconds: 450),
-                          curve: Curves.easeOut,
-                          child: AnimatedSlide(
-                            offset: _showWelcomeChoices
-                                ? Offset.zero
-                                : const Offset(0, 0.06),
-                            duration: const Duration(milliseconds: 450),
-                            curve: Curves.easeOutCubic,
-                            child: IgnorePointer(
-                              ignoring: !_showWelcomeChoices,
-                              child: ConstrainedBox(
-                                constraints: const BoxConstraints(maxWidth: 420),
-                                child: FirstLaunchWelcomeActions(
-                                  onStartNew: () => context.push('/onboarding'),
-                                  onRestoreHistory: _openRestoreSheet,
+                            SizedBox(height: superTight ? 10 : (compact ? 16 : 28)),
+                            Text(
+                              'Luna',
+                              textAlign: TextAlign.center,
+                              style: LunaTypography.displaySerif(
+                                _splashColors.onSurface,
+                                fontSize: titleSize,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: 1.6,
+                              ),
+                            ).animate().fadeIn(duration: 450.ms, delay: 200.ms),
+                            SizedBox(height: superTight ? 2 : 6),
+                            Text(
+                              'Your cycle companion',
+                              textAlign: TextAlign.center,
+                              style: LunaTypography.body(
+                                _splashColors.onSurface.withValues(alpha: 0.62),
+                                fontSize: superTight ? 12.5 : (compact ? 14 : 15.5),
+                                fontWeight: FontWeight.w400,
+                                height: 1.3,
+                              ).copyWith(letterSpacing: 1.0),
+                            ).animate().fadeIn(duration: 450.ms, delay: 380.ms),
+                          ],
+                        ),
+                        if (isFreshLaunch) ...[
+                          SizedBox(height: superTight ? 10 : (compact ? 18 : 28)),
+                          AnimatedOpacity(
+                            opacity: _showWelcomeChoices ? 1.0 : 0.0,
+                            duration: const Duration(milliseconds: 420),
+                            curve: Curves.easeOut,
+                            child: AnimatedSlide(
+                              offset: _showWelcomeChoices
+                                  ? Offset.zero
+                                  : const Offset(0, 0.05),
+                              duration: const Duration(milliseconds: 420),
+                              curve: Curves.easeOutCubic,
+                              child: IgnorePointer(
+                                ignoring: !_showWelcomeChoices,
+                                child: ConstrainedBox(
+                                  constraints: const BoxConstraints(maxWidth: 420),
+                                  child: FirstLaunchWelcomeActions(
+                                    onStartNew: () => context.push('/onboarding'),
+                                    onRestoreHistory: _openRestoreSheet,
+                                  ),
                                 ),
                               ),
                             ),
                           ),
-                        ),
-                        SizedBox(height: compact ? 4 : 12),
+                          SizedBox(height: compact ? 4 : 12),
+                        ],
                       ],
-                    ],
+                    ),
                   ),
                 ),
-              ),
-            );
-          },
+              );
+            },
+          ),
         ),
       ),
     );

@@ -38,6 +38,7 @@ class CycleState {
   final bool isAnchored;
   final bool isCycleLengthUnknown;
   final bool isPhaseCalibrating;
+  final bool isEstimate;
 
   const CycleState({
     required this.dayOfCycle,
@@ -51,6 +52,7 @@ class CycleState {
     this.isAnchored = true,
     this.isCycleLengthUnknown = false,
     this.isPhaseCalibrating = false,
+    this.isEstimate = false,
   });
 }
 
@@ -242,6 +244,7 @@ class CycleEngine {
 
   static CycleState calculate(
     UserProfile profile, {
+    DateTime? asOf,
     List<PeriodEntry>? periodHistory,
     int? periodLength,
     bool isCycleLengthUnknown = false,
@@ -257,9 +260,10 @@ class CycleEngine {
         isAnchored: false,
         isCycleLengthUnknown: isCycleLengthUnknown,
         isPhaseCalibrating: false,
+        isEstimate: true,
       );
     }
-    final now = DateTime.now();
+    final now = asOf ?? DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
     final ctx = findCycleContext(today, profile, periodHistory, periodLength: periodLength);
     final cycleLen = ctx?.cycleLength ?? profile.averageCycleLength;
@@ -309,6 +313,7 @@ class CycleEngine {
       isAnchored: true,
       isCycleLengthUnknown: isCycleLengthUnknown,
       isPhaseCalibrating: isPhaseCalibrating,
+      isEstimate: isPhaseCalibrating,
     );
   }
 
@@ -333,21 +338,27 @@ class CycleEngine {
       return PhaseConstants.phaseFromDay(phaseDay, ctx.cycleLength, periodLength: ctx.periodLength);
     }
     if (isCycleLengthUnknown) return null;
+    final todaySinceStart = today.calendarDaysDifference(ctx.cycleStart);
+    if (!ctx.isClosed && todaySinceStart >= ctx.cycleLength) {
+      // Expected start already passed without a confirmed log: never wrap into phantom bleed.
+      return CyclePhase.lateLuteal;
+    }
     final futureDay = (daysSinceStart % ctx.cycleLength) + 1;
     return PhaseConstants.phaseFromDay(futureDay, ctx.cycleLength, periodLength: ctx.periodLength);
   }
 
   static CycleState? calculateForDate(UserProfile profile, DateTime date,
-      {List<PeriodEntry>? periodHistory, bool isCycleLengthUnknown = false, int? periodLength}) {
+      {DateTime? asOf, List<PeriodEntry>? periodHistory, bool isCycleLengthUnknown = false, int? periodLength}) {
     if (profile.lastPeriodStart == null && (periodHistory == null || periodHistory.isEmpty)) return null;
     final normDate = DateTime(date.year, date.month, date.day);
-    final now = DateTime.now();
+    final now = asOf ?? DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
     final ctx = findCycleContext(normDate, profile, periodHistory, periodLength: periodLength);
     if (ctx == null) return null;
 
     final daysSinceStart = normDate.calendarDaysDifference(ctx.cycleStart);
     if (daysSinceStart < 0) return null;
+    final isFuture = normDate.isAfter(today);
 
     int dayOfCycle;
     DateTime? nextPeriodDate;
@@ -358,7 +369,7 @@ class CycleEngine {
       final exactNext = ctx.nextCycleStart!;
       nextPeriodDate = exactNext;
       daysUntilNextPeriod = exactNext.calendarDaysDifference(normDate);
-    } else if (!normDate.isAfter(today)) {
+    } else if (!isFuture) {
       dayOfCycle = daysSinceStart + 1;
       final projectedNext = ctx.cycleStart.addCalendarDays(ctx.cycleLength);
       nextPeriodDate = isCycleLengthUnknown ? null : projectedNext;
@@ -367,11 +378,19 @@ class CycleEngine {
       if (isCycleLengthUnknown) {
         return null;
       }
-      dayOfCycle = (daysSinceStart % ctx.cycleLength) + 1;
-      final cyclesAhead = daysSinceStart ~/ ctx.cycleLength;
-      final projectedNext = ctx.cycleStart.addCalendarDays((cyclesAhead + 1) * ctx.cycleLength);
-      nextPeriodDate = projectedNext;
-      daysUntilNextPeriod = projectedNext.calendarDaysDifference(normDate);
+      final todaySinceStart = today.calendarDaysDifference(ctx.cycleStart);
+      if (todaySinceStart >= ctx.cycleLength) {
+        dayOfCycle = daysSinceStart + 1;
+        final overdueNext = ctx.cycleStart.addCalendarDays(ctx.cycleLength);
+        nextPeriodDate = null;
+        daysUntilNextPeriod = overdueNext.calendarDaysDifference(normDate);
+      } else {
+        dayOfCycle = (daysSinceStart % ctx.cycleLength) + 1;
+        final cyclesAhead = daysSinceStart ~/ ctx.cycleLength;
+        final projectedNext = ctx.cycleStart.addCalendarDays((cyclesAhead + 1) * ctx.cycleLength);
+        nextPeriodDate = projectedNext;
+        daysUntilNextPeriod = projectedNext.calendarDaysDifference(normDate);
+      }
     }
 
     final isPhaseCalibrating =
@@ -391,20 +410,23 @@ class CycleEngine {
       nextPeriodDate: nextPeriodDate,
       daysUntilNextPeriod: daysUntilNextPeriod,
       daysUntilPhaseChange: 0,
+      isPeriodOverdue: isCycleLengthUnknown ? false : daysUntilNextPeriod < -3,
+      isPeriodSoon: isCycleLengthUnknown ? false : (daysUntilNextPeriod >= 0 && daysUntilNextPeriod <= 3),
       isAnchored: true,
       isCycleLengthUnknown: isCycleLengthUnknown,
       isPhaseCalibrating: isPhaseCalibrating,
+      isEstimate: isFuture || isPhaseCalibrating,
     );
   }
 
   static List<DateTime> getPeriodDatesForMonth(DateTime month, UserProfile profile,
-      {List<PeriodEntry>? periodHistory, bool isCycleLengthUnknown = false, int? periodLength}) {
+      {DateTime? asOf, List<PeriodEntry>? periodHistory, bool isCycleLengthUnknown = false, int? periodLength}) {
     final dates = <DateTime>[];
     if (profile.lastPeriodStart == null && (periodHistory == null || periodHistory.isEmpty)) return dates;
     final dim = DateTime(month.year, month.month + 1, 0).day;
     for (int d = 1; d <= dim; d++) {
       final dt = DateTime(month.year, month.month, d);
-      if (phaseForDate(dt, profile, periodHistory: periodHistory, isCycleLengthUnknown: isCycleLengthUnknown, periodLength: periodLength) == CyclePhase.menstrual) dates.add(dt);
+      if (phaseForDate(dt, profile, asOf: asOf, periodHistory: periodHistory, isCycleLengthUnknown: isCycleLengthUnknown, periodLength: periodLength) == CyclePhase.menstrual) dates.add(dt);
     }
     return dates;
   }
@@ -415,8 +437,8 @@ class CycleEngine {
         p.startDate.month == n.month && p.startDate.day == n.day);
   }
 
-  static CycleGapAnalysis analyzeGaps(UserProfile profile, List<PeriodEntry>? periodHistory, {bool isCycleLengthUnknown = false}) {
-    final now = DateTime.now();
+  static CycleGapAnalysis analyzeGaps(UserProfile profile, List<PeriodEntry>? periodHistory, {DateTime? asOf, bool isCycleLengthUnknown = false}) {
+    final now = asOf ?? DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
     final baseline = profile.averageCycleLength;
 

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../../core/constants/phase_constants.dart';
+import '../../core/theme/luna_tokens.dart';
 
 class PhaseOrb extends StatefulWidget {
   final CyclePhase phase;
@@ -41,69 +42,83 @@ class _PhaseOrbState extends State<PhaseOrb>
 
   @override
   Widget build(BuildContext context) {
-    final colors = PhaseConstants.getPhaseInfo(widget.phase).colors;
+    final info = PhaseConstants.getPhaseInfo(widget.phase);
+    final colors = info.colors;
 
-    return AnimatedBuilder(
-      animation: _pulse,
-      builder: (context, child) {
-        return Transform.scale(
-          scale: _pulse.value,
-          child: Container(
-            width: widget.size,
-            height: widget.size,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              gradient: RadialGradient(
-                center: const Alignment(-0.3, -0.3),
-                radius: 0.8,
-                colors: [
-                  colors.primary.withValues(alpha: 0.9),
-                  colors.secondary.withValues(alpha: 0.6),
-                  colors.background.withValues(alpha: 0.3),
-                ],
-              ),
-              boxShadow: [
-                BoxShadow(
-                  color: colors.primary.withValues(alpha: 0.4),
-                  blurRadius: 20 + (_pulse.value * 10),
-                  spreadRadius: 2,
-                ),
-              ],
-            ),
-            child: Center(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  if (widget.dayNumber > 0) ...[
-                    Text(
-                      '${widget.dayNumber}',
-                      style: TextStyle(
-                        fontSize: widget.size * 0.28,
-                        fontWeight: FontWeight.w700,
-                        color: Colors.white,
-                      ),
-                    ),
-                    Text(
-                      'day',
-                      style: TextStyle(
-                        fontSize: widget.size * 0.13,
-                        color: Colors.white60,
-                      ),
-                    ),
-                  ] else ...[
-                    Text(
-                      PhaseConstants.getPhaseInfo(widget.phase).emoji,
-                      style: TextStyle(
-                        fontSize: widget.size * 0.38,
-                      ),
-                    ),
+    return Semantics(
+      label: widget.dayNumber > 0
+          ? 'Cycle day ${widget.dayNumber}, ${info.name} phase'
+          : '${info.name} phase',
+      child: AnimatedBuilder(
+        animation: _pulse,
+        builder: (context, child) {
+          return Transform.scale(
+            scale: _pulse.value,
+            child: Container(
+              width: widget.size,
+              height: widget.size,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                gradient: RadialGradient(
+                  center: const Alignment(-0.3, -0.3),
+                  radius: 0.85,
+                  colors: [
+                    colors.primary.withValues(alpha: 0.92),
+                    colors.secondary.withValues(alpha: 0.62),
+                    colors.background.withValues(alpha: 0.35),
                   ],
+                ),
+                boxShadow: [
+                  BoxShadow(
+                    color: colors.primary.withValues(alpha: 0.38),
+                    blurRadius: 18 + (_pulse.value * 10),
+                    spreadRadius: 2,
+                  ),
                 ],
               ),
+              child: Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(6),
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        if (widget.dayNumber > 0) ...[
+                          Text(
+                            '${widget.dayNumber}',
+                            style: LunaTypography.displaySerif(
+                              Colors.white,
+                              fontSize: widget.size * 0.34,
+                              fontWeight: FontWeight.w700,
+                              height: 0.95,
+                            ),
+                          ),
+                          const SizedBox(height: 1),
+                          Text(
+                            'day',
+                            style: LunaTypography.label(
+                              Colors.white.withValues(alpha: 0.72),
+                              fontSize: (widget.size * 0.135).clamp(10.0, 14.0),
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ] else ...[
+                          Text(
+                            info.emoji,
+                            style: TextStyle(fontSize: widget.size * 0.38),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+              ),
             ),
-          ),
-        );
-      },
+          );
+        },
+      ),
     );
   }
 }

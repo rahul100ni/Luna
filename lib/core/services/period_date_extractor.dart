@@ -799,7 +799,13 @@ class PeriodDateExtractor {
       caseSensitive: false,
     );
     final andDirectClauseSplit = RegExp(
-      r'\s+\b(?:and|aur)\b\s+(?=(?:today|yesterday|aaj|kl|kal|parso|tomorrow|on\s+|during\s+|last\s+|this\s+|next\s+|monday|tuesday|wednesday|thursday|friday|saturday|sunday|i\x27?m\s+feeling|i\s+feel|also\s+remember|remember\b|forget\b|delete\b|ended\b|stopped\b|my\s+(?:sister|friend|mom|mother|period)|if\s+|when\s+|what\s+|did\s+|\d+\s+days?\s+ago|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}))|\s+(?:और)\s+(?=(?:आज|कल|परसों|याद\s+रख|भूल\s+जा))',
+      r'\s+\b(?:and|aur)\b\s+(?=(?:also\s+(?:today|yesterday|tomorrow|aaj|kl|kal|parso|on\s+|during\s+|last\s+|this\s+|next\s+|i\b|my\b)|today|yesterday|aaj|kl|kal|parso|आज|कल|परसों|tomorrow|on\s+|during\s+|last\s+|this\s+|next\s+|monday|tuesday|wednesday|thursday|friday|saturday|sunday|i\x27?m\s+feeling|i\s+feel|i\s+also\s+(?:feel|felt|have|had|was)|i\s+really\s+(?:love|like|prefer|hate)|i\s+don\x27?t\s+(?:want|feel)|it\s+also\s+calculate|also\s+remember|remember\b|forget\b|delete\b|ended\b|stopped\b|my\s+(?:sister|friend|mom|mother|period)|if\s+|when\s+|what\s+|did\s+|\d+\s+days?\s+ago|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}))|\s+(?:और)\s+(?=(?:आज|कल|परसों|याद\s+रख|भूल\s+जा))',
+      caseSensitive: false,
+    );
+    // Split unpunctuated ASR speech-to-text transitions into independent clauses
+    // (never breaking "dream that I am...", "said that I...", etc.).
+    final unpunctuatedDictationSplit = RegExp(
+      r'(?<!\bthat)\s+(?=\b(?:i\s+will\s+(?:feel|be|have)|i\s+am\s+going\s+to\s+feel|i\s+gonna\s+feel|i\s+also\s+(?:feel|felt|have|had)|i\s+have\s+(?:deep|like\s+the\s+energy))\b)',
       caseSensitive: false,
     );
 
@@ -843,10 +849,12 @@ class PeriodDateExtractor {
             RegExp(r'\bbetween\s+(.+?)\s+and\s+(.+?)(?=$|[.,;!?])', caseSensitive: false),
             (m) => 'between ${m.group(1)} __INTERVAL_AND__ ${m.group(2)}',
           );
-          for (final aPart in safeInterval.split(andDirectClauseSplit)) {
-            final restoredA = aPart.replaceAll('__INTERVAL_AND__', 'and').trim();
-            if (restoredA.isNotEmpty) {
-              splitDualDatedAnd(restoredA, clauses);
+          for (final dPart in safeInterval.split(unpunctuatedDictationSplit)) {
+            for (final aPart in dPart.split(andDirectClauseSplit)) {
+              final restoredA = aPart.replaceAll('__INTERVAL_AND__', 'and').trim();
+              if (restoredA.isNotEmpty) {
+                splitDualDatedAnd(restoredA, clauses);
+              }
             }
           }
         }

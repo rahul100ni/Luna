@@ -1086,11 +1086,24 @@ class LunaAiOrchestrator {
           clarifications.add(clarify);
           continue;
         }
+        final hasPastVerb =
+            RegExp(r'\b(?:was|were|felt|had|slept|did)\b').hasMatch(lower);
+        final isPresentReset = !dateRes.isExplicit &&
+            !hasPastVerb &&
+            (RegExp(r'\b(?:right\s+now|currently|i\s+have\s+like)\b')
+                    .hasMatch(lower) ||
+                RegExp(
+                  r'\b(?:my\s+\w+(?:\s+\w+)?\s+is|i\x27?m|i\s+am|i\s+also\s+feel|i\s+feel)\b',
+                ).hasMatch(lower));
         final obsDate = dateRes.isExplicit
             ? dateRes.date!
-            : (!hasStartIntent && lastObservationDate != null ? lastObservationDate : ref);
+            : (!hasStartIntent && !isPresentReset && lastObservationDate != null
+                ? lastObservationDate
+                : ref);
         if (dateRes.isExplicit && !hasStartIntent) {
           lastObservationDate = obsDate;
+        } else if (isPresentReset) {
+          lastObservationDate = null;
         }
         final existingLog = logs
             .where((l) => l.date.calendarDaysDifference(obsDate) == 0)
@@ -1698,6 +1711,16 @@ class LunaAiOrchestrator {
             for (final s in LogEntry.canonicalizeSymptoms(symptomsIn))
               if (s != 'Cramps' || cramps == null) s,
           ];
+          if (noteIn != null &&
+              noteIn.trim().isNotEmpty &&
+              (labelParts.isEmpty || noteIn.trim() == 'Very active')) {
+            final trimmedNote = noteIn.trim();
+            labelParts.add(
+              trimmedNote.length > 36
+                  ? '${trimmedNote.substring(0, 33)}...'
+                  : trimmedNote,
+            );
+          }
           final dateLabel = _fmtDate(targetDate);
           final summaryText = '${labelParts.join(' · ')} ($dateLabel)';
           effects.add(AiAppliedLogEffect(
@@ -2468,7 +2491,7 @@ class LunaAiOrchestrator {
       lower.contains('आएगा') ||
       lower.contains('आ सकता है') ||
       RegExp(
-        r'\b(i\s+think|probably|maybe|might|expect(?:ing)?|hope|wish|waiting\s+for|will\s+(?:start|get|have)|going\s+to\s+(?:start|get)|hopefully|tomorrow|shuru\s+hoga|aa\s+sakta\s+hai|aayega)\b',
+        r'\b(i\s+think|probably|maybe|might|expect(?:ing)?|hope|wish|waiting\s+for|will\s+(?:start|get|have|feel|be)|going\s+to\s+(?:start|get|feel|be)|hopefully|tomorrow|shuru\s+hoga|aa\s+sakta\s+hai|aayega)\b',
         caseSensitive: false,
       ).hasMatch(lower);
 
@@ -2640,6 +2663,24 @@ class LunaAiOrchestrator {
       );
     }
 
+    final favMatch = RegExp(
+      r'\b(?:i\s+(?:really\s+)?)?(?:love|adore|enjoy)\s+(?:that\s+)?(?:the\s+feeling\s+of\s+)?([a-z][a-z\s]{1,30}?)\s+(?:is|are)\s+(?:one\s+of\s+)?my\s+favou?rite\s+feelings?\b',
+      caseSensitive: false,
+    ).firstMatch(lower);
+    if (favMatch != null) {
+      final topic = favMatch.group(1)!.trim();
+      final isDream = lower.contains('dream');
+      return (
+        category: 'preference',
+        content: isDream
+            ? 'Loves the feeling of $topic (from a dream)'
+            : 'Loves the feeling of $topic',
+        isDietPreference: false,
+        dietValue: null,
+        isUpdate: false,
+      );
+    }
+
     if (RegExp(r'\b(?:i\s+prefer|give\s+me|update\s+my\s+preference\s+to|switch\s+to|i\s+want)\s+(?:shorter|brief|concise|detailed|longer)\s+(?:answers?|responses?|replies|explanations?)\b')
         .hasMatch(lower)) {
       final isShort = lower.contains('shorter') || lower.contains('brief') || lower.contains('concise');
@@ -2766,7 +2807,15 @@ class LunaAiOrchestrator {
           ' ',
         );
 
-    final lower = sanitized.toLowerCase();
+    final sanitizedWithoutFutures = sanitized.replaceAll(
+      RegExp(
+        r'\b(?:i|we|it|things)\s+(?:will|won\x27?t|shall|might|may|am\s+going\s+to|is\s+going\s+to|gonna)\s+(?:feel|be|get|have)\b[^,.;!?]*',
+        caseSensitive: false,
+      ),
+      ' ',
+    );
+
+    final lower = sanitizedWithoutFutures.toLowerCase();
     final out = <String, dynamic>{};
 
     // Negation check for individual concepts inside this clause
@@ -2819,12 +2868,20 @@ class LunaAiOrchestrator {
       }
     }
 
-    // 3. Energy (numeric "2 out of 5", "2/5", or qualitative)
+    // 3. Energy (numeric "2 out of 5", spoken "one out of 5", "2/5", or qualitative)
+    const spokenDigits = {
+      'one': 1,
+      'two': 2,
+      'three': 3,
+      'four': 4,
+      'five': 5,
+    };
     final numericEnergy = RegExp(
-      r'\benergy\s+(?:was|is|at|level)?\s*([1-5])\s*(?:out\s+of\s*5|/\s*5)?\b|\b([1-5])\s*(?:out\s+of\s*5|/\s*5)\s*energy\b',
+      r'\benergy(?:\s+level)?(?:\s+(?:is|was|feels?|at|like|around|about)){0,3}\s*([1-5]|one|two|three|four|five)\s*(?:out\s+of\s*5|/\s*5)?\b|\b([1-5]|one|two|three|four|five)\s*(?:out\s+of\s*5|/\s*5)\s*energy\b',
     ).firstMatch(lower);
     if (numericEnergy != null) {
-      final n = int.tryParse(numericEnergy.group(1) ?? numericEnergy.group(2) ?? '');
+      final token = numericEnergy.group(1) ?? numericEnergy.group(2) ?? '';
+      final n = int.tryParse(token) ?? spokenDigits[token];
       if (n != null && n >= 1 && n <= 5) {
         out['energy'] = n;
       }
@@ -2940,7 +2997,9 @@ class LunaAiOrchestrator {
     addSym(
       lower.contains('जी मिचला') ||
           lower.contains('मतली') ||
-          RegExp(r'\b(nausea|nauseous|queasy|ji\s+machal\w*)\b').hasMatch(lower),
+          RegExp(
+            r'\b(?:feel(?:ing|s|t)?\s+like\s+(?:throwing\s+up|vomiting|puking)|about\s+to\s+throw\s+up|want(?:ing)?\s+to\s+throw\s+up|nausea|nauseous|queasy|ji\s+machal\w*)\b',
+          ).hasMatch(lower),
       'Nausea',
     );
     addSym(
@@ -2964,8 +3023,13 @@ class LunaAiOrchestrator {
       out['symptoms'] = symptoms;
     }
 
-    // Time-of-day clinical note nuance (VISION Pillar Two: morning nausea resolved by noon)
-    if (RegExp(r'\b(morning|afternoon|evening|night|resolved|by\s+noon|all\s+day|subah|raat)\b')
+    // Clear activity observations ("I was very active") kept concisely as note without guessing numeric energy/mood.
+    final isNegatedActive = RegExp(r'\b(?:not|never|wasn\x27?t|hardly)\s+(?:very\s+|really\s+)?active\b').hasMatch(lower);
+    if (!isNegatedActive &&
+        RegExp(r'\b(?:was|am|i\x27?m|felt|stay(?:ed)?)\s+(?:very\s+|really\s+|super\s+)?active\b')
+            .hasMatch(lower)) {
+      out['notes'] = 'Very active';
+    } else if (RegExp(r'\b(morning|afternoon|evening|night|resolved|by\s+noon|all\s+day|subah|raat)\b')
             .hasMatch(lower) &&
         out.isNotEmpty) {
       out['notes'] = clause.trim();

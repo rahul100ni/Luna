@@ -31,25 +31,33 @@
       },
       "versions": {
         ".read": true,
-        ".write": true,
+        ".write": false,
         "$versionId": {
           ".validate": "!newData.exists() || (newData.hasChild('version') && (newData.hasChild('url') || newData.hasChild('downloadUrl')))"
         }
       },
       "config": {
+        ".read": false,
+        ".write": false,
         "apiKey": {
           ".read": true,
-          ".write": true,
+          ".write": false,
           ".validate": "!newData.exists() || newData.isString()"
         }
       },
       "telemetry": {
+        ".read": false,
+        ".write": false,
         "events": {
-          ".read": true,
+          ".read": false,
           "$eventId": {
             ".write": "!newData.exists() || (newData.hasChildren(['tokens', 'timestamp']) && newData.child('tokens').isNumber() && newData.child('timestamp').isNumber())"
           }
         }
+      },
+      "admin_internal": {
+        ".read": false,
+        ".write": false
       }
     }
   }
