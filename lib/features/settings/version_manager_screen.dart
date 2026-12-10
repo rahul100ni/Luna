@@ -1475,7 +1475,7 @@ class _AdminApiKeyCard extends StatelessWidget {
               focusedBorder: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(12),
                   borderSide: BorderSide(color: c.accent, width: 1.5)),
-              hintText: 'sk-xxxxxxxxxxxxxxxxxxxxxxxx',
+              hintText: 'Enter API key',
               hintStyle: TextStyle(
                   fontSize: 12, color: c.onSurface.withValues(alpha: 0.3)),
               contentPadding:

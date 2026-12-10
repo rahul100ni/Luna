@@ -46,19 +46,10 @@ android {
 
     signingConfigs {
         create("release") {
-            val keystoreFile = file("luna.keystore")
-            if (keystoreFile.exists()) {
-                storeFile = keystoreFile
-                storePassword = "android"
-                keyAlias = "androiddebugkey"
-                keyPassword = "android"
-            } else {
-                val debugConfig = signingConfigs.getByName("debug")
-                storeFile = debugConfig.storeFile
-                storePassword = debugConfig.storePassword
-                keyAlias = debugConfig.keyAlias
-                keyPassword = debugConfig.keyPassword
-            }
+            storeFile = System.getenv("LUNA_KEYSTORE_PATH")?.let { file(it) }
+            storePassword = System.getenv("LUNA_STORE_PASSWORD")
+            keyAlias = System.getenv("LUNA_KEY_ALIAS")
+            keyPassword = System.getenv("LUNA_KEY_PASSWORD")
         }
     }
 
@@ -74,6 +65,20 @@ android {
 
 
 
+
+// Allow debug development without access to release credentials.
+gradle.taskGraph.whenReady {
+    val needsSigning = allTasks.any {
+        it.project == project && it.name.contains("Release") && listOf("assemble", "bundle", "package", "validateSigning").any { prefix -> it.name.startsWith(prefix) }
+    }
+    if (needsSigning) {
+        val config = android.signingConfigs.getByName("release")
+        require(config.storeFile?.isFile == true && !config.storePassword.isNullOrBlank()
+                && !config.keyAlias.isNullOrBlank() && !config.keyPassword.isNullOrBlank()) {
+            "Release signing requires LUNA_KEYSTORE_PATH, LUNA_STORE_PASSWORD, LUNA_KEY_ALIAS and LUNA_KEY_PASSWORD."
+        }
+    }
+}
 
 kotlin {
     compilerOptions {
