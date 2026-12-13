@@ -264,12 +264,12 @@ void main() {
         await _settle(tester);
 
         expect(tester.takeException(), isNull);
-        await tester.ensureVisible(find.text('Period start date'));
+        await tester.ensureVisible(find.text('Started today'));
         await _settle(tester, steps: 4);
-        expect(find.text('Period start date'), findsOneWidget);
-        expect(find.text('Remove'), findsOneWidget);
-        expect(find.text('Ended on this day'), findsOneWidget);
-        expect(find.text('Period Start'), findsNothing);
+        expect(find.text('Started today'), findsOneWidget);
+        expect(find.text('Undo'), findsOneWidget);
+        expect(find.text('End period today'), findsOneWidget);
+        expect(find.text('Record period start'), findsNothing);
       }
       await tester.binding.setSurfaceSize(null);
     },

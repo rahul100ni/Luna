@@ -468,9 +468,30 @@ class LunaAiOrchestrator {
               caseSensitive: false),
           '',
         )
+        .replaceAll('’', "'")
+        .replaceAll('‘', "'")
+        .replaceAll('“', '"')
+        .replaceAll('”', '"')
         .replaceAll(RegExp(r'\s{2,}'), ' ')
         .trim();
     return out;
+  }
+
+  static bool isExplicitLoggingOptOut(String text) {
+    final norm = text
+        .replaceAll('’', "'")
+        .replaceAll('‘', "'")
+        .toLowerCase();
+    return RegExp(
+      r'\b(?:please\s+)?(?:do\s+not|don\x27?t|never|stop)\s+(?:log|save|record|track|add|store)(?:ging)?(?:\s+(?:this|anything|it|that|my\s+\w+|any\s+\w+))?\b',
+    ).hasMatch(norm);
+  }
+
+  static bool _isRetractedPeriodStartToSpotting(String text) {
+    final norm = text.replaceAll('’', "'").toLowerCase();
+    return RegExp(
+      r'\b(?:thought|assumed)\b.*\b(?:period|bleed(?:ing)?)\b.*\b(?:only|just)\s+spotting\b|\b(?:only|just)\s+spotting\b.*\bnot\s+(?:a\s+|my\s+)?period\b',
+    ).hasMatch(norm);
   }
 
   static String? _extractBalancedPayload(String text, String prefix, String openChar, String closeChar) {
@@ -580,6 +601,10 @@ class LunaAiOrchestrator {
     final id = turnId ?? const Uuid().v4();
     final ref = (referenceDate ?? DateTime.now()).toCalendarDate();
     final cleanText = sanitizeUntrustedInput(userText);
+    if (isExplicitLoggingOptOut(cleanText)) {
+      return AiActionPlan(turnId: id, rawText: cleanText, items: const []);
+    }
+    final retractedPeriodToSpotting = _isRetractedPeriodStartToSpotting(cleanText);
     final history = [...executor.readPeriodHistory()]
       ..sort((a, b) => b.startDate.toCalendarDate().compareTo(a.startDate.toCalendarDate()));
     final logs = executor.readLogEntries();
@@ -892,7 +917,8 @@ class LunaAiOrchestrator {
       // 10. Period start / start correction / cycle day assertion
       final isRetrospectiveCycleRef = _isRetrospectiveCycleDayReference(lower);
       final cycleDay = isRetrospectiveCycleRef ? null : PeriodDateExtractor.extractCycleDay(clause);
-      final hasStartIntent = !isRetrospectiveCycleRef &&
+      final hasStartIntent = !retractedPeriodToSpotting &&
+          !isRetrospectiveCycleRef &&
           _hasPeriodStartClauseIntent(lower, clause, dateRes.isExplicit);
       final hasStopIntent = _hasPeriodStopClauseIntent(lower);
 
@@ -1492,7 +1518,7 @@ class LunaAiOrchestrator {
   }) async {
     if (llmActions.isEmpty) return null;
     final cleanText = sanitizeUntrustedInput(userText);
-    if (cleanText.isEmpty) return null;
+    if (cleanText.isEmpty || isExplicitLoggingOptOut(cleanText)) return null;
     final ref = referenceDate.toCalendarDate();
     final history = executor.readPeriodHistory();
     final logs = executor.readLogEntries();
@@ -1646,6 +1672,7 @@ class LunaAiOrchestrator {
                 ? 'Period ended ${_fmtDate(stopDate)} ($dur-day bleed)'
                 : 'Period ended ${_fmtDate(stopDate)}',
             previousEntry: stopLog,
+            isPeriodChange: true,
           ));
           return item.copyWith(
             executionStatus: AiExecutionStatus.executedVerified,
@@ -2756,11 +2783,30 @@ class LunaAiOrchestrator {
 
   /// Extracts ONLY the explicit biomarkers stated within a single clause.
   static Map<String, dynamic> _extractClauseBiomarkers(String clause) {
+    final normClause = clause
+        .replaceAll('’', "'")
+        .replaceAll('‘', "'")
+        .replaceAll('“', '"')
+        .replaceAll('”', '"');
     // Strip negated and contrasted concepts BEFORE matching positive biomarkers
-    var sanitized = clause
+    var sanitized = normClause
         .replaceAll(
           RegExp(
             r'\b(?:instead\s+of|rather\s+than)\s+(?:having\s+|feeling\s+)?(?:very\s+|really\s+)?\w+(?:\s+\w+)?',
+            caseSensitive: false,
+          ),
+          ' ',
+        )
+        .replaceAll(
+          RegExp(
+            r'\bno\s+longer\s+(?:have|having|feel|feeling|experiencing|get|getting)\s+(?:any\s+|a\s+|an\s+|severe\s+|moderate\s+|mild\s+)?(?:cramps?|cramping|bleeding|flow|spotting|headaches?|migraines?|nausea|nauseous|bloating|bloated|fatigue|fatigued|tired|exhausted|drained|brain\s+fog|anxious|anxiety|irritable|irritated|cravings?|backache|back\s+pain|tender\s+breasts?|sore\s+breasts?|dizziness|dizzy|acne|breakouts?|insomnia|swelling|hot\s+flash(?:es)?|mood\s+swings?|pain)\b',
+            caseSensitive: false,
+          ),
+          ' ',
+        )
+        .replaceAll(
+          RegExp(
+            r'\b(?:my\s+|the\s+)?(?:cramps?|cramping|bleeding|flow|spotting|headaches?|migraines?|nausea|bloating|fatigue|brain\s+fog|anxious|anxiety|irritable|cravings?|backache|back\s+pain|dizziness|acne|insomnia|swelling|pain)\s+(?:is|are|was|were|have\s+been|has\s+been)\s+(?:gone|away|over|better|resolved|cleared(?:\s+up)?|stopped|ended)\b',
             caseSensitive: false,
           ),
           ' ',
@@ -2819,15 +2865,20 @@ class LunaAiOrchestrator {
     final out = <String, dynamic>{};
 
     // Negation check for individual concepts inside this clause
-    final negatedCramps = RegExp(r'\b(no|not\s+having|without)\s+cramps?\b').hasMatch(clause.toLowerCase());
-    final negatedFlow = RegExp(r'\b(no|not)\s+(?:more\s+)?(?:flow|bleeding)\b').hasMatch(clause.toLowerCase());
+    final lowerClause = normClause.toLowerCase();
+    final negatedCramps = RegExp(
+      r'\b(no|not\s+(?:having|feeling)|without|don\x27?t\s+have|didn\x27?t\s+have|haven\x27?t\s+had|no\s+longer\s+(?:have|having))\s+(?:any\s+|more\s+)?cramps?\b|\b(?:cramps?|cramping)\s+(?:is|are|was|were)\s+(?:gone|over|better|resolved)\b',
+    ).hasMatch(lowerClause);
+    final negatedFlow = RegExp(
+      r'\b(no|not(?:\s+having|\s+feeling)?|without|don\x27?t\s+have|didn\x27?t\s+have|haven\x27?t\s+had|no\s+longer\s+(?:have|having))\s+(?:any\s+|more\s+)?(?:flow|bleeding|spotting)\b',
+    ).hasMatch(lowerClause);
 
     // 1. Flow (supports English, Hinglish & Hindi)
     if (!negatedFlow) {
       if (lower.contains('हेवी ब्लीडिंग') ||
           lower.contains('तेज़ ब्लीडिंग') ||
           lower.contains('तेज ब्लीडिंग') ||
-          RegExp(r'\b(heavy\s+flow|flow(?:\s+(?:was|is|were))?\s+heavy|heavy\s+bleeding|very\s+heavy|tez\s+flow|bahut\s+bleeding)\b')
+          RegExp(r'\b(heavy\s+flow|flow(?:\s+(?:was|is|were))?\s+heavy|heavy\s+bleeding|very\s+heavy\s+(?:flow|bleeding)|tez\s+flow|bahut\s+bleeding)\b')
               .hasMatch(lower)) {
         out['flow'] = FlowLevel.heavy.name;
       } else if (RegExp(r'\b(medium\s+flow|moderate\s+flow|flow(?:\s+(?:was|is|were))?\s+(?:medium|moderate))\b')
@@ -2844,7 +2895,13 @@ class LunaAiOrchestrator {
     }
 
     // 2. Cramps (supports English, Hinglish & Hindi)
-    if (!negatedCramps) {
+    final isGeneralCrampComplaint = RegExp(
+      r'\bhate\s+(?:having\s+)?cramps?\b',
+    ).hasMatch(lower) &&
+        !RegExp(
+          r'\b(today|right\s+now|currently|this\s+morning|tonight|yesterday|having\s+cramps?\s+(?:today|now)|i\s+have\s+cramps?)\b',
+        ).hasMatch(lower);
+    if (!negatedCramps && !isGeneralCrampComplaint) {
       if (lower.contains('बहुत दर्द') ||
           lower.contains('तेज़ दर्द') ||
           lower.contains('तेज दर्द') ||
@@ -2864,7 +2921,9 @@ class LunaAiOrchestrator {
       } else if (lower.contains('पेट में दर्द') ||
           lower.contains('ऐंठन') ||
           RegExp(r'\b(cramp|cramps|cramping|pet\s+me(?:in)?\s+dard)\b').hasMatch(lower)) {
-        out['cramps'] = CrampLevel.moderate.name;
+        final syms = (out['symptoms'] as List<String>?) ?? <String>[];
+        if (!syms.contains('Cramps')) syms.add('Cramps');
+        out['symptoms'] = syms;
       }
     }
 
@@ -2885,6 +2944,11 @@ class LunaAiOrchestrator {
       if (n != null && n >= 1 && n <= 5) {
         out['energy'] = n;
       }
+    } else if (RegExp(r'\benergy\s+(?:is|was|feels?)\s+(?:very\s+)?low\b').hasMatch(lower)) {
+      final existingNote = out['notes'] as String?;
+      out['notes'] = existingNote == null || existingNote.isEmpty
+          ? 'Low energy'
+          : '$existingNote · Low energy';
     } else if (lower.contains('कमजोरी') ||
         RegExp(r'\b([0o]|zero|no|drained|exhausted|low)\s+energy\b|\bfeeling\s+(?:so\s+)?(?:exhausted|drained)\b|\b(thakaan|thakan|kamzori)\b')
             .hasMatch(lower)) {
@@ -2912,7 +2976,7 @@ class LunaAiOrchestrator {
     } else if (lower.contains('खुश') ||
         lower.contains('मूड अच्छा') ||
         lower.contains('अच्छा लग') ||
-        RegExp(r'\b(?:feel|feeling|felt|mood(?:\s+(?:is|was))?|am|i\x27?m)\s+(?:really\s+|very\s+|so\s+|pretty\s+)?(?:good|great|happy|calm|relaxed|cheerful|better|khush|acha)\b|\b(?:in\s+a\s+)?(?:good|great|happy)\s+mood\b|\bmood\s+(?:acha|accha|theek\s+hai)\b')
+        RegExp(r'\b(?:feel|feeling|felt|mood(?:\s+(?:is|was))?|am|i\x27?m)\s+(?:really\s+|very\s+|so\s+|pretty\s+)?(?:good|great|happy|calm|relaxed|cheerful|better|khush|acha)(?!\s+(?:about|for|at|with|regarding)\b)\b|\b(?:in\s+a\s+)?(?:good|great|happy)\s+mood\b|\bmood\s+(?:acha|accha|theek\s+hai)\b')
             .hasMatch(lower)) {
       out['mood'] = MoodLevel.good.name;
     } else if (RegExp(r'\b(thriving|amazing|wonderful|fantastic)\b').hasMatch(lower)) {
@@ -2948,7 +3012,9 @@ class LunaAiOrchestrator {
     }
 
     // 6. Exhaustive Symptoms (English + Hinglish + Devanagari)
-    final symptoms = <String>[];
+    final symptoms = <String>[
+      ...(out['symptoms'] as List<String>? ?? const []),
+    ];
     void addSym(bool matched, String canonical) {
       if (matched && !symptoms.contains(canonical)) {
         symptoms.add(canonical);

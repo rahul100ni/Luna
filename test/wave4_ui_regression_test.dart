@@ -21,6 +21,7 @@ import 'package:luna_app/core/services/google_vault_service.dart';
 import 'package:luna_app/core/services/portable_backup_service.dart';
 import 'package:luna_app/core/services/storage_service.dart';
 import 'package:luna_app/core/services/vault_merge_planner.dart';
+import 'package:luna_app/features/luna_ai/luna_ai_screen.dart';
 import 'package:luna_app/features/settings/admin_pin_ui.dart';
 import 'package:luna_app/features/settings/settings_screen.dart';
 import 'package:luna_app/features/settings/version_manager_screen.dart';
@@ -387,24 +388,24 @@ void main() {
           await _settle(tester, steps: 6);
           expect(find.text('Central Admin Access'), findsOneWidget);
 
-          await tester.enterText(
-            find.byKey(const ValueKey('central-admin-password-field')),
-            'SecretPass!26',
-          );
-          await tester.pump();
-          await tester.tap(find.text('Unlock Admin'));
+          for (final ch in '012345'.split('')) {
+            final k = find.byKey(ValueKey('admin-pin-key-$ch'));
+            await tester.ensureVisible(k);
+            await tester.tap(k);
+            await tester.pump(const Duration(milliseconds: 20));
+          }
           await _settle(tester, steps: 8);
 
           expect(tester.takeException(), isNull);
           expect(find.text('ADMIN'), findsOneWidget);
           await tester.scrollUntilVisible(
-            find.text('Change Password'),
+            find.text('Change PIN'),
             200,
             scrollable: find.byType(Scrollable).first,
           );
           await _settle(tester, steps: 4);
           expect(tester.takeException(), isNull);
-          expect(find.text('Change Password'), findsOneWidget);
+          expect(find.text('Change PIN'), findsOneWidget);
           await tester.scrollUntilVisible(
             find.text('v1.2.0'),
             220,
@@ -412,6 +413,19 @@ void main() {
           );
           await _settle(tester, steps: 4);
           expect(tester.takeException(), isNull);
+
+          // Tapping title 5 more times while unlocked keeps Admin Mode open
+          await tester.scrollUntilVisible(
+            find.text('Luna Updates'),
+            -220,
+            scrollable: find.byType(Scrollable).first,
+          );
+          for (var i = 0; i < 5; i++) {
+            await tester.tap(find.text('Luna Updates'));
+            await tester.pump(const Duration(milliseconds: 40));
+          }
+          await _settle(tester, steps: 4);
+          expect(find.text('ADMIN'), findsOneWidget);
         }, () => client);
       },
     );
@@ -426,16 +440,25 @@ void main() {
         AdminAuthService.gatewayBaseUrlOverride = 'https://admin.example.test';
         AdminAuthService.clientOverride = MockClient((req) async {
           if (req.url.path.endsWith('/admin/status')) {
-            return http.Response(jsonEncode({'configured': true, 'passwordVersion': 1}), 200);
+            return http.Response(
+              jsonEncode({
+                'configured': true,
+                'authMode': 'pin',
+                'requiresPinMigration': false,
+                'passwordVersion': 1,
+              }),
+              200,
+            );
           }
           if (req.url.path.endsWith('/admin/login')) {
             final body = jsonDecode(req.body) as Map<String, dynamic>;
-            if (body['password'] == 'SecretPass!26') {
+            if (body['pin'] == '012345') {
               return http.Response(
                 jsonEncode({
                   'adminToken': 'tok_w4',
                   'expiresAt': DateTime.now().toUtc().add(const Duration(hours: 1)).toIso8601String(),
                   'passwordVersion': 1,
+                  'authMode': 'pin',
                 }),
                 200,
               );
@@ -481,12 +504,12 @@ void main() {
           lessThanOrEqualTo(spec.size.height),
         );
 
-        await tester.enterText(
-          find.byKey(const ValueKey('central-admin-password-field')),
-          'SecretPass!26',
-        );
-        await tester.pump();
-        await tester.tap(find.text('Unlock Admin'));
+        for (final ch in '012345'.split('')) {
+          final k = find.byKey(ValueKey('admin-pin-key-$ch'));
+          await tester.ensureVisible(k);
+          await tester.tap(k);
+          await tester.pump(const Duration(milliseconds: 20));
+        }
         await _settle(tester, steps: 6);
 
         expect(unlocked, isTrue);
@@ -494,4 +517,121 @@ void main() {
       },
     );
   }
+
+  testWidgets('Admin PIN Create subtitle wraps naturally without ellipsis at 411dp & Settings 10-tap opens once', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(411, 891));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    AdminAuthService.resetForTest();
+    AdminAuthService.gatewayBaseUrlOverride = 'https://admin.example.test';
+    AdminAuthService.clientOverride = MockClient((req) async {
+      if (req.url.path.endsWith('/admin/status')) {
+        return http.Response(
+          jsonEncode({'configured': false, 'authMode': 'none'}),
+          200,
+        );
+      }
+      return http.Response('null', 200);
+    });
+    addTearDown(AdminAuthService.resetForTest);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: Center(
+              child: ElevatedButton(
+                onPressed: () {
+                  showCentralAdminAuthDialog(
+                    context,
+                    colors: PhaseConstants.neutralColors,
+                  );
+                },
+                child: const Text('Setup'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await _settle(tester, steps: 4);
+    await tester.tap(find.text('Setup'));
+    await _settle(tester, steps: 6);
+
+    final subText = find.text('Pick a 6-digit PIN shared across every device opening Admin.');
+    expect(subText, findsOneWidget);
+    final widgetText = tester.widget<Text>(subText);
+    expect(widgetText.maxLines, isNull);
+    expect(widgetText.overflow, isNull);
+    expect(tester.takeException(), isNull);
+
+    // Dismiss PIN dialog and verify rapid 10 taps on Settings version footer opens VersionManagerScreen once
+    await tester.tap(find.text('Cancel'));
+    await _settle(tester, steps: 4);
+    await tester.runAsync(_seedUser);
+    await tester.pumpWidget(_wrapRouter(const SettingsScreen()));
+    await _settle(tester);
+
+    final footer = find.textContaining('Luna v1.');
+    await tester.scrollUntilVisible(
+      footer,
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.drag(
+      find.byType(Scrollable).first,
+      const Offset(0, -180),
+    );
+    await _settle(tester, steps: 2);
+    await tester.ensureVisible(footer);
+    await _settle(tester, steps: 2);
+    for (var i = 0; i < 10; i++) {
+      await tester.tap(footer, warnIfMissed: false);
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    await _settle(tester, steps: 12);
+    expect(find.byType(VersionManagerScreen), findsOneWidget);
+    await tester.tap(find.byTooltip('Back'));
+    await _settle(tester, steps: 12);
+    await tester.pump();
+    expect(find.byType(VersionManagerScreen), findsNothing);
+    expect(find.text('Settings'), findsOneWidget);
+  });
+
+  testWidgets(
+    'Talk to Luna card and submit respond immediately on frame 1 without entrance delay',
+    timeout: const Timeout(Duration(seconds: 25)),
+    (tester) async {
+      await tester.runAsync(_seedUser);
+      await tester.binding.setSurfaceSize(const Size(393, 851));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      await tester.pumpWidget(_wrapRouter(const LunaAiScreen()));
+      // Frame 1 immediately after build (0ms entrance wait): fields & CTA must be hittable.
+      await tester.pump();
+
+      final noteField = find.byType(TextField).first;
+      expect(noteField.hitTestable(), findsOneWidget);
+      await tester.enterText(noteField, 'Calm energy today');
+      await tester.pump();
+
+      final talkBtn = find.text('Talk to Luna');
+      expect(talkBtn.hitTestable(), findsOneWidget);
+      await tester.tap(talkBtn);
+      await tester.pump(const Duration(milliseconds: 40));
+
+      // Submission started immediately (loading state or reply rendered).
+      final startedOrReplied =
+          find.byKey(const ValueKey('checkin_loading')).evaluate().isNotEmpty ||
+          find.byType(CircularProgressIndicator).evaluate().isNotEmpty ||
+          find.textContaining('Keep talking').evaluate().isNotEmpty ||
+          find.textContaining('Retry').evaluate().isNotEmpty;
+      expect(startedOrReplied, isTrue);
+
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 80)),
+      );
+      await _settle(tester, steps: 10);
+    },
+  );
 }

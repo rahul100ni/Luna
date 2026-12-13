@@ -46,7 +46,11 @@ class VaultSnapshotData {
   });
 
   bool get hasSubstantiveData =>
-      periods.isNotEmpty || logs.isNotEmpty || memories.isNotEmpty;
+      periods.isNotEmpty ||
+      logs.isNotEmpty ||
+      memories.isNotEmpty ||
+      ChatHistoryService.hasGenuineUserTurn(chatSession) ||
+      customScienceTiles.isNotEmpty;
 
   static Future<VaultSnapshotData?> captureLocal() async {
     final profile = StorageService.getProfile();
@@ -286,9 +290,11 @@ class VaultMergePlan {
   final int autoMergedCycles;
   final int autoMergedLogs;
   final int autoMergedMemories;
+  final bool hasAutoMergedOtherChanges;
   final List<PeriodEntry> _basePeriods;
   final List<LogEntry> _baseLogs;
   final List<LunaMemoryEntry> _baseMemories;
+  final List<Map<String, dynamic>>? _baseScienceTiles;
   final Map<String, _PeriodPair> _periodConflicts;
   final Map<String, _LogPair> _logConflicts;
   final Map<String, _MemoryPair> _memoryConflicts;
@@ -301,9 +307,11 @@ class VaultMergePlan {
     required this.autoMergedCycles,
     required this.autoMergedLogs,
     required this.autoMergedMemories,
+    this.hasAutoMergedOtherChanges = false,
     required List<PeriodEntry> basePeriods,
     required List<LogEntry> baseLogs,
     required List<LunaMemoryEntry> baseMemories,
+    List<Map<String, dynamic>>? baseScienceTiles,
     required Map<String, _PeriodPair> periodConflicts,
     required Map<String, _LogPair> logConflicts,
     required Map<String, _MemoryPair> memoryConflicts,
@@ -311,12 +319,18 @@ class VaultMergePlan {
   })  : _basePeriods = basePeriods,
         _baseLogs = baseLogs,
         _baseMemories = baseMemories,
+        _baseScienceTiles = baseScienceTiles,
         _periodConflicts = periodConflicts,
         _logConflicts = logConflicts,
         _memoryConflicts = memoryConflicts,
         _profileConflict = profileConflict;
 
   bool get hasConflicts => conflicts.isNotEmpty;
+  bool get hasAutoMergedChanges =>
+      autoMergedCycles > 0 ||
+      autoMergedLogs > 0 ||
+      autoMergedMemories > 0 ||
+      hasAutoMergedOtherChanges;
 
   VaultSnapshotData buildResolvedSnapshot(
     Map<String, VaultConflictChoice> choices, {
@@ -362,18 +376,25 @@ class VaultMergePlan {
     for (final entry in _logConflicts.entries) {
       final choice = choices[entry.key] ?? VaultConflictChoice.keepLocal;
       final pair = entry.value;
-      late final LogEntry picked;
-      if (choice == VaultConflictChoice.useIncoming && pair.incoming != null) {
-        picked = pair.incoming!;
+      LogEntry? picked;
+      if (choice == VaultConflictChoice.useIncoming) {
+        picked = pair.incoming;
+        if (picked == null) {
+          logByDay.remove(
+            pair.local != null ? _dayKey(pair.local!.date) : '',
+          );
+        }
       } else if (choice == VaultConflictChoice.mergeCombine &&
           pair.local != null &&
           pair.incoming != null) {
         picked = _combineLogsExplicit(pair.local!, pair.incoming!, periodDayKeys);
       } else {
-        picked = pair.local ?? pair.incoming!;
+        picked = pair.local;
       }
-      logByDay[_dayKey(picked.date)] =
-          picked.copyWith(periodStarted: periodDayKeys.contains(_dayKey(picked.date)));
+      if (picked != null) {
+        logByDay[_dayKey(picked.date)] =
+            picked.copyWith(periodStarted: periodDayKeys.contains(_dayKey(picked.date)));
+      }
     }
 
     final memById = <String, LunaMemoryEntry>{
@@ -383,8 +404,8 @@ class VaultMergePlan {
       final choice = choices[entry.key] ?? VaultConflictChoice.keepLocal;
       final pair = entry.value;
       final chosen = choice == VaultConflictChoice.useIncoming
-          ? (pair.incoming ?? pair.local)
-          : (pair.local ?? pair.incoming);
+          ? pair.incoming
+          : pair.local;
       if (chosen != null) {
         memById[chosen.id] = chosen;
       }
@@ -409,14 +430,38 @@ class VaultMergePlan {
     );
 
     final mergedChat = _mergeChats(local.chatSession, incoming.chatSession);
-    final mergedScienceTiles = _mergeCustomScienceTiles(
-      local.customScienceTiles,
-      incoming.customScienceTiles,
-    );
+    final mergedScienceTiles = _baseScienceTiles ??
+        _mergeCustomScienceTiles(
+          local.customScienceTiles,
+          incoming.customScienceTiles,
+        );
     final mergedLogs = logByDay.values.toList()
       ..sort((a, b) => b.date.compareTo(a.date));
     final mergedMems = memById.values.toList()
       ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+
+    final mergedPeriodTombs = _mergeTombstones(
+      local.syncMeta['period_tombstones'] as Map?,
+      incoming.syncMeta['period_tombstones'] as Map?,
+    );
+    for (final p in resolvedPeriods) {
+      mergedPeriodTombs.remove(p.id);
+      mergedPeriodTombs.remove('day:${_dayKey(p.startDate)}');
+    }
+    final mergedLogTombs = _mergeTombstones(
+      local.syncMeta['log_tombstones'] as Map?,
+      incoming.syncMeta['log_tombstones'] as Map?,
+    );
+    for (final l in mergedLogs) {
+      mergedLogTombs.remove(_dayKey(l.date));
+    }
+    final mergedMemTombs = _mergeTombstones(
+      local.syncMeta['memory_tombstones'] as Map?,
+      incoming.syncMeta['memory_tombstones'] as Map?,
+    );
+    for (final m in mergedMems) {
+      mergedMemTombs.remove(m.id);
+    }
 
     final mergedRevs = <String, dynamic>{
       'period_revs': {
@@ -433,15 +478,9 @@ class VaultMergePlan {
         for (final m in mergedMems)
           m.id: m.createdAt.toUtc().toIso8601String(),
       },
-      'period_tombstones': Map<String, String>.from(
-        local.syncMeta['period_tombstones'] as Map? ?? const {},
-      ),
-      'log_tombstones': Map<String, String>.from(
-        local.syncMeta['log_tombstones'] as Map? ?? const {},
-      ),
-      'memory_tombstones': Map<String, String>.from(
-        local.syncMeta['memory_tombstones'] as Map? ?? const {},
-      ),
+      'period_tombstones': mergedPeriodTombs,
+      'log_tombstones': mergedLogTombs,
+      'memory_tombstones': mergedMemTombs,
       'profile_updated_at': DateTime.now().toUtc().toIso8601String(),
     };
 
@@ -476,7 +515,16 @@ class VaultMergePlanner {
   static VaultMergePlan plan({
     required VaultSnapshotData local,
     required VaultSnapshotData incoming,
+    VaultSnapshotData? baseline,
   }) {
+    final basePeriodByDay = <String, PeriodEntry>{
+      if (baseline != null)
+        for (final p in baseline.periods) _dayKey(p.startDate): p,
+    };
+    final baseLogByDay = <String, LogEntry>{
+      if (baseline != null)
+        for (final l in baseline.logs) _dayKey(l.date): l,
+    };
     final conflicts = <VaultConflict>[];
     final periodConflicts = <String, _PeriodPair>{};
     final logConflicts = <String, _LogPair>{};
@@ -496,14 +544,51 @@ class VaultMergePlanner {
     final incomingTombs = Map<String, String>.from(
       incoming.syncMeta['period_tombstones'] as Map? ?? const {},
     );
+    final localPeriodRevs = Map<String, String>.from(
+      local.syncMeta['period_revs'] as Map? ?? const {},
+    );
+    final incomingPeriodRevs = Map<String, String>.from(
+      incoming.syncMeta['period_revs'] as Map? ?? const {},
+    );
+    final localLogTombs = Map<String, String>.from(
+      local.syncMeta['log_tombstones'] as Map? ?? const {},
+    );
+    final incomingLogTombs = Map<String, String>.from(
+      incoming.syncMeta['log_tombstones'] as Map? ?? const {},
+    );
+    final localLogRevs = Map<String, String>.from(
+      local.syncMeta['log_revs'] as Map? ?? const {},
+    );
+    final incomingLogRevs = Map<String, String>.from(
+      incoming.syncMeta['log_revs'] as Map? ?? const {},
+    );
+    final localMemTombs = Map<String, String>.from(
+      local.syncMeta['memory_tombstones'] as Map? ?? const {},
+    );
+    final incomingMemTombs = Map<String, String>.from(
+      incoming.syncMeta['memory_tombstones'] as Map? ?? const {},
+    );
+    final localMemRevs = Map<String, String>.from(
+      local.syncMeta['memory_revs'] as Map? ?? const {},
+    );
+    final incomingMemRevs = Map<String, String>.from(
+      incoming.syncMeta['memory_revs'] as Map? ?? const {},
+    );
 
     final matchedIncoming = <String>{};
     int autoMergedCycles = 0;
+    bool hasAutoMergedOtherChanges = false;
 
     for (final lp in localSorted) {
       final lStart = lp.startDate.toCalendarDate();
       final lDk = _dayKey(lStart);
-      if (incomingTombs.containsKey(lp.id) || incomingTombs.containsKey('day:$lDk')) {
+      final incTombTs = incomingTombs[lp.id] ?? incomingTombs['day:$lDk'];
+      if (incTombTs != null) {
+        final localRevTs = localPeriodRevs[lp.id] ?? localPeriodRevs['day:$lDk'];
+        if (_isTombstoneNewer(incTombTs, localRevTs, local.updatedAt)) {
+          hasAutoMergedOtherChanges = true;
+          continue;
+        }
         final cid = 'period_del_${lp.id}';
         periodConflicts[cid] = _PeriodPair(local: lp, incoming: null);
         conflicts.add(VaultConflict(
@@ -534,9 +619,42 @@ class VaultMergePlanner {
 
       if (sameDay != null) {
         matchedIncoming.add(sameDay.id);
-        final lEnd = sameDay.endDate == null ? lp.endDate?.toCalendarDate() : lp.endDate?.toCalendarDate();
+        final lEnd = lp.endDate?.toCalendarDate();
         final rEnd = sameDay.endDate?.toCalendarDate();
-        if (lEnd != null &&
+        final bp = basePeriodByDay[lDk];
+        final bEnd = bp?.endDate?.toCalendarDate();
+
+        if (bp != null &&
+            _sameDayOpt(rEnd, bEnd) &&
+            !_sameDayOpt(lEnd, bEnd)) {
+          // Local modified or cleared endDate since baseline while remote stayed at baseline
+          hasAutoMergedOtherChanges = true;
+          basePeriods.add(PeriodEntry(
+            id: lp.id,
+            startDate: lStart,
+            source: lp.source,
+            endDate: lEnd,
+            bleedDurationDays: lEnd != null
+                ? lEnd.calendarDaysDifference(lStart) + 1
+                : null,
+            isUserSpecifiedDuration: lEnd != null ? lp.isUserSpecifiedDuration : false,
+          ));
+        } else if (bp != null &&
+            _sameDayOpt(lEnd, bEnd) &&
+            !_sameDayOpt(rEnd, bEnd)) {
+          // Remote modified or cleared endDate since baseline while local stayed at baseline
+          hasAutoMergedOtherChanges = true;
+          basePeriods.add(PeriodEntry(
+            id: lp.id,
+            startDate: lStart,
+            source: lp.source,
+            endDate: rEnd,
+            bleedDurationDays: rEnd != null
+                ? rEnd.calendarDaysDifference(lStart) + 1
+                : null,
+            isUserSpecifiedDuration: rEnd != null ? sameDay.isUserSpecifiedDuration : false,
+          ));
+        } else if (lEnd != null &&
             rEnd != null &&
             lEnd.calendarDaysDifference(rEnd) != 0 &&
             (lp.isUserSpecifiedDuration || sameDay.isUserSpecifiedDuration)) {
@@ -553,6 +671,9 @@ class VaultMergePlanner {
           ));
         } else {
           final resolvedEnd = lp.endDate ?? sameDay.endDate;
+          if (lp.endDate == null && sameDay.endDate != null) {
+            hasAutoMergedOtherChanges = true;
+          }
           basePeriods.add(PeriodEntry(
             id: lp.id,
             startDate: lStart,
@@ -588,7 +709,13 @@ class VaultMergePlanner {
     for (final rp in incomingSorted) {
       if (matchedIncoming.contains(rp.id)) continue;
       final rDk = _dayKey(rp.startDate);
-      if (localTombs.containsKey(rp.id) || localTombs.containsKey('day:$rDk')) {
+      final locTombTs = localTombs[rp.id] ?? localTombs['day:$rDk'];
+      if (locTombTs != null) {
+        final incRevTs = incomingPeriodRevs[rp.id] ?? incomingPeriodRevs['day:$rDk'];
+        if (_isTombstoneNewer(locTombTs, incRevTs, incoming.updatedAt)) {
+          hasAutoMergedOtherChanges = true;
+          continue;
+        }
         final cid = 'period_del_in_${rp.id}';
         periodConflicts[cid] = _PeriodPair(local: null, incoming: rp);
         conflicts.add(VaultConflict(
@@ -626,38 +753,110 @@ class VaultMergePlanner {
       final ll = localLogMap[dk];
       final rl = incomingLogMap[dk];
       if (ll != null && rl == null) {
+        final incTombTs = incomingLogTombs[dk];
+        if (incTombTs != null) {
+          if (_isTombstoneNewer(incTombTs, localLogRevs[dk], local.updatedAt)) {
+            hasAutoMergedOtherChanges = true;
+            continue;
+          }
+          final cid = 'log_del_$dk';
+          logConflicts[cid] = _LogPair(local: ll, incoming: null);
+          conflicts.add(VaultConflict(
+            id: cid,
+            kind: VaultConflictKind.deleteVsEdit,
+            title: 'Check-in deleted in incoming copy',
+            description: 'Check-in on $dk exists on this phone, but was deleted in the other copy.',
+            localLabel: 'Keep $dk',
+            incomingLabel: 'Delete $dk',
+            dayKey: dk,
+          ));
+          continue;
+        }
         baseLogs.add(ll);
       } else if (ll == null && rl != null) {
+        final locTombTs = localLogTombs[dk];
+        if (locTombTs != null) {
+          if (_isTombstoneNewer(locTombTs, incomingLogRevs[dk], incoming.updatedAt)) {
+            hasAutoMergedOtherChanges = true;
+            continue;
+          }
+          final cid = 'log_del_in_$dk';
+          logConflicts[cid] = _LogPair(local: null, incoming: rl);
+          conflicts.add(VaultConflict(
+            id: cid,
+            kind: VaultConflictKind.deleteVsEdit,
+            title: 'Deleted check-in exists in incoming copy',
+            description: 'Check-in on $dk was previously deleted on this phone.',
+            localLabel: 'Keep deleted',
+            incomingLabel: 'Restore $dk',
+            dayKey: dk,
+          ));
+          continue;
+        }
         baseLogs.add(rl);
         autoMergedLogs++;
       } else if (ll != null && rl != null) {
-        final mismatches = _findLogFieldConflicts(ll, rl);
-        if (mismatches.isEmpty) {
-          baseLogs.add(_combineLogsExplicit(ll, rl, resolvedPeriodDayKeys));
+        final bl = baseLogByDay[dk];
+        if (bl != null && !_logsDiffer(rl, bl) && _logsDiffer(ll, bl)) {
+          // Local edited/cleared fields since baseline while remote stayed at baseline
+          hasAutoMergedOtherChanges = true;
+          baseLogs.add(ll);
+        } else if (bl != null && !_logsDiffer(ll, bl) && _logsDiffer(rl, bl)) {
+          // Remote edited/cleared fields since baseline while local stayed at baseline
+          hasAutoMergedOtherChanges = true;
+          baseLogs.add(rl);
         } else {
-          final cid = 'log_conflict_$dk';
-          logConflicts[cid] = _LogPair(local: ll, incoming: rl);
-          conflicts.add(VaultConflict(
-            id: cid,
-            kind: VaultConflictKind.dailyObservationConflict,
-            title: 'Conflicting check-in on $dk',
-            description: 'Different ${mismatches.join(', ')} values logged on $dk.',
-            localLabel: _summarizeLog(ll),
-            incomingLabel: _summarizeLog(rl),
-            dayKey: dk,
-            supportsCombine: true,
-          ));
+          final mismatches = _findLogFieldConflicts(ll, rl);
+          if (mismatches.isEmpty) {
+            final combined = _combineLogsExplicit(ll, rl, resolvedPeriodDayKeys);
+            if (_logsDiffer(ll, combined)) {
+              hasAutoMergedOtherChanges = true;
+            }
+            baseLogs.add(combined);
+          } else {
+            final cid = 'log_conflict_$dk';
+            logConflicts[cid] = _LogPair(local: ll, incoming: rl);
+            conflicts.add(VaultConflict(
+              id: cid,
+              kind: VaultConflictKind.dailyObservationConflict,
+              title: 'Conflicting check-in on $dk',
+              description: 'Different ${mismatches.join(', ')} values logged on $dk.',
+              localLabel: _summarizeLog(ll),
+              incomingLabel: _summarizeLog(rl),
+              dayKey: dk,
+              supportsCombine: true,
+            ));
+          }
         }
       }
     }
 
-    // 3. Memories: dedupe by id or normalized category+content; edit conflict by ID -> ask
+    // 3. Memories: dedupe by id or normalized category+content; respect tombstones & edit conflicts
     final baseMemories = <LunaMemoryEntry>[];
     final localMemById = {for (final m in local.memories) m.id: m};
     final seenContent = <String>{};
     int autoMergedMemories = 0;
 
     for (final lm in local.memories) {
+      final incTombTs = incomingMemTombs[lm.id];
+      if (incTombTs != null) {
+        final localRevTs = localMemRevs[lm.id] ?? lm.createdAt.toUtc().toIso8601String();
+        if (_isTombstoneNewer(incTombTs, localRevTs, local.updatedAt)) {
+          hasAutoMergedOtherChanges = true;
+          continue;
+        }
+        final cid = 'mem_del_${lm.id}';
+        memoryConflicts[cid] = _MemoryPair(local: lm, incoming: null);
+        conflicts.add(VaultConflict(
+          id: cid,
+          kind: VaultConflictKind.deleteVsEdit,
+          title: 'Memory deleted in incoming copy',
+          description: 'Memory "${lm.content}" exists on this phone, but was forgotten in the other copy.',
+          localLabel: lm.content,
+          incomingLabel: 'Forget memory',
+        ));
+        continue;
+      }
       baseMemories.add(lm);
       seenContent.add('${lm.category}|${lm.content.trim().toLowerCase()}');
     }
@@ -678,6 +877,25 @@ class VaultMergePlanner {
             incomingLabel: rm.content,
           ));
         }
+        continue;
+      }
+      final locTombTs = localMemTombs[rm.id];
+      if (locTombTs != null) {
+        final incRevTs = incomingMemRevs[rm.id] ?? rm.createdAt.toUtc().toIso8601String();
+        if (_isTombstoneNewer(locTombTs, incRevTs, incoming.updatedAt)) {
+          hasAutoMergedOtherChanges = true;
+          continue;
+        }
+        final cid = 'mem_del_in_${rm.id}';
+        memoryConflicts[cid] = _MemoryPair(local: null, incoming: rm);
+        conflicts.add(VaultConflict(
+          id: cid,
+          kind: VaultConflictKind.deleteVsEdit,
+          title: 'Forgotten memory exists in incoming copy',
+          description: 'Memory "${rm.content}" was previously forgotten on this phone.',
+          localLabel: 'Keep forgotten',
+          incomingLabel: 'Restore memory',
+        ));
         continue;
       }
       final sig = '${rm.category}|${rm.content.trim().toLowerCase()}';
@@ -708,6 +926,21 @@ class VaultMergePlanner {
       ));
     }
 
+    final mergedChatPreview = _mergeChats(local.chatSession, incoming.chatSession);
+    if (jsonEncode(mergedChatPreview) !=
+        jsonEncode(ChatHistoryService.migrateAndNormalize(local.chatSession))) {
+      hasAutoMergedOtherChanges = true;
+    }
+    final mergedSciencePreview = _mergeCustomScienceTilesWithBaseline(
+      local.customScienceTiles,
+      incoming.customScienceTiles,
+      baseline?.customScienceTiles,
+    );
+    if (jsonEncode(mergedSciencePreview) != jsonEncode(local.customScienceTiles) ||
+        jsonEncode(mergedSciencePreview) != jsonEncode(incoming.customScienceTiles)) {
+      hasAutoMergedOtherChanges = true;
+    }
+
     return VaultMergePlan._(
       local: local,
       incoming: incoming,
@@ -715,9 +948,11 @@ class VaultMergePlanner {
       autoMergedCycles: autoMergedCycles,
       autoMergedLogs: autoMergedLogs,
       autoMergedMemories: autoMergedMemories,
+      hasAutoMergedOtherChanges: hasAutoMergedOtherChanges,
       basePeriods: basePeriods,
       baseLogs: baseLogs,
       baseMemories: baseMemories,
+      baseScienceTiles: mergedSciencePreview,
       periodConflicts: periodConflicts,
       logConflicts: logConflicts,
       memoryConflicts: memoryConflicts,
@@ -936,4 +1171,93 @@ List<Map<String, dynamic>> _mergeChats(
     normalized,
     maxMessages: ChatHistoryService.maxPersistedMessages,
   );
+}
+
+DateTime? _parseIso(String? raw) {
+  if (raw == null || raw.trim().isEmpty) return null;
+  return DateTime.tryParse(raw.trim())?.toUtc();
+}
+
+bool _isTombstoneNewer(
+  String? tombIso,
+  String? revIso,
+  DateTime? fallbackRevAt,
+) {
+  final tombTs = _parseIso(tombIso);
+  if (tombTs == null) return false;
+  final revTs = _parseIso(revIso) ?? fallbackRevAt?.toUtc();
+  if (revTs == null) return false;
+  return !tombTs.isBefore(revTs);
+}
+
+Map<String, String> _mergeTombstones(Map? a, Map? b) {
+  final out = <String, String>{};
+  void addFrom(Map? src) {
+    if (src == null) return;
+    src.forEach((k, v) {
+      final key = k.toString();
+      final val = v.toString();
+      final prev = out[key];
+      if (prev == null) {
+        out[key] = val;
+      } else {
+        final prevTs = _parseIso(prev);
+        final nextTs = _parseIso(val);
+        if (nextTs != null && (prevTs == null || nextTs.isAfter(prevTs))) {
+          out[key] = val;
+        }
+      }
+    });
+  }
+
+  addFrom(a);
+  addFrom(b);
+  return out;
+}
+
+bool _sameDayOpt(DateTime? a, DateTime? b) {
+  if (a == null && b == null) return true;
+  if (a == null || b == null) return false;
+  return a.toCalendarDate().calendarDaysDifference(b.toCalendarDate()) == 0;
+}
+
+List<Map<String, dynamic>> _mergeCustomScienceTilesWithBaseline(
+  List<Map<String, dynamic>> localTiles,
+  List<Map<String, dynamic>> incomingTiles,
+  List<Map<String, dynamic>>? baselineTiles,
+) {
+  if (baselineTiles == null) {
+    return _mergeCustomScienceTiles(localTiles, incomingTiles);
+  }
+  String tileKey(Map<String, dynamic> t) {
+    final id = t['id']?.toString() ?? '';
+    final qKey = (t['question']?.toString() ?? '').trim().toLowerCase();
+    return id.isNotEmpty ? 'id:$id' : 'q:$qKey';
+  }
+
+  final baseKeys = baselineTiles.map(tileKey).toSet();
+  final localKeys = localTiles.map(tileKey).toSet();
+  final incomingKeys = incomingTiles.map(tileKey).toSet();
+
+  final deletedLocally = baseKeys.difference(localKeys);
+  final deletedRemotely = baseKeys.difference(incomingKeys);
+
+  final filteredLocal = localTiles
+      .where((t) => !deletedRemotely.contains(tileKey(t)))
+      .toList();
+  final filteredIncoming = incomingTiles
+      .where((t) => !deletedLocally.contains(tileKey(t)))
+      .toList();
+  return _mergeCustomScienceTiles(filteredLocal, filteredIncoming);
+}
+
+bool _logsDiffer(LogEntry a, LogEntry b) {
+  return a.mood != b.mood ||
+      a.energyLevel != b.energyLevel ||
+      a.sleepQuality != b.sleepQuality ||
+      a.flow != b.flow ||
+      a.cramps != b.cramps ||
+      (a.notes ?? '') != (b.notes ?? '') ||
+      a.periodStarted != b.periodStarted ||
+      jsonEncode(a.symptoms) != jsonEncode(b.symptoms);
 }

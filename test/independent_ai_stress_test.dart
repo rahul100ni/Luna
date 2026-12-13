@@ -572,7 +572,9 @@ void main() {
       assertCase: (_, __, ___, ____, dims) async {
         final d13 = await StorageService.getLogForDate(DateTime(2025, 11, 13));
         final d14 = await StorageService.getLogForDate(DateTime(2025, 11, 14));
-        dims.temporalResolutionOk = d13?.cramps == CrampLevel.moderate &&
+        // D1: bare "cramps" without intensity records symptom 'Cramps' with unknown severity (cramps == null).
+        dims.temporalResolutionOk = d13?.symptoms.contains('Cramps') == true &&
+            d13?.cramps == null &&
             !(d13?.symptoms.contains('Headache') ?? false) &&
             d14?.symptoms.contains('Headache') == true &&
             d14?.cramps == null;
@@ -931,7 +933,9 @@ void main() {
       assertCase: (_, __, ___, ____, dims) async {
         final d13 = await StorageService.getLogForDate(DateTime(2025, 11, 13));
         final d14 = await StorageService.getLogForDate(DateTime(2025, 11, 14));
-        dims.expectedMutationOk = d13?.cramps == CrampLevel.moderate &&
+        // D1: bare "pet mein dard" without intensity records symptom 'Cramps' with unknown severity.
+        dims.expectedMutationOk = d13?.symptoms.contains('Cramps') == true &&
+            d13?.cramps == null &&
             d14?.symptoms.toSet().containsAll(['Headache', 'Fatigue']) == true;
       },
     );
@@ -2028,6 +2032,7 @@ void main() {
     expect(capturedPrompts.first.contains('calibrating'), isTrue);
 
     // Offline smartFallback on Day 15 unknown baseline avoids unverified phase labels too
+    await StorageService.invalidateDailyAiCaches();
     DeepSeekService.setApiKey('');
     DeepSeekService.resetForTest();
     final offline = await DeepSeekService.getMoodResponse(
@@ -2190,7 +2195,8 @@ void main() {
     await tester.pump(const Duration(milliseconds: 100));
     expect(StorageService.hasPendingCloudSync(), isTrue);
 
-    // Clearing dirty then tapping New Conversation marks cloud_sync_dirty = true
+    // Tapping New Conversation starts a fresh active conversation while
+    // retaining stored history; explicit clearLastChatSession marks dirty.
     await tester.runAsync(() => StorageService.clearCloudSyncDirty());
     expect(StorageService.hasPendingCloudSync(), isFalse);
     await tester.tap(find.byIcon(Icons.refresh_rounded));
@@ -2198,6 +2204,9 @@ void main() {
       await tester.pump(const Duration(milliseconds: 50));
       await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 60)));
     }
+    expect(find.text('I slept poorly'), findsNothing);
+    expect(StorageService.getLastChatSession(), isNotEmpty);
+    await tester.runAsync(() => StorageService.clearLastChatSession(markDirty: true));
     expect(StorageService.getLastChatSession(), isEmpty);
     expect(StorageService.hasPendingCloudSync(), isTrue);
 

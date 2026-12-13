@@ -31,6 +31,8 @@ class SettingsScreen extends ConsumerStatefulWidget {
 
 class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   int _versionTapCount = 0;
+  DateTime? _lastVersionTapTime;
+  bool _openingVersionManager = false;
   bool _isWiping = false;
   bool _isSyncing = false;
 
@@ -47,15 +49,31 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
   // ── Secret version footer tap handler ───────────────────────────────────────
   void _onVersionTap(PhaseColors colors) {
-    final n = _versionTapCount + 1;
+    if (_openingVersionManager) return;
+    final now = DateTime.now();
+    final elapsedOk = _lastVersionTapTime != null &&
+        now.difference(_lastVersionTapTime!).inSeconds <= 2;
+    _lastVersionTapTime = now;
+    final n = elapsedOk ? _versionTapCount + 1 : 1;
     if (n >= 5) {
-      setState(() => _versionTapCount = 0);
-      Navigator.of(context).push(MaterialPageRoute(
-        builder: (_) => VersionManagerScreen(
-          colors: colors,
-          onClose: () => Navigator.of(context).pop(),
-        ),
-      ));
+      setState(() {
+        _versionTapCount = 0;
+        _openingVersionManager = true;
+      });
+      Navigator.of(context)
+          .push(
+            MaterialPageRoute(
+              builder: (_) => VersionManagerScreen(
+                colors: colors,
+                onClose: () => Navigator.of(context).pop(),
+              ),
+            ),
+          )
+          .whenComplete(() {
+        if (mounted) {
+          setState(() => _openingVersionManager = false);
+        }
+      });
     } else {
       setState(() => _versionTapCount = n);
     }
@@ -614,8 +632,21 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         await _connectGoogleVault(colors);
         return;
       }
-      final res = await GoogleVaultService.syncNow(session);
-      if (res.mergedRemoteChanges) {
+      var res = await GoogleVaultService.syncNow(session);
+      if (res.conflictsDetected > 0 &&
+          GoogleVaultService.pendingConflictPlan != null &&
+          mounted) {
+        final recRes = await showVaultReconciliationSheet(
+          context,
+          colors: colors,
+          session: session,
+          plan: GoogleVaultService.pendingConflictPlan!,
+        );
+        if (recRes != null) {
+          res = recRes;
+        }
+      }
+      if (res.mergedRemoteChanges || res.success) {
         await refreshLunaProvidersFromStorage(container);
       }
       if (!mounted) return;
@@ -816,6 +847,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final messenger = ScaffoldMessenger.maybeOf(context);
     try {
       await CloudGroundTruthService.finishPendingUploads();
+      await GoogleVaultService.finishPendingOperations();
       if (wipeCloud && StorageService.isGoogleVaultEnabled) {
         final session = await GoogleAuthBridge.sessionForActiveVaultAsync();
         if (session == null ||
@@ -845,7 +877,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       try {
         await NotificationService.cancelAll();
       } catch (_) {}
-      await StorageService.clearAllData();
+      await StorageService.clearAllDeviceData();
       await GoogleAuthBridge.signOutAuth();
       GoogleVaultService.refreshSyncStatusNotifier();
       container.invalidate(profileProvider);
@@ -1276,17 +1308,24 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           _SettingsGroup(
             colors: colors,
             children: [
-              _SettingsTile(
-                icon: Icons.shield_outlined,
-                label: 'Data & Privacy',
-                sublabel: _isSyncing
-                    ? 'Syncing Google Vault...'
-                    : (StorageService.isGoogleVaultEnabled
-                        ? 'Google Vault · ${StorageService.googleVaultEmail ?? 'Connected'}'
-                        : 'Cloud vault, backup, and reset options'),
-                colors: colors,
-                grouped: true,
-                onTap: () {
+              ValueListenableBuilder<VaultSyncUiState>(
+                valueListenable: GoogleVaultService.syncState,
+                builder: (context, vaultState, _) {
+                  final linked = StorageService.isGoogleVaultEnabled;
+                  final email = linked
+                      ? (vaultState.email ?? StorageService.googleVaultEmail)
+                      : null;
+                  return _SettingsTile(
+                    icon: Icons.shield_outlined,
+                    label: 'Data & Privacy',
+                    sublabel: _isSyncing
+                        ? 'Syncing Google Vault...'
+                        : (linked
+                            ? 'Google Vault · ${(email != null && email.isNotEmpty) ? email : 'Connected'}'
+                            : 'Local storage, backup, and reset options'),
+                    colors: colors,
+                    grouped: true,
+                    onTap: () {
                   showModalBottomSheet(
                     context: context,
                     isScrollControlled: true,
@@ -1350,6 +1389,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                       },
                     ),
                   );
+                },
+              );
                 },
               ),
             ],
@@ -2691,8 +2732,9 @@ class _DataPrivacySheet extends StatelessWidget {
                               Flexible(
                                 child: Text(
                                   isGoogleLinked
-                                      ? (vaultState.email ??
-                                          StorageService.googleVaultEmail ??
+                                      ? ((vaultState.email?.isNotEmpty == true
+                                              ? vaultState.email
+                                              : StorageService.googleVaultEmail) ??
                                           'Google Cloud Vault')
                                       : 'Google Cloud Vault',
                                   maxLines: 2,
@@ -2826,28 +2868,6 @@ class _DataPrivacySheet extends StatelessWidget {
                           ),
                         ],
                       ),
-                    const SizedBox(height: 10),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: _MiniVaultChip(
-                            colors: colors,
-                            icon: Icons.lock_outline_rounded,
-                            label: 'Export .luna',
-                            onTap: onTapExportPortable,
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: _MiniVaultChip(
-                            colors: colors,
-                            icon: Icons.file_open_outlined,
-                            label: 'Import .luna',
-                            onTap: onTapImportPortable,
-                          ),
-                        ),
-                      ],
-                    ),
                     if (!isGoogleLinked) ...[
                       const SizedBox(height: 8),
                       SizedBox(
@@ -2865,6 +2885,38 @@ class _DataPrivacySheet extends StatelessWidget {
               );
             },
           ),
+          const SizedBox(height: 16),
+          Text(
+            'MANUAL BACKUP & LEGACY SYNC',
+            style: GoogleFonts.dmSans(
+              fontSize: 10.5,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 1.0,
+              color: colors.onSurface.withValues(alpha: 0.42),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: _MiniVaultChip(
+                  colors: colors,
+                  icon: Icons.lock_outline_rounded,
+                  label: 'Export .luna',
+                  onTap: onTapExportPortable,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: _MiniVaultChip(
+                  colors: colors,
+                  icon: Icons.file_open_outlined,
+                  label: 'Import .luna',
+                  onTap: onTapImportPortable,
+                ),
+              ),
+            ],
+          ),
           const SizedBox(height: 10),
           _SettingsTile(
             icon: Icons.cloud_outlined,
@@ -2876,7 +2928,7 @@ class _DataPrivacySheet extends StatelessWidget {
           ),
           _SettingsTile(
             icon: Icons.sync_rounded,
-            label: 'Sync Ground-Truth Now',
+            label: 'Sync Legacy Vault Now',
             sublabel: lastSyncSubtitle,
             colors: colors,
             compact: true,
@@ -2884,13 +2936,25 @@ class _DataPrivacySheet extends StatelessWidget {
           ),
           _SettingsTile(
             icon: Icons.cloud_download_outlined,
-            label: 'Restore from Cloud Vault',
+            label: 'Restore from Legacy Sync ID',
             sublabel: 'Restore with a legacy Sync ID',
             colors: colors,
             compact: true,
             onTap: onTapRestore,
           ),
-          const SizedBox(height: 4),
+          const SizedBox(height: 12),
+          Divider(color: colors.onSurface.withValues(alpha: 0.08), height: 1),
+          const SizedBox(height: 12),
+          Text(
+            'RESET & REMOVAL',
+            style: GoogleFonts.dmSans(
+              fontSize: 10.5,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 1.0,
+              color: const Color(0xFFD94F6E).withValues(alpha: 0.78),
+            ),
+          ),
+          const SizedBox(height: 6),
           _SettingsTile(
             icon: Icons.delete_sweep_outlined,
             label: 'Reset all data',

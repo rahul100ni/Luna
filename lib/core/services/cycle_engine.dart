@@ -1,3 +1,4 @@
+import "package:flutter/foundation.dart" show visibleForTesting;
 import "../constants/phase_constants.dart";
 import "../models/user_profile.dart";
 import "../models/period_entry.dart";
@@ -129,6 +130,13 @@ class PeriodStartConflict {
 }
 
 class CycleEngine {
+  @visibleForTesting
+  static DateTime Function()? clockOverride;
+
+  static bool get hasClockOverride => clockOverride != null;
+
+  static DateTime currentNow() => clockOverride?.call() ?? DateTime.now();
+
   static PeriodStartConflict inspectStartCandidate(
     DateTime targetDate,
     List<PeriodEntry> history,
@@ -263,7 +271,7 @@ class CycleEngine {
         isEstimate: true,
       );
     }
-    final now = asOf ?? DateTime.now();
+    final now = asOf ?? currentNow();
     final today = DateTime(now.year, now.month, now.day);
     final ctx = findCycleContext(today, profile, periodHistory, periodLength: periodLength);
     final cycleLen = ctx?.cycleLength ?? profile.averageCycleLength;
@@ -321,7 +329,7 @@ class CycleEngine {
       {DateTime? asOf, List<PeriodEntry>? periodHistory, bool isCycleLengthUnknown = false, int? periodLength}) {
     if (profile.lastPeriodStart == null && (periodHistory == null || periodHistory.isEmpty)) return null;
     final normDate = DateTime(date.year, date.month, date.day);
-    final now = asOf ?? DateTime.now();
+    final now = asOf ?? currentNow();
     final today = DateTime(now.year, now.month, now.day);
     final ctx = findCycleContext(normDate, profile, periodHistory, periodLength: periodLength);
     if (ctx == null) return null;
@@ -344,14 +352,17 @@ class CycleEngine {
       return CyclePhase.lateLuteal;
     }
     final futureDay = (daysSinceStart % ctx.cycleLength) + 1;
-    return PhaseConstants.phaseFromDay(futureDay, ctx.cycleLength, periodLength: ctx.periodLength);
+    final futurePeriodLen = daysSinceStart >= ctx.cycleLength
+        ? (periodLength ?? profile.averagePeriodLength)
+        : ctx.periodLength;
+    return PhaseConstants.phaseFromDay(futureDay, ctx.cycleLength, periodLength: futurePeriodLen);
   }
 
   static CycleState? calculateForDate(UserProfile profile, DateTime date,
       {DateTime? asOf, List<PeriodEntry>? periodHistory, bool isCycleLengthUnknown = false, int? periodLength}) {
     if (profile.lastPeriodStart == null && (periodHistory == null || periodHistory.isEmpty)) return null;
     final normDate = DateTime(date.year, date.month, date.day);
-    final now = asOf ?? DateTime.now();
+    final now = asOf ?? currentNow();
     final today = DateTime(now.year, now.month, now.day);
     final ctx = findCycleContext(normDate, profile, periodHistory, periodLength: periodLength);
     if (ctx == null) return null;
@@ -393,14 +404,19 @@ class CycleEngine {
       }
     }
 
+    final isFutureProjectedCycle =
+        isFuture && !ctx.isClosed && daysSinceStart >= ctx.cycleLength;
+    final effectivePeriodLength = isFutureProjectedCycle
+        ? (periodLength ?? profile.averagePeriodLength)
+        : ctx.periodLength;
     final isPhaseCalibrating =
-        isCycleLengthUnknown && !ctx.isClosed && dayOfCycle > ctx.periodLength;
+        isCycleLengthUnknown && !ctx.isClosed && dayOfCycle > effectivePeriodLength;
     final phase = isPhaseCalibrating
         ? CyclePhase.follicular
         : PhaseConstants.phaseFromDay(
             dayOfCycle.clamp(1, ctx.cycleLength),
             ctx.cycleLength,
-            periodLength: ctx.periodLength,
+            periodLength: effectivePeriodLength,
           );
     final phaseInfo = PhaseConstants.getPhaseInfo(phase);
     return CycleState(
@@ -438,7 +454,7 @@ class CycleEngine {
   }
 
   static CycleGapAnalysis analyzeGaps(UserProfile profile, List<PeriodEntry>? periodHistory, {DateTime? asOf, bool isCycleLengthUnknown = false}) {
-    final now = asOf ?? DateTime.now();
+    final now = asOf ?? currentNow();
     final today = DateTime(now.year, now.month, now.day);
     final baseline = profile.averageCycleLength;
 

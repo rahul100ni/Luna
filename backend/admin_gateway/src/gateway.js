@@ -13,20 +13,35 @@ function base64UrlDecode(str) {
   return Buffer.from(str, 'base64url');
 }
 
-function hashPasswordScrypt(password, saltHex = null) {
+function isValidSixDigitPin(pin) {
+  return typeof pin === 'string' && /^\d{6}$/.test(pin);
+}
+
+function maskSecret(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  if (trimmed.length <= 8) return '••••';
+  return `${trimmed.slice(0, 3)}••••${trimmed.slice(-4)}`;
+}
+
+function sha256Hex(value) {
+  return crypto.createHash('sha256').update(String(value || '')).digest('hex');
+}
+
+function hashSecretScrypt(secret, saltHex = null) {
   const salt = saltHex ? Buffer.from(saltHex, 'hex') : crypto.randomBytes(16);
-  const derived = crypto.scryptSync(password, salt, 64, { N: 16384, r: 8, p: 1 });
+  const derived = crypto.scryptSync(secret, salt, 64, { N: 16384, r: 8, p: 1 });
   return {
     saltHex: salt.toString('hex'),
     hashHex: derived.toString('hex'),
   };
 }
 
-function verifyPasswordScrypt(password, saltHex, expectedHashHex) {
-  if (!password || !saltHex || !expectedHashHex) return false;
+function verifySecretScrypt(secret, saltHex, expectedHashHex) {
+  if (!secret || !saltHex || !expectedHashHex) return false;
   try {
     const salt = Buffer.from(saltHex, 'hex');
-    const actual = crypto.scryptSync(password, salt, 64, { N: 16384, r: 8, p: 1 });
+    const actual = crypto.scryptSync(secret, salt, 64, { N: 16384, r: 8, p: 1 });
     const expected = Buffer.from(expectedHashHex, 'hex');
     if (actual.length !== expected.length) return false;
     return crypto.timingSafeEqual(actual, expected);
@@ -39,6 +54,7 @@ class InMemoryStateStore {
   constructor(initial = {}) {
     this.state = {
       admin: initial.admin || null,
+      adminRev: initial.admin ? 1 : 0,
       versions: initial.versions || {},
       telemetryEvents: initial.telemetryEvents || {},
       apiKey: initial.apiKey || '',
@@ -51,6 +67,13 @@ class InMemoryStateStore {
     return this.state.admin ? { ...this.state.admin } : null;
   }
 
+  async getAdminStateWithEtag() {
+    return {
+      admin: this.state.admin ? { ...this.state.admin } : null,
+      etag: this.state.admin ? String(this.state.adminRev) : 'null_etag',
+    };
+  }
+
   async createAdminStateAtomic(nextAdmin) {
     let result = { ok: false, conflict: true };
     const run = this._setupChain.then(async () => {
@@ -58,6 +81,24 @@ class InMemoryStateStore {
         result = { ok: false, conflict: true };
         return;
       }
+      this.state.adminRev += 1;
+      this.state.admin = { ...nextAdmin };
+      result = { ok: true };
+    });
+    this._setupChain = run.catch(() => {});
+    await run;
+    return result;
+  }
+
+  async compareAndSwapAdminState(nextAdmin, expectedEtag) {
+    let result = { ok: false, conflict: true };
+    const run = this._setupChain.then(async () => {
+      const currentEtag = this.state.admin ? String(this.state.adminRev) : 'null_etag';
+      if (currentEtag !== expectedEtag) {
+        result = { ok: false, conflict: true };
+        return;
+      }
+      this.state.adminRev += 1;
       this.state.admin = { ...nextAdmin };
       result = { ok: true };
     });
@@ -67,6 +108,7 @@ class InMemoryStateStore {
   }
 
   async saveAdminState(nextAdmin) {
+    this.state.adminRev += 1;
     this.state.admin = { ...nextAdmin };
   }
 
@@ -95,6 +137,14 @@ class InMemoryStateStore {
     return Boolean(String(this.state.apiKey || '').trim());
   }
 
+  async getApiKeyMetadata() {
+    const trimmed = String(this.state.apiKey || '').trim();
+    return {
+      hasApiKey: Boolean(trimmed),
+      maskedKey: maskSecret(trimmed),
+    };
+  }
+
   async saveApiKey(nextKey) {
     this.state.apiKey = String(nextKey || '').trim();
   }
@@ -117,6 +167,7 @@ class FileStateStore extends InMemoryStateStore {
         const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
         this.state = {
           admin: parsed.admin || null,
+          adminRev: parsed.adminRev || (parsed.admin ? 1 : 0),
           versions: parsed.versions || {},
           telemetryEvents: parsed.telemetryEvents || {},
           apiKey: parsed.apiKey || '',
@@ -135,6 +186,12 @@ class FileStateStore extends InMemoryStateStore {
 
   async createAdminStateAtomic(nextAdmin) {
     const res = await super.createAdminStateAtomic(nextAdmin);
+    if (res.ok) this._persist();
+    return res;
+  }
+
+  async compareAndSwapAdminState(nextAdmin, expectedEtag) {
+    const res = await super.compareAndSwapAdminState(nextAdmin, expectedEtag);
     if (res.ok) this._persist();
     return res;
   }
@@ -279,6 +336,20 @@ class FirebaseRtdbStateStore {
     return res.data;
   }
 
+  async getAdminStateWithEtag() {
+    const res = await this._rtdbRequest(
+      'GET',
+      'luna/admin_internal/credentials.json',
+      undefined,
+      { 'X-Firebase-ETag': 'true' },
+    );
+    const etag = res.headers?.etag || res.headers?.ETag || 'null_etag';
+    if (res.status !== 200 || !res.data || typeof res.data !== 'object') {
+      return { admin: null, etag };
+    }
+    return { admin: res.data, etag };
+  }
+
   async createAdminStateAtomic(nextAdmin) {
     // Atomic CAS via Firebase RTDB If-Match: null_etag prevents two simultaneous first setups
     const res = await this._rtdbRequest(
@@ -292,6 +363,22 @@ class FirebaseRtdbStateStore {
     }
     if (res.status < 200 || res.status >= 300) {
       throw new Error(`Failed to persist initial admin credentials (${res.status})`);
+    }
+    return { ok: true };
+  }
+
+  async compareAndSwapAdminState(nextAdmin, expectedEtag) {
+    const res = await this._rtdbRequest(
+      'PUT',
+      'luna/admin_internal/credentials.json',
+      nextAdmin,
+      { 'If-Match': expectedEtag || 'null_etag' },
+    );
+    if (res.status === 412) {
+      return { ok: false, conflict: true };
+    }
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`Failed to update admin credentials (${res.status})`);
     }
     return { ok: true };
   }
@@ -332,13 +419,28 @@ class FirebaseRtdbStateStore {
 
   async listTelemetry() {
     const res = await this._rtdbRequest('GET', 'luna/telemetry/events.json');
-    if (res.status !== 200 || !res.data || typeof res.data !== 'object') return {};
+    if (res.status !== 200) {
+      throw new Error(`Failed to fetch telemetry (${res.status})`);
+    }
+    if (!res.data || typeof res.data !== 'object') return {};
     return res.data;
   }
 
   async getApiKeyPresence() {
+    const meta = await this.getApiKeyMetadata();
+    return meta.hasApiKey;
+  }
+
+  async getApiKeyMetadata() {
     const res = await this._rtdbRequest('GET', 'luna/config/apiKey.json');
-    return res.status === 200 && typeof res.data === 'string' && res.data.trim().length > 0;
+    if (res.status !== 200) {
+      throw new Error(`Failed to check AI key status (${res.status})`);
+    }
+    const raw = typeof res.data === 'string' ? res.data.trim() : '';
+    return {
+      hasApiKey: raw.length > 0,
+      maskedKey: maskSecret(raw),
+    };
   }
 
   async saveApiKey(nextKey) {
@@ -349,11 +451,22 @@ class FirebaseRtdbStateStore {
   }
 
   async getRateBucket(key) {
-    return this._rateLimits[key] ? { ...this._rateLimits[key] } : null;
+    const safeKey = sha256Hex(key);
+    const res = await this._rtdbRequest('GET', `luna/admin_internal/rate_limits/${safeKey}.json`);
+    if (res.status !== 200 || !res.data || typeof res.data !== 'object') {
+      return this._rateLimits[safeKey] ? { ...this._rateLimits[safeKey] } : null;
+    }
+    this._rateLimits[safeKey] = { ...res.data };
+    return { ...res.data };
   }
 
   async saveRateBucket(key, bucket) {
-    this._rateLimits[key] = { ...bucket };
+    const safeKey = sha256Hex(key);
+    this._rateLimits[safeKey] = { ...bucket };
+    const res = await this._rtdbRequest('PUT', `luna/admin_internal/rate_limits/${safeKey}.json`, bucket);
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`Failed to persist admin rate limit (${res.status})`);
+    }
   }
 }
 
@@ -449,106 +562,302 @@ class AdminGateway {
 
     if (normMethod === 'GET' && reqPath === '/admin/status') {
       const admin = await this.store.getAdminState();
+      const authMode = !admin
+        ? 'unconfigured'
+        : (admin.authMode === 'pin' || (admin.pinHash && admin.pinSalt) ? 'pin' : 'password');
       return json(200, {
         configured: Boolean(admin),
+        authMode,
+        requiresPinMigration: authMode === 'password',
         passwordVersion: admin ? admin.passwordVersion : 0,
       });
     }
 
-    // One-time atomic shared password setup from any phone before rollout
-    if (normMethod === 'POST' && reqPath === '/admin/setup') {
-      const password = String(body?.password || '');
-      if (password.length < 8) {
-        return json(400, { error: 'Admin password must be at least 8 characters' });
+    const resolveAuthMode = (admin) => {
+      if (!admin) return 'unconfigured';
+      return admin.authMode === 'pin' || (admin.pinHash && admin.pinSalt) ? 'pin' : 'password';
+    };
+
+    const rateBucketsFor = (ip) => [
+      { key: `ip:${ip}`, max: this.maxFailedAttempts },
+      { key: 'global:admin_auth', max: Math.max(this.maxFailedAttempts * 3, 10) },
+    ];
+
+    const checkRateLocked = async () => {
+      const nowMs = this.nowFn();
+      for (const spec of rateBucketsFor(clientIp)) {
+        const bucket = await this.store.getRateBucket(spec.key);
+        if (bucket && bucket.lockUntilMs > nowMs) {
+          return Math.ceil((bucket.lockUntilMs - nowMs) / 1000);
+        }
       }
-      const { saltHex, hashHex } = hashPasswordScrypt(password);
+      return 0;
+    };
+
+    const recordAuthFailure = async () => {
+      const nowMs = this.nowFn();
+      let lockSeconds = 0;
+      let minRemaining = this.maxFailedAttempts;
+      for (const spec of rateBucketsFor(clientIp)) {
+        const prev = (await this.store.getRateBucket(spec.key)) || { failed: 0, lockUntilMs: 0 };
+        const baseFailed = prev.lockUntilMs > 0 && prev.lockUntilMs <= nowMs ? 0 : (prev.failed || 0);
+        const failed = baseFailed + 1;
+        const lockUntilMs = failed >= spec.max ? nowMs + this.lockoutSeconds * 1000 : 0;
+        await this.store.saveRateBucket(spec.key, { failed, lockUntilMs });
+        if (lockUntilMs > nowMs) {
+          lockSeconds = Math.max(lockSeconds, this.lockoutSeconds);
+        }
+        minRemaining = Math.min(minRemaining, Math.max(0, spec.max - failed));
+      }
+      return { lockSeconds, remainingAttempts: minRemaining };
+    };
+
+    const clearAuthFailures = async () => {
+      for (const spec of rateBucketsFor(clientIp)) {
+        await this.store.saveRateBucket(spec.key, { failed: 0, lockUntilMs: 0 });
+      }
+    };
+
+    // One-time atomic shared 6-digit PIN setup before rollout
+    if (normMethod === 'POST' && (reqPath === '/admin/setup-pin' || reqPath === '/admin/setup')) {
+      const pin = body?.pin;
+      if (!isValidSixDigitPin(pin)) {
+        return json(400, { error: 'Shared admin PIN must be exactly 6 digits.' });
+      }
+      const { saltHex, hashHex } = hashSecretScrypt(pin);
       const created = await this.store.createAdminStateAtomic({
-        passwordHash: hashHex,
-        passwordSalt: saltHex,
+        authMode: 'pin',
+        pinHash: hashHex,
+        pinSalt: saltHex,
         passwordVersion: 1,
         updatedAt: new Date(this.nowFn()).toISOString(),
       });
       if (!created.ok) {
-        return json(409, { error: 'Shared admin password is already configured; sign in instead' });
+        return json(409, { error: 'Shared admin credential is already configured; sign in instead.' });
       }
       const issued = this._signAdminToken({ passwordVersion: 1 });
       return json(201, {
         configured: true,
+        authMode: 'pin',
+        requiresPinMigration: false,
         passwordVersion: 1,
         adminToken: issued.token,
         expiresAt: issued.expiresAt,
       });
     }
 
-    // Shared password verification for every phone (including the device that set it)
-    if (normMethod === 'POST' && reqPath === '/admin/login') {
-      const bucketKey = `login:${clientIp}:${String(body?.deviceId || 'default')}`;
-      const nowMs = this.nowFn();
-      const bucket = (await this.store.getRateBucket(bucketKey)) || { failed: 0, lockUntilMs: 0 };
-      if (bucket.lockUntilMs > nowMs) {
-        const retryAfter = Math.ceil((bucket.lockUntilMs - nowMs) / 1000);
+    // One-time atomic migration from existing v1.2.24 beta shared password -> 6-digit PIN
+    if (normMethod === 'POST' && reqPath === '/admin/migrate-to-pin') {
+      const lockedFor = await checkRateLocked();
+      if (lockedFor > 0) {
         return json(
           429,
-          { error: 'Too many failed admin password attempts', retryAfterSeconds: retryAfter },
-          { 'retry-after': String(retryAfter) },
+          { error: 'Too many incorrect attempts. Try again shortly.', retryAfterSeconds: lockedFor },
+          { 'retry-after': String(lockedFor) },
+        );
+      }
+
+      const { admin, etag } = await this.store.getAdminStateWithEtag();
+      if (!admin) {
+        return json(403, { error: 'Shared admin credential has not been set up yet.' });
+      }
+      if (resolveAuthMode(admin) === 'pin') {
+        return json(409, { error: 'Admin has already migrated to the 6-digit PIN.' });
+      }
+
+      const currentPassword = String(body?.currentPassword || '');
+      const newPin = body?.newPin;
+      if (!verifySecretScrypt(currentPassword, admin.passwordSalt, admin.passwordHash)) {
+        const fail = await recordAuthFailure();
+        if (fail.lockSeconds > 0) {
+          return json(
+            429,
+            { error: 'Too many incorrect attempts.', retryAfterSeconds: fail.lockSeconds },
+            { 'retry-after': String(fail.lockSeconds) },
+          );
+        }
+        return json(401, {
+          error: 'Current shared password is incorrect.',
+          remainingAttempts: fail.remainingAttempts,
+        });
+      }
+      if (!isValidSixDigitPin(newPin)) {
+        return json(400, { error: 'New admin PIN must be exactly 6 digits.' });
+      }
+
+      const nextVersion = Number(admin.passwordVersion || 1) + 1;
+      const nowIso = new Date(this.nowFn()).toISOString();
+      const { saltHex, hashHex } = hashSecretScrypt(newPin);
+      const swapped = await this.store.compareAndSwapAdminState(
+        {
+          authMode: 'pin',
+          pinHash: hashHex,
+          pinSalt: saltHex,
+          passwordVersion: nextVersion,
+          migratedFromPasswordAt: nowIso,
+          updatedAt: nowIso,
+        },
+        etag,
+      );
+      if (!swapped.ok) {
+        return json(409, { error: 'Admin migration already completed on another device.' });
+      }
+
+      await clearAuthFailures();
+      const issued = this._signAdminToken({ passwordVersion: nextVersion });
+      return json(200, {
+        configured: true,
+        authMode: 'pin',
+        requiresPinMigration: false,
+        passwordVersion: nextVersion,
+        adminToken: issued.token,
+        expiresAt: issued.expiresAt,
+      });
+    }
+
+    // Shared PIN (or pre-migration beta password) verification across all devices
+    if (normMethod === 'POST' && reqPath === '/admin/login') {
+      const lockedFor = await checkRateLocked();
+      if (lockedFor > 0) {
+        return json(
+          429,
+          { error: 'Too many incorrect PIN attempts.', retryAfterSeconds: lockedFor },
+          { 'retry-after': String(lockedFor) },
         );
       }
 
       const admin = await this.store.getAdminState();
       if (!admin) {
-        return json(403, { error: 'Shared admin password has not been set up yet' });
+        return json(403, { error: 'Shared admin PIN has not been set up yet.' });
       }
-      const password = String(body?.password || '');
-      const valid = verifyPasswordScrypt(password, admin.passwordSalt, admin.passwordHash);
-      if (!valid) {
-        const failed = bucket.failed + 1;
-        const lockUntilMs = failed >= this.maxFailedAttempts ? nowMs + this.lockoutSeconds * 1000 : 0;
-        await this.store.saveRateBucket(bucketKey, { failed, lockUntilMs });
-        if (lockUntilMs > nowMs) {
-          return json(
-            429,
-            { error: 'Too many failed admin password attempts', retryAfterSeconds: this.lockoutSeconds },
-            { 'retry-after': String(this.lockoutSeconds) },
-          );
+      const authMode = resolveAuthMode(admin);
+
+      if (authMode === 'password') {
+        if (body?.pin !== undefined && body?.password === undefined) {
+          return json(409, {
+            error: 'Enter your current shared password once to switch to the 6-digit PIN.',
+            requiresPinMigration: true,
+          });
         }
-        return json(401, { error: 'Invalid admin password' });
+        const password = String(body?.password || '');
+        const validPwd = verifySecretScrypt(password, admin.passwordSalt, admin.passwordHash);
+        if (!validPwd) {
+          const fail = await recordAuthFailure();
+          if (fail.lockSeconds > 0) {
+            return json(
+              429,
+              { error: 'Too many failed admin attempts.', retryAfterSeconds: fail.lockSeconds },
+              { 'retry-after': String(fail.lockSeconds) },
+            );
+          }
+          return json(401, {
+            error: 'Incorrect shared password.',
+            remainingAttempts: fail.remainingAttempts,
+          });
+        }
+        await clearAuthFailures();
+        const issued = this._signAdminToken({ passwordVersion: admin.passwordVersion });
+        return json(200, {
+          adminToken: issued.token,
+          expiresAt: issued.expiresAt,
+          passwordVersion: admin.passwordVersion,
+          authMode: 'password',
+          requiresPinMigration: true,
+        });
       }
 
-      await this.store.saveRateBucket(bucketKey, { failed: 0, lockUntilMs: 0 });
+      const pin = body?.pin;
+      if (!isValidSixDigitPin(pin)) {
+        return json(400, { error: 'Enter the 6-digit admin PIN.' });
+      }
+      const validPin = verifySecretScrypt(pin, admin.pinSalt, admin.pinHash);
+      if (!validPin) {
+        const fail = await recordAuthFailure();
+        if (fail.lockSeconds > 0) {
+          return json(
+            429,
+            { error: 'Too many incorrect PIN attempts.', retryAfterSeconds: fail.lockSeconds },
+            { 'retry-after': String(fail.lockSeconds) },
+          );
+        }
+        return json(401, {
+          error: 'Incorrect PIN.',
+          remainingAttempts: fail.remainingAttempts,
+        });
+      }
+
+      await clearAuthFailures();
       const issued = this._signAdminToken({ passwordVersion: admin.passwordVersion });
       return json(200, {
         adminToken: issued.token,
         expiresAt: issued.expiresAt,
         passwordVersion: admin.passwordVersion,
+        authMode: 'pin',
+        requiresPinMigration: false,
       });
     }
 
-    // Change shared password from any unlocked phone: requires active session + current password
-    if (normMethod === 'POST' && reqPath === '/admin/change-password') {
+    // Rotate shared 6-digit PIN from any unlocked phone: requires session + currentPin + CAS bump
+    if (normMethod === 'POST' && reqPath === '/admin/change-pin') {
       const auth = await this._requireAdminSession({ headers });
       if (!auth.ok) return json(auth.status, { error: auth.error });
 
-      const currentPassword = String(body?.currentPassword || '');
-      const newPassword = String(body?.newPassword || '');
-      if (!verifyPasswordScrypt(currentPassword, auth.admin.passwordSalt, auth.admin.passwordHash)) {
-        return json(401, { error: 'Current admin password is incorrect' });
+      const lockedFor = await checkRateLocked();
+      if (lockedFor > 0) {
+        return json(
+          429,
+          { error: 'Too many incorrect PIN attempts.', retryAfterSeconds: lockedFor },
+          { 'retry-after': String(lockedFor) },
+        );
       }
-      if (newPassword.length < 8) {
-        return json(400, { error: 'New admin password must be at least 8 characters' });
+
+      if (resolveAuthMode(auth.admin) !== 'pin') {
+        return json(409, { error: 'Upgrade password to 6-digit PIN first.' });
       }
-      if (currentPassword === newPassword) {
-        return json(400, { error: 'New password must differ from current password' });
+
+      const currentPin = body?.currentPin;
+      const newPin = body?.newPin;
+      if (!isValidSixDigitPin(currentPin) || !isValidSixDigitPin(newPin)) {
+        return json(400, { error: 'Both current and new PINs must be 6 digits.' });
       }
-      const nextVersion = auth.admin.passwordVersion + 1;
-      const { saltHex, hashHex } = hashPasswordScrypt(newPassword);
-      await this.store.saveAdminState({
-        passwordHash: hashHex,
-        passwordSalt: saltHex,
-        passwordVersion: nextVersion,
-        updatedAt: new Date(this.nowFn()).toISOString(),
-      });
+      const { admin: latestAdmin, etag } = await this.store.getAdminStateWithEtag();
+      if (!latestAdmin || !verifySecretScrypt(currentPin, latestAdmin.pinSalt, latestAdmin.pinHash)) {
+        const fail = await recordAuthFailure();
+        if (fail.lockSeconds > 0) {
+          return json(
+            429,
+            { error: 'Too many incorrect PIN attempts.', retryAfterSeconds: fail.lockSeconds },
+            { 'retry-after': String(fail.lockSeconds) },
+          );
+        }
+        return json(401, {
+          error: 'Current admin PIN is incorrect.',
+          remainingAttempts: fail.remainingAttempts,
+        });
+      }
+      if (currentPin === newPin) {
+        return json(400, { error: 'New PIN must differ from current PIN.' });
+      }
+
+      const nextVersion = Number(latestAdmin.passwordVersion || 1) + 1;
+      const { saltHex, hashHex } = hashSecretScrypt(newPin);
+      const swapped = await this.store.compareAndSwapAdminState(
+        {
+          authMode: 'pin',
+          pinHash: hashHex,
+          pinSalt: saltHex,
+          passwordVersion: nextVersion,
+          updatedAt: new Date(this.nowFn()).toISOString(),
+        },
+        etag,
+      );
+      if (!swapped.ok) {
+        return json(409, { error: 'Admin PIN changed concurrently; unlock with new PIN.' });
+      }
+      await clearAuthFailures();
       const issued = this._signAdminToken({ passwordVersion: nextVersion });
       return json(200, {
+        authMode: 'pin',
         passwordVersion: nextVersion,
         adminToken: issued.token,
         expiresAt: issued.expiresAt,
@@ -614,26 +923,43 @@ class AdminGateway {
     if (normMethod === 'GET' && reqPath === '/admin/telemetry') {
       const auth = await this._requireAdminSession({ headers });
       if (!auth.ok) return json(auth.status, { error: auth.error });
-      const events = await this.store.listTelemetry();
-      return json(200, { events });
+      try {
+        const events = await this.store.listTelemetry();
+        return json(200, { events });
+      } catch {
+        return json(502, { error: 'Unable to load telemetry right now' });
+      }
     }
 
     if (normMethod === 'GET' && reqPath === '/admin/config/ai') {
       const auth = await this._requireAdminSession({ headers });
       if (!auth.ok) return json(auth.status, { error: auth.error });
-      const hasApiKey = await this.store.getApiKeyPresence();
-      return json(200, { hasApiKey });
+      try {
+        const meta = typeof this.store.getApiKeyMetadata === 'function'
+          ? await this.store.getApiKeyMetadata()
+          : { hasApiKey: await this.store.getApiKeyPresence(), maskedKey: '' };
+        return json(200, {
+          hasApiKey: Boolean(meta.hasApiKey),
+          maskedKey: meta.maskedKey || '',
+        });
+      } catch {
+        return json(502, { error: 'Unable to check AI key configuration' });
+      }
     }
 
     if (normMethod === 'PUT' && reqPath === '/admin/config/ai') {
       const auth = await this._requireAdminSession({ headers });
       if (!auth.ok) return json(auth.status, { error: auth.error });
       const nextKey = String(body?.deepseekApiKey || '').trim();
-      if (nextKey.length < 10) {
+      if (nextKey.length < 10 || /\s/.test(nextKey)) {
         return json(400, { error: 'Invalid API key' });
       }
       await this.store.saveApiKey(nextKey);
-      return json(200, { updated: true, hasApiKey: true });
+      return json(200, {
+        updated: true,
+        hasApiKey: true,
+        maskedKey: maskSecret(nextKey),
+      });
     }
 
     return json(404, { error: 'Not found' });
@@ -645,6 +971,7 @@ module.exports = {
   InMemoryStateStore,
   FileStateStore,
   FirebaseRtdbStateStore,
-  hashPasswordScrypt,
-  verifyPasswordScrypt,
+  hashSecretScrypt,
+  verifySecretScrypt,
+  isValidSixDigitPin,
 };

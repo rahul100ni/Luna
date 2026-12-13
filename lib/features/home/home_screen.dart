@@ -2,10 +2,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../../core/constants/phase_constants.dart';
+import '../../core/models/log_entry.dart';
 import '../../core/providers/cycle_provider.dart';
 import '../../core/providers/theme_provider.dart';
 import '../../core/services/chat_history_service.dart';
 import '../../core/services/cycle_engine.dart';
+import '../../core/services/google_vault_service.dart';
 import '../../core/services/storage_service.dart';
 import '../../core/theme/luna_tokens.dart';
 import '../../shared/widgets/bottom_nav.dart';
@@ -21,12 +23,18 @@ class HomeScreen extends ConsumerStatefulWidget {
 }
 
 class _HomeScreenState extends ConsumerState<HomeScreen> {
-  late final ScrollController _scrollController =
-      LunaScrollMemory.attachController('home_scroll', context: context);
+  ScrollController? _scrollController;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _scrollController ??=
+        LunaScrollMemory.attachController('home_scroll', context: context);
+  }
 
   @override
   void dispose() {
-    _scrollController.dispose();
+    _scrollController?.dispose();
     super.dispose();
   }
 
@@ -40,10 +48,98 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     final isComfort = ref.watch(isComfortModeProvider);
 
     if (profile == null || cycleState == null) {
-      return const Scaffold(
-        backgroundColor: Color(0xFF120D1A),
-        body: Center(
-          child: CircularProgressIndicator(color: Color(0xFF9B84D4)),
+      final savedAccounts = StorageService.listSavedAccountContainers()
+          .where((c) => c.scope != StorageService.activeScope)
+          .toList();
+      final fallbackScope = savedAccounts.isNotEmpty ? savedAccounts.first : null;
+      return Scaffold(
+        backgroundColor: const Color(0xFF120D1A),
+        body: SafeArea(
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 28),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(
+                    Icons.nights_stay_outlined,
+                    size: 40,
+                    color: Color(0xFF9B84D4),
+                  ),
+                  const SizedBox(height: 16),
+                  Text(
+                    StorageService.isGoogleVaultEnabled
+                        ? 'This Google account has no Luna profile yet'
+                        : 'Ready to set up Luna',
+                    textAlign: TextAlign.center,
+                    style: LunaTypography.displaySerif(
+                      Colors.white,
+                      fontSize: 22,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    StorageService.isGoogleVaultEnabled
+                        ? 'Start fresh on this account, or return to your previous profile.'
+                        : 'Complete quick setup to start tracking your cycle.',
+                    textAlign: TextAlign.center,
+                    style: LunaTypography.body(
+                      Colors.white.withValues(alpha: 0.72),
+                      fontSize: 14,
+                    ),
+                  ),
+                  const SizedBox(height: 24),
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton(
+                      onPressed: () => context.go('/onboarding'),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: const Color(0xFF9B84D4),
+                        foregroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(vertical: 14),
+                      ),
+                      child: const Text('Set up Luna'),
+                    ),
+                  ),
+                  if (fallbackScope != null) ...[
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton(
+                        onPressed: () async {
+                          final container = ProviderScope.containerOf(
+                            context,
+                            listen: false,
+                          );
+                          await GoogleVaultService.switchAccountScope(
+                            targetScope: fallbackScope.scope,
+                            uid: fallbackScope.uid,
+                            email: fallbackScope.email,
+                            displayName: fallbackScope.displayName,
+                          );
+                          container.invalidate(profileProvider);
+                          container.invalidate(periodHistoryProvider);
+                          container.invalidate(logEntriesProvider);
+                        },
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: Colors.white,
+                          side: BorderSide(
+                            color: Colors.white.withValues(alpha: 0.28),
+                          ),
+                          padding: const EdgeInsets.symmetric(vertical: 14),
+                        ),
+                        child: Text(
+                          fallbackScope.displayName?.isNotEmpty == true
+                              ? 'Return to ${fallbackScope.displayName}'
+                              : 'Return to previous profile',
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
         ),
       );
     }
@@ -574,7 +670,9 @@ class _HeroPhaseCard extends StatelessWidget {
                               ? '${cycleState.daysUntilNextPeriod} days until next period'
                               : cycleState.daysUntilNextPeriod == 0
                                   ? 'Period expected today'
-                                  : 'Period ${-cycleState.daysUntilNextPeriod}d late',
+                                  : (-cycleState.daysUntilNextPeriod <= 5
+                                      ? '${-cycleState.daysUntilNextPeriod}d past typical date'
+                                      : 'Cycle day ${cycleState.dayOfCycle}'),
                       style: LunaTypography.label(
                         colors.onSurface.withValues(alpha: 0.56),
                         fontSize: 12,
@@ -1161,7 +1259,7 @@ class _ResumeChatCard extends StatelessWidget {
 class _PhaseScienceLink extends StatelessWidget {
   final PhaseInfo phaseInfo;
   final int dayOfCycle;
-  final dynamic todayLog;
+  final LogEntry? todayLog;
   final PhaseColors colors;
   final bool isCalibrating;
   const _PhaseScienceLink({
@@ -1176,18 +1274,17 @@ class _PhaseScienceLink extends StatelessWidget {
     if (isCalibrating) {
       return 'Why Luna waits before calling later phases';
     }
-    if (todayLog?.cramps != null && todayLog.cramps.index > 0 ||
-        (todayLog?.symptoms is List &&
-            (todayLog.symptoms as List)
-                .any((s) => s.toString().toLowerCase().contains('cramp')))) {
+    final log = todayLog;
+    if ((log?.cramps != null && log!.cramps != CrampLevel.none) ||
+        (log?.symptoms.any((s) => s.toLowerCase().contains('cramp')) ??
+            false)) {
       return 'Why cramps peak early and warmth eases them';
     }
-    if (todayLog?.sleepQuality?.name == 'poor') {
+    if (log?.sleepQuality == SleepQuality.poor) {
       return 'Why body temperature shifts can lighten sleep';
     }
-    if (todayLog?.symptoms is List &&
-        (todayLog.symptoms as List)
-            .any((s) => s.toString().toLowerCase().contains('headache'))) {
+    if (log?.symptoms.any((s) => s.toLowerCase().contains('headache')) ??
+        false) {
       return 'How hormone drops affect cycle headaches';
     }
     switch (phaseInfo.phase) {

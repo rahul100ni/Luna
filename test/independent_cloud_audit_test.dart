@@ -1060,13 +1060,18 @@ void main() {
         }
         if (path == '/admin/status' && req.method == 'GET') {
           return http.Response(
-            jsonEncode({'configured': true, 'passwordVersion': 1}),
+            jsonEncode({
+              'configured': true,
+              'authMode': 'pin',
+              'requiresPinMigration': false,
+              'passwordVersion': 1,
+            }),
             200,
           );
         }
         if (path == '/admin/login' && req.method == 'POST') {
           final body = jsonDecode(req.body) as Map<String, dynamic>;
-          if (body['password'] == 'SecretPass123!') {
+          if (body['pin'] == '092837') {
             return http.Response(
               jsonEncode({
                 'adminToken': 'central-session-token',
@@ -1075,11 +1080,12 @@ void main() {
                     .add(const Duration(minutes: 15))
                     .toIso8601String(),
                 'passwordVersion': 1,
+                'authMode': 'pin',
               }),
               200,
             );
           }
-          return http.Response(jsonEncode({'error': 'Invalid password'}), 401);
+          return http.Response(jsonEncode({'error': 'Incorrect PIN.'}), 401);
         }
         if (path == '/admin/versions' && req.method == 'POST') {
           final body = jsonDecode(req.body) as Map<String, dynamic>;
@@ -1179,11 +1185,12 @@ void main() {
         await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
         await tester.pump(const Duration(milliseconds: 200));
         expect(find.text('Central Admin Access'), findsOneWidget);
-        await tester.enterText(
-          find.byKey(const ValueKey('central-admin-password-field')),
-          'SecretPass123!',
-        );
-        await tester.tap(find.text('Unlock Admin'));
+        for (final ch in '092837'.split('')) {
+          final k = find.byKey(ValueKey('admin-pin-key-$ch'));
+          await tester.ensureVisible(k);
+          await tester.tap(k);
+          await tester.pump(const Duration(milliseconds: 20));
+        }
         await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 60)));
         await tester.pump(const Duration(milliseconds: 250));
         expect(find.text('ADMIN'), findsOneWidget);

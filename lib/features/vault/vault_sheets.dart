@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:intl/intl.dart';
 import 'package:path_provider/path_provider.dart';
@@ -30,13 +31,20 @@ class VaultFileActions {
   static Future<void> Function(File exportedFile)? shareBackupFileOverride;
 
   @visibleForTesting
+  static bool Function()? shareCancelledOverrideForTest;
+
+  @visibleForTesting
   static Directory? exportDirOverride;
+
+  static bool _portableFlowBusy = false;
 
   @visibleForTesting
   static void resetForTest() {
     pickBackupJsonOverride = null;
     shareBackupFileOverride = null;
+    shareCancelledOverrideForTest = null;
     exportDirOverride = null;
+    _portableFlowBusy = false;
   }
 
   static Future<String?> pickEncryptedBackupContent() async {
@@ -52,7 +60,9 @@ class VaultFileActions {
     return utf8.decode(bytes);
   }
 
-  static Future<void> exportAndShareFile(
+  /// Writes the encrypted `.luna` file and triggers the OS share sheet.
+  /// Returns `true` when shared/completed and `false` if the user dismissed share.
+  static Future<bool> exportAndShareFile(
     String encryptedJson,
     String suggestedFileName,
   ) async {
@@ -61,15 +71,16 @@ class VaultFileActions {
     await file.writeAsString(encryptedJson, flush: true);
     if (shareBackupFileOverride != null) {
       await shareBackupFileOverride!(file);
-      return;
+      return !(shareCancelledOverrideForTest?.call() ?? false);
     }
-    await SharePlus.instance.share(
+    final result = await SharePlus.instance.share(
       ShareParams(
         files: [XFile(file.path)],
         subject: 'Luna Encrypted Backup',
         text: 'Encrypted Luna cycle history backup (.luna)',
       ),
     );
+    return result.status != ShareResultStatus.dismissed;
   }
 }
 
@@ -946,6 +957,7 @@ class _VaultReconciliationSheet extends StatefulWidget {
 }
 
 class _VaultReconciliationSheetState extends State<_VaultReconciliationSheet> {
+  late VaultMergePlan _plan = widget.plan;
   TransferMode _strategy = TransferMode.mergeWithDestination;
   bool _reviewingConflicts = false;
   bool _busy = false;
@@ -953,17 +965,17 @@ class _VaultReconciliationSheetState extends State<_VaultReconciliationSheet> {
   final Map<String, VaultConflictChoice> _choices = {};
 
   bool get _allConflictsChosen =>
-      widget.plan.conflicts.every((c) => _choices.containsKey(c.id));
+      _plan.conflicts.every((c) => _choices.containsKey(c.id));
 
   Future<void> _apply() async {
     if (_strategy == TransferMode.mergeWithDestination &&
-        widget.plan.hasConflicts &&
+        _plan.hasConflicts &&
         !_reviewingConflicts) {
       setState(() => _reviewingConflicts = true);
       return;
     }
     if (_strategy == TransferMode.mergeWithDestination &&
-        widget.plan.hasConflicts &&
+        _plan.hasConflicts &&
         !_allConflictsChosen) {
       setState(
         () => _error = 'Please choose an option for each highlighted item.',
@@ -980,12 +992,24 @@ class _VaultReconciliationSheetState extends State<_VaultReconciliationSheet> {
     try {
       final res = await GoogleVaultService.commitReconciliation(
         session: widget.session,
-        plan: widget.plan,
+        plan: _plan,
         mode: _strategy,
         conflictChoices: _choices,
       );
       await refreshLunaProvidersFromStorage(container);
       if (!mounted) return;
+      if (res.conflictsDetected > 0 &&
+          GoogleVaultService.pendingConflictPlan != null) {
+        setState(() {
+          _plan = GoogleVaultService.pendingConflictPlan!;
+          _choices.clear();
+          _reviewingConflicts =
+              _strategy == TransferMode.mergeWithDestination && _plan.hasConflicts;
+          _busy = false;
+          _error = res.message;
+        });
+        return;
+      }
       Navigator.of(context).pop(res);
     } catch (e) {
       if (!mounted) return;
@@ -999,7 +1023,7 @@ class _VaultReconciliationSheetState extends State<_VaultReconciliationSheet> {
   @override
   Widget build(BuildContext context) {
     final c = widget.colors;
-    final p = widget.plan;
+    final p = _plan;
 
     return _VaultSheetFrame(
       colors: c,
@@ -1335,24 +1359,26 @@ Future<void> showExportPortableBackupSheet(
   BuildContext context, {
   required PhaseColors colors,
 }) async {
-  final password = await _askPasswordDialog(
-    context,
-    colors: colors,
-    title: 'Export encrypted .luna backup',
-    subtitle:
-        'Choose a password to encrypt your cycles, logs, memories, and preferences. API keys and logins are never exported.',
-    confirmLabel: 'Create & Share File',
-    requireConfirmation: true,
-  );
-  if (!context.mounted || password == null) return;
-
+  if (VaultFileActions._portableFlowBusy) return;
+  VaultFileActions._portableFlowBusy = true;
   final messenger = ScaffoldMessenger.of(context);
   try {
+    final password = await _askPasswordDialog(
+      context,
+      colors: colors,
+      title: 'Export encrypted .luna backup',
+      subtitle:
+          'Choose a password to encrypt your cycles, logs, memories, and preferences. API keys and logins are never exported.',
+      confirmLabel: 'Create & Share File',
+      requireConfirmation: true,
+    );
+    if (!context.mounted || password == null) return;
+
     final encrypted = await PortableBackupService.exportEncryptedJson(
       password: password,
     );
     final stamp = DateFormat('yyyyMMdd_HHmm').format(DateTime.now());
-    await VaultFileActions.exportAndShareFile(
+    final shared = await VaultFileActions.exportAndShareFile(
       encrypted,
       'luna_backup_$stamp.luna',
     );
@@ -1361,7 +1387,9 @@ Future<void> showExportPortableBackupSheet(
       SnackBar(
         backgroundColor: colors.surface,
         content: Text(
-          'Encrypted .luna backup ready.',
+          shared
+              ? 'Encrypted .luna backup ready.'
+              : 'Share cancelled. Backup file was not sent.',
           style: LunaTypography.body(colors.onSurface, fontSize: 13.5),
         ),
       ),
@@ -1377,6 +1405,8 @@ Future<void> showExportPortableBackupSheet(
         ),
       ),
     );
+  } finally {
+    VaultFileActions._portableFlowBusy = false;
   }
 }
 
@@ -1384,144 +1414,150 @@ Future<void> showImportPortableBackupSheet(
   BuildContext context, {
   required PhaseColors colors,
 }) async {
+  if (VaultFileActions._portableFlowBusy) return;
+  VaultFileActions._portableFlowBusy = true;
   final messenger = ScaffoldMessenger.of(context);
   final container = ProviderScope.containerOf(context, listen: false);
-  String? raw;
   try {
-    raw = await VaultFileActions.pickEncryptedBackupContent();
-  } catch (e) {
-    if (!context.mounted) return;
-    messenger.showSnackBar(
-      SnackBar(
-        backgroundColor: colors.surface,
-        content: Text(
-          'Could not open file ($e).',
-          style: LunaTypography.body(const Color(0xFFE07D7D), fontSize: 13.5),
-        ),
-      ),
-    );
-    return;
-  }
-  if (!context.mounted || raw == null || raw.trim().isEmpty) return;
-
-  final password = await _askPasswordDialog(
-    context,
-    colors: colors,
-    title: 'Unlock .luna backup',
-    subtitle: 'Enter the password used to protect this backup file.',
-    confirmLabel: 'Preview Backup',
-  );
-  if (!context.mounted || password == null) return;
-
-  late final PortableBackupPreview preview;
-  try {
-    preview = await PortableBackupService.inspectEncryptedJson(
-      rawJson: raw,
-      password: password,
-    );
-  } on PortableBackupException catch (e) {
-    if (!context.mounted) return;
-    messenger.showSnackBar(
-      SnackBar(
-        backgroundColor: colors.surface,
-        content: Text(
-          e.message,
-          style: LunaTypography.body(const Color(0xFFE07D7D), fontSize: 13.5),
-        ),
-      ),
-    );
-    return;
-  }
-
-  if (!context.mounted) return;
-  final currentLocal = await VaultSnapshotData.captureLocal();
-  if (!context.mounted) return;
-
-  final mode = await showModalBottomSheet<String>(
-    context: context,
-    isScrollControlled: true,
-    backgroundColor: Colors.transparent,
-    builder: (ctx) => _VaultSheetFrame(
-      colors: colors,
-      title: 'Import .luna backup',
-      subtitle: 'A safety recovery checkpoint is written before applying.',
-      child: Column(
-        children: [
-          _BackupPreviewCard(
-            colors: colors,
-            title: preview.profileName,
-            cycles: preview.periodCount,
-            logs: preview.logCount,
-            memories: preview.memoryCount,
-            updatedAt: preview.exportedAt,
+    String? raw;
+    try {
+      raw = await VaultFileActions.pickEncryptedBackupContent();
+    } catch (e) {
+      if (!context.mounted) return;
+      messenger.showSnackBar(
+        SnackBar(
+          backgroundColor: colors.surface,
+          content: Text(
+            'Could not open file ($e).',
+            style: LunaTypography.body(const Color(0xFFE07D7D), fontSize: 13.5),
           ),
-          const SizedBox(height: 16),
-          if (currentLocal != null && currentLocal.hasSubstantiveData)
+        ),
+      );
+      return;
+    }
+    if (!context.mounted || raw == null || raw.trim().isEmpty) return;
+
+    final password = await _askPasswordDialog(
+      context,
+      colors: colors,
+      title: 'Unlock .luna backup',
+      subtitle: 'Enter the password used to protect this backup file.',
+      confirmLabel: 'Preview Backup',
+    );
+    if (!context.mounted || password == null) return;
+
+    late final PortableBackupPreview preview;
+    try {
+      preview = await PortableBackupService.inspectEncryptedJson(
+        rawJson: raw,
+        password: password,
+      );
+    } on PortableBackupException catch (e) {
+      if (!context.mounted) return;
+      messenger.showSnackBar(
+        SnackBar(
+          backgroundColor: colors.surface,
+          content: Text(
+            e.message,
+            style: LunaTypography.body(const Color(0xFFE07D7D), fontSize: 13.5),
+          ),
+        ),
+      );
+      return;
+    }
+
+    if (!context.mounted) return;
+    final currentLocal = await VaultSnapshotData.captureLocal();
+    if (!context.mounted) return;
+
+    final mode = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => _VaultSheetFrame(
+        colors: colors,
+        title: 'Import .luna backup',
+        subtitle: 'A safety recovery checkpoint is written before applying.',
+        child: Column(
+          children: [
+            _BackupPreviewCard(
+              colors: colors,
+              title: preview.profileName,
+              cycles: preview.periodCount,
+              logs: preview.logCount,
+              memories: preview.memoryCount,
+              updatedAt: preview.exportedAt,
+            ),
+            const SizedBox(height: 16),
+            if (currentLocal != null && currentLocal.hasSubstantiveData)
+              _VaultOptionTile(
+                colors: colors,
+                icon: Icons.merge_rounded,
+                title: 'Merge safely with this phone (Recommended)',
+                subtitle:
+                    'Keeps existing history and fills in missing cycles, logs, and memories.',
+                highlight: true,
+                onTap: () => Navigator.pop(ctx, 'merge'),
+              ),
             _VaultOptionTile(
               colors: colors,
-              icon: Icons.merge_rounded,
-              title: 'Merge safely with this phone (Recommended)',
-              subtitle:
-                  'Keeps existing history and fills in missing cycles, logs, and memories.',
-              highlight: true,
-              onTap: () => Navigator.pop(ctx, 'merge'),
+              icon: Icons.restore_page_outlined,
+              title: currentLocal != null && currentLocal.hasSubstantiveData
+                  ? 'Replace phone copy with backup'
+                  : 'Restore to this phone',
+              subtitle: 'Uses this backup\'s timeline, preferences, and memories.',
+              onTap: () => Navigator.pop(ctx, 'replace'),
             ),
-          _VaultOptionTile(
-            colors: colors,
-            icon: Icons.restore_page_outlined,
-            title: currentLocal != null && currentLocal.hasSubstantiveData
-                ? 'Replace phone copy with backup'
-                : 'Restore to this phone',
-            subtitle: 'Uses this backup\'s timeline, preferences, and memories.',
-            onTap: () => Navigator.pop(ctx, 'replace'),
-          ),
-        ],
+          ],
+        ),
       ),
-    ),
-  );
-  if (!context.mounted || mode == null) return;
-
-  VaultSnapshotData target = preview.snapshot;
-  if (mode == 'merge' && currentLocal != null) {
-    final plan = VaultMergePlanner.plan(
-      local: currentLocal,
-      incoming: preview.snapshot,
     );
-    if (plan.hasConflicts) {
-      if (!context.mounted) return;
-      final pickedChoices = await showModalBottomSheet<Map<String, VaultConflictChoice>>(
-        context: context,
-        isScrollControlled: true,
-        backgroundColor: Colors.transparent,
-        builder: (ctx) => _InlineConflictPickerSheet(colors: colors, plan: plan),
-      );
-      if (pickedChoices == null) return;
-      target = plan.buildResolvedSnapshot(
-        pickedChoices,
-        requireExplicitResolution: true,
-      );
-    } else {
-      target = plan.buildResolvedSnapshot(const {});
-    }
-  }
+    if (!context.mounted || mode == null) return;
 
-  await VaultMergePlanner.commitSnapshotToActiveContainer(
-    target,
-    markDirty: StorageService.hasExplicitCloudOptIn(),
-    createRecoveryPoint: true,
-  );
-  await refreshLunaProvidersFromStorage(container);
-  await CloudGroundTruthService.syncIfConnected();
-  if (!context.mounted) return;
-  messenger.showSnackBar(
-    SnackBar(
-      backgroundColor: colors.surface,
-      content: Text(
-        'Backup imported safely.',
-        style: GoogleFonts.dmSans(color: colors.onSurface),
+    VaultSnapshotData target = preview.snapshot;
+    if (mode == 'merge' && currentLocal != null) {
+      final plan = VaultMergePlanner.plan(
+        local: currentLocal,
+        incoming: preview.snapshot,
+      );
+      if (plan.hasConflicts) {
+        if (!context.mounted) return;
+        final pickedChoices = await showModalBottomSheet<Map<String, VaultConflictChoice>>(
+          context: context,
+          isScrollControlled: true,
+          backgroundColor: Colors.transparent,
+          builder: (ctx) => _InlineConflictPickerSheet(colors: colors, plan: plan),
+        );
+        if (pickedChoices == null) return;
+        target = plan.buildResolvedSnapshot(
+          pickedChoices,
+          requireExplicitResolution: true,
+        );
+      } else {
+        target = plan.buildResolvedSnapshot(const {});
+      }
+    }
+
+    await VaultMergePlanner.commitSnapshotToActiveContainer(
+      target,
+      markDirty: StorageService.hasExplicitCloudOptIn(),
+      createRecoveryPoint: true,
+    );
+    await refreshLunaProvidersFromStorage(container);
+    await CloudGroundTruthService.syncIfConnected();
+    if (!context.mounted) return;
+    messenger.showSnackBar(
+      SnackBar(
+        backgroundColor: colors.surface,
+        content: Text(
+          'Backup imported safely.',
+          style: GoogleFonts.dmSans(color: colors.onSurface),
+        ),
       ),
-    ),
-  );
+    );
+  } finally {
+    VaultFileActions._portableFlowBusy = false;
+  }
 }
 
 class _InlineConflictPickerSheet extends StatefulWidget {
@@ -1614,10 +1650,34 @@ class _PasswordPromptDialogState extends State<_PasswordPromptDialog> {
   final _p1 = TextEditingController();
   final _p2 = TextEditingController();
   bool _obscure = true;
-  String? _error;
+  bool _submitting = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _p1.addListener(_onInputChanged);
+    _p2.addListener(_onInputChanged);
+  }
+
+  void _onInputChanged() {
+    if (mounted) setState(() {});
+  }
+
+  bool get _hasMinLength => _p1.text.length >= 4;
+  bool get _matchesConfirmation =>
+      !widget.requireConfirmation || _p1.text == _p2.text;
+  bool get _canSubmit => _hasMinLength && _matchesConfirmation && !_submitting;
+
+  void _submit() {
+    if (!_canSubmit) return;
+    _submitting = true;
+    Navigator.pop(context, _p1.text);
+  }
 
   @override
   void dispose() {
+    _p1.removeListener(_onInputChanged);
+    _p2.removeListener(_onInputChanged);
     _p1.dispose();
     _p2.dispose();
     super.dispose();
@@ -1626,112 +1686,206 @@ class _PasswordPromptDialogState extends State<_PasswordPromptDialog> {
   @override
   Widget build(BuildContext context) {
     final c = widget.colors;
-    return AlertDialog(
+    String? liveValidationMessage;
+    Color liveValidationColor = c.onSurface.withValues(alpha: 0.62);
+    if (_p1.text.isNotEmpty && !_hasMinLength) {
+      liveValidationMessage = 'Use at least 4 characters.';
+      liveValidationColor = const Color(0xFFE56B85);
+    } else if (widget.requireConfirmation &&
+        _p2.text.isNotEmpty &&
+        !_matchesConfirmation) {
+      liveValidationMessage = 'Passwords do not match.';
+      liveValidationColor = const Color(0xFFE56B85);
+    } else if (widget.requireConfirmation &&
+        _hasMinLength &&
+        _matchesConfirmation) {
+      liveValidationMessage = 'Passwords match · ready to encrypt.';
+      liveValidationColor = const Color(0xFF4CAF87);
+    }
+
+    return Dialog(
       backgroundColor: c.surface,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
-      title: Text(
-        widget.title,
-        style: GoogleFonts.cormorantGaramond(
-          fontSize: 21,
-          fontWeight: FontWeight.w700,
-          color: c.onSurface,
-        ),
-      ),
-      content: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              widget.subtitle,
-              style: GoogleFonts.dmSans(
-                fontSize: 12.5,
-                color: c.onSurface.withValues(alpha: 0.62),
-                height: 1.4,
-              ),
-            ),
-            const SizedBox(height: 14),
-            TextField(
-              controller: _p1,
-              obscureText: _obscure,
-              style: GoogleFonts.dmSans(color: c.onSurface),
-              decoration: InputDecoration(
-                hintText: 'Password (min 4 characters)',
-                hintStyle: GoogleFonts.dmSans(
-                  color: c.onSurface.withValues(alpha: 0.35),
-                ),
-                suffixIcon: IconButton(
-                  icon: Icon(
-                    _obscure
-                        ? Icons.visibility_off_outlined
-                        : Icons.visibility_outlined,
-                    size: 18,
-                    color: c.onSurface.withValues(alpha: 0.45),
-                  ),
-                  onPressed: () => setState(() => _obscure = !_obscure),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 400),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(22, 20, 22, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                widget.title,
+                style: GoogleFonts.cormorantGaramond(
+                  fontSize: 21,
+                  fontWeight: FontWeight.w700,
+                  color: c.onSurface,
                 ),
               ),
-            ),
-            if (widget.requireConfirmation) ...[
               const SizedBox(height: 10),
+              Text(
+                widget.subtitle,
+                style: GoogleFonts.dmSans(
+                  fontSize: 12.5,
+                  color: c.onSurface.withValues(alpha: 0.68),
+                  height: 1.4,
+                ),
+              ),
+              const SizedBox(height: 14),
               TextField(
-                controller: _p2,
+                controller: _p1,
                 obscureText: _obscure,
+                textInputAction: widget.requireConfirmation
+                    ? TextInputAction.next
+                    : TextInputAction.done,
+                onSubmitted: (_) {
+                  if (!widget.requireConfirmation && _canSubmit) _submit();
+                },
                 style: GoogleFonts.dmSans(color: c.onSurface),
                 decoration: InputDecoration(
-                  hintText: 'Confirm password',
-                  hintStyle: GoogleFonts.dmSans(
-                    color: c.onSurface.withValues(alpha: 0.35),
+                  labelText: 'Password',
+                  labelStyle: GoogleFonts.dmSans(
+                    color: c.onSurface.withValues(alpha: 0.68),
+                    fontSize: 13,
+                  ),
+                  filled: true,
+                  fillColor: c.background.withValues(alpha: 0.45),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    borderSide: BorderSide(
+                      color: c.onSurface.withValues(alpha: 0.14),
+                    ),
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    borderSide: BorderSide(
+                      color: c.onSurface.withValues(alpha: 0.14),
+                    ),
+                  ),
+                  focusedBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    borderSide: BorderSide(color: c.primary, width: 1.5),
+                  ),
+                  suffixIcon: IconButton(
+                    tooltip: _obscure ? 'Show password' : 'Hide password',
+                    icon: Icon(
+                      _obscure
+                          ? Icons.visibility_off_outlined
+                          : Icons.visibility_outlined,
+                      size: 18,
+                      color: c.onSurface.withValues(alpha: 0.58),
+                    ),
+                    onPressed: () => setState(() => _obscure = !_obscure),
                   ),
                 ),
               ),
-            ],
-            if (_error != null) ...[
-              const SizedBox(height: 8),
+              const SizedBox(height: 6),
               Text(
-                _error!,
+                'At least 4 characters',
                 style: GoogleFonts.dmSans(
-                  fontSize: 12,
-                  color: const Color(0xFFD94F6E),
+                  fontSize: 11.5,
+                  color: c.onSurface.withValues(alpha: 0.56),
+                  height: 1.3,
+                ),
+              ),
+              if (widget.requireConfirmation) ...[
+                const SizedBox(height: 12),
+                TextField(
+                  controller: _p2,
+                  obscureText: _obscure,
+                  textInputAction: TextInputAction.done,
+                  onSubmitted: (_) => _submit(),
+                  style: GoogleFonts.dmSans(color: c.onSurface),
+                  decoration: InputDecoration(
+                    labelText: 'Confirm password',
+                    labelStyle: GoogleFonts.dmSans(
+                      color: c.onSurface.withValues(alpha: 0.68),
+                      fontSize: 13,
+                    ),
+                    filled: true,
+                    fillColor: c.background.withValues(alpha: 0.45),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: BorderSide(
+                        color: c.onSurface.withValues(alpha: 0.14),
+                      ),
+                    ),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: BorderSide(
+                        color: c.onSurface.withValues(alpha: 0.14),
+                      ),
+                    ),
+                    focusedBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: BorderSide(color: c.primary, width: 1.5),
+                    ),
+                  ),
+                ),
+              ],
+              if (liveValidationMessage != null) ...[
+                const SizedBox(height: 10),
+                Text(
+                  liveValidationMessage,
+                  style: GoogleFonts.dmSans(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w500,
+                    color: liveValidationColor,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 16),
+              Align(
+                alignment: Alignment.centerRight,
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.end,
+                  children: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(context),
+                      child: Text(
+                        'Cancel',
+                        style: GoogleFonts.dmSans(
+                          color: c.onSurface.withValues(alpha: 0.68),
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    FilledButton(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: c.primary,
+                        foregroundColor: Colors.white,
+                        disabledBackgroundColor:
+                            c.onSurface.withValues(alpha: 0.12),
+                        disabledForegroundColor:
+                            c.onSurface.withValues(alpha: 0.36),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 16, vertical: 11),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                      onPressed: _canSubmit ? _submit : null,
+                      child: Text(
+                        widget.confirmLabel,
+                        style: LunaTypography.label(
+                          _canSubmit
+                              ? Colors.white
+                              : c.onSurface.withValues(alpha: 0.36),
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ],
-          ],
+          ),
         ),
       ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: Text(
-            'Cancel',
-            style: GoogleFonts.dmSans(
-              color: c.onSurface.withValues(alpha: 0.55),
-            ),
-          ),
-        ),
-        FilledButton(
-          style: FilledButton.styleFrom(backgroundColor: c.primary),
-          onPressed: () {
-            if (_p1.text.length < 4) {
-              setState(() => _error = 'Use at least 4 characters.');
-              return;
-            }
-            if (widget.requireConfirmation && _p1.text != _p2.text) {
-              setState(() => _error = 'Passwords do not match.');
-              return;
-            }
-            Navigator.pop(context, _p1.text);
-          },
-          child: Text(
-            widget.confirmLabel,
-            style: LunaTypography.label(
-              widget.colors.accent,
-              fontSize: 13,
-              fontWeight: FontWeight.w700,
-            ),
-          ),
-        ),
-      ],
     );
   }
 }
@@ -1825,6 +1979,7 @@ class _AccountPortabilitySheetState extends State<_AccountPortabilitySheet> {
   Future<void> _connectAnotherGoogleAccount() async {
     setState(() => _busy = true);
     final messenger = ScaffoldMessenger.maybeOf(context);
+    final router = GoRouter.maybeOf(context);
     final providerContainer = ProviderScope.containerOf(context, listen: false);
     try {
       final signIn = await GoogleAuthBridge.signInInteractive(
@@ -1870,6 +2025,9 @@ class _AccountPortabilitySheetState extends State<_AccountPortabilitySheet> {
       if (!mounted) return;
       Navigator.of(context).pop();
       _showMessage(messenger, feedback);
+      if (StorageService.getProfile() == null) {
+        router?.go('/onboarding');
+      }
     } catch (e) {
       if (mounted) {
         _showMessage(messenger, 'Could not connect Google account ($e).', error: true);
@@ -1976,7 +2134,9 @@ class _AccountPortabilitySheetState extends State<_AccountPortabilitySheet> {
     setState(() => _busy = true);
     final messenger = ScaffoldMessenger.maybeOf(context);
     await GoogleVaultService.disconnectKeepLocal();
-    await GoogleAuthBridge.signOutAuth();
+    try {
+      await GoogleAuthBridge.signOutAuth().timeout(const Duration(seconds: 2));
+    } catch (_) {}
     widget.onStateChanged();
     if (!mounted) return;
     setState(() => _busy = false);
@@ -2092,120 +2252,150 @@ class _AccountPortabilitySheetState extends State<_AccountPortabilitySheet> {
   @override
   Widget build(BuildContext context) {
     final c = widget.colors;
-    final activeScope = StorageService.activeScope;
-    final containers = StorageService.listSavedAccountContainers();
-    final isGoogleConnected = StorageService.isGoogleVaultEnabled;
+    return ValueListenableBuilder<VaultSyncUiState>(
+      valueListenable: GoogleVaultService.syncState,
+      builder: (context, _, __) {
+        final activeScope = StorageService.activeScope;
+        final containers = StorageService.listSavedAccountContainers();
+        final isGoogleConnected = StorageService.isGoogleVaultEnabled;
+        final linkedEmail = isGoogleConnected ? StorageService.googleVaultEmail : null;
 
-    return _VaultSheetFrame(
-      colors: c,
-      title: 'Account & Portability',
-      subtitle: StorageService.googleVaultEmail ??
-          'Keep local accounts isolated, transfer history, or manage deletion cleanly.',
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (_busy)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 12),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(2),
-                child: LinearProgressIndicator(
-                  minHeight: 2.5,
-                  color: c.primary,
-                  backgroundColor: c.onSurface.withValues(alpha: 0.08),
+        return _VaultSheetFrame(
+          colors: c,
+          title: 'Account & Portability',
+          subtitle: (linkedEmail != null && linkedEmail.isNotEmpty)
+              ? linkedEmail
+              : 'Saved locally on this phone. Connect a Google account, switch profiles, or manage removal cleanly.',
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (_busy)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(2),
+                    child: LinearProgressIndicator(
+                      minHeight: 2.5,
+                      color: c.primary,
+                      backgroundColor: c.onSurface.withValues(alpha: 0.08),
+                    ),
+                  ),
+                ),
+              if (containers.length > 1) ...[
+                Text(
+                  'LOCAL PROFILES ON THIS PHONE',
+                  style: GoogleFonts.dmSans(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 1.1,
+                    color: c.onSurface.withValues(alpha: 0.4),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                for (final info in containers)
+                  _VaultOptionTile(
+                    colors: c,
+                    icon: info.isGuest
+                        ? Icons.smartphone_outlined
+                        : Icons.person_outline_rounded,
+                    title: ((info.scope != activeScope || isGoogleConnected) ? info.email : null) ??
+                        info.displayName ??
+                        (info.isGuest ? 'Local Phone Profile' : 'Saved Local Profile'),
+                    subtitle: info.scope == activeScope
+                        ? (isGoogleConnected
+                            ? 'Active · Linked to Google Vault'
+                            : 'Active · Saved on this phone')
+                        : 'Tap to switch without mixing histories',
+                    highlight: info.scope == activeScope,
+                    onTap: _busy || info.scope == activeScope
+                        ? null
+                        : () => _switchToContainer(info),
+                  ),
+                const SizedBox(height: 10),
+              ],
+              Text(
+                'CLOUD BACKUP & TRANSFER',
+                style: GoogleFonts.dmSans(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 1.1,
+                  color: c.onSurface.withValues(alpha: 0.4),
                 ),
               ),
-            ),
-          if (containers.length > 1) ...[
-            Text(
-              'ACCOUNTS ON THIS PHONE',
-              style: GoogleFonts.dmSans(
-                fontSize: 10.5,
-                fontWeight: FontWeight.w700,
-                letterSpacing: 1.1,
-                color: c.onSurface.withValues(alpha: 0.4),
-              ),
-            ),
-            const SizedBox(height: 8),
-            for (final info in containers)
+              const SizedBox(height: 8),
               _VaultOptionTile(
                 colors: c,
-                icon: info.isGuest
-                    ? Icons.smartphone_outlined
-                    : Icons.person_outline_rounded,
-                title: info.email ??
-                    info.displayName ??
-                    (info.isGuest ? 'Guest (Local Only)' : info.scope),
-                subtitle: info.scope == activeScope
-                    ? 'Active on screen'
-                    : 'Tap to switch without mixing histories',
-                highlight: info.scope == activeScope,
-                onTap: _busy || info.scope == activeScope
-                    ? null
-                    : () => _switchToContainer(info),
+                icon: Icons.switch_account_outlined,
+                title: 'Use another Google account',
+                subtitle: isGoogleConnected
+                    ? 'Sign in separately without overwriting existing saved accounts'
+                    : 'Connect or restore a Google Vault without overwriting saved accounts',
+                onTap: _busy ? null : _connectAnotherGoogleAccount,
               ),
-            const SizedBox(height: 8),
-          ],
-          _VaultOptionTile(
-            colors: c,
-            icon: Icons.switch_account_outlined,
-            title: 'Use another Google account',
-            subtitle:
-                'Sign in separately without overwriting existing saved accounts',
-            onTap: _busy ? null : _connectAnotherGoogleAccount,
+              if (isGoogleConnected) ...[
+                _VaultOptionTile(
+                  colors: c,
+                  icon: Icons.drive_file_move_outlined,
+                  title: 'Move history to another Google account',
+                  subtitle:
+                      'Copy and verify your history to Account B while keeping original safe',
+                  onTap: _busy ? null : () => _transferOrMerge(samePersonMerge: false),
+                ),
+                _VaultOptionTile(
+                  colors: c,
+                  icon: Icons.merge_type_rounded,
+                  title: 'Combine two Google accounts (Same person)',
+                  subtitle:
+                      'Reconcile another Google Vault belonging to you into this one',
+                  onTap: _busy ? null : () => _transferOrMerge(samePersonMerge: true),
+                ),
+                _VaultOptionTile(
+                  colors: c,
+                  icon: Icons.link_off_rounded,
+                  title: 'Disconnect Google Vault',
+                  subtitle: 'Keep all phone history and leave Cloud Vault untouched',
+                  onTap: _busy ? null : _disconnectKeepLocal,
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  'DESTRUCTIVE REMOVAL',
+                  style: GoogleFonts.dmSans(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 1.1,
+                    color: const Color(0xFFD94F6E).withValues(alpha: 0.8),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                _VaultOptionTile(
+                  colors: c,
+                  icon: Icons.phonelink_erase_outlined,
+                  title: 'Remove copy from this phone only',
+                  subtitle: 'Clear this phone copy while keeping Cloud Vault intact',
+                  destructive: true,
+                  onTap: _busy ? null : _removeLocalCopyOnly,
+                ),
+                _VaultOptionTile(
+                  colors: c,
+                  icon: Icons.cloud_off_outlined,
+                  title: 'Delete Cloud Vault only',
+                  subtitle: 'Remove cloud backup while preserving everything on phone',
+                  destructive: true,
+                  onTap: _busy ? null : _deleteCloudOnly,
+                ),
+                _VaultOptionTile(
+                  colors: c,
+                  icon: Icons.delete_forever_outlined,
+                  title: 'Delete Phone & Cloud data',
+                  subtitle: 'Deletes Cloud Vault first, then clears local copy',
+                  destructive: true,
+                  onTap: _busy ? null : _deleteEverywhere,
+                ),
+              ],
+            ],
           ),
-          if (isGoogleConnected) ...[
-            _VaultOptionTile(
-              colors: c,
-              icon: Icons.drive_file_move_outlined,
-              title: 'Move history to another Google account',
-              subtitle:
-                  'Copy and verify your history to Account B while keeping original safe',
-              onTap: _busy ? null : () => _transferOrMerge(samePersonMerge: false),
-            ),
-            _VaultOptionTile(
-              colors: c,
-              icon: Icons.merge_type_rounded,
-              title: 'Combine two Google accounts (Same person)',
-              subtitle:
-                  'Reconcile another Google Vault belonging to you into this one',
-              onTap: _busy ? null : () => _transferOrMerge(samePersonMerge: true),
-            ),
-            const SizedBox(height: 8),
-            _VaultOptionTile(
-              colors: c,
-              icon: Icons.link_off_rounded,
-              title: 'Disconnect Google Vault',
-              subtitle: 'Keep all phone history and leave Cloud Vault untouched',
-              onTap: _busy ? null : _disconnectKeepLocal,
-            ),
-            _VaultOptionTile(
-              colors: c,
-              icon: Icons.phonelink_erase_outlined,
-              title: 'Remove copy from this phone only',
-              subtitle: 'Clear this phone copy while keeping Cloud Vault intact',
-              destructive: true,
-              onTap: _busy ? null : _removeLocalCopyOnly,
-            ),
-            _VaultOptionTile(
-              colors: c,
-              icon: Icons.cloud_off_outlined,
-              title: 'Delete Cloud Vault only',
-              subtitle: 'Remove cloud backup while preserving everything on phone',
-              destructive: true,
-              onTap: _busy ? null : _deleteCloudOnly,
-            ),
-            _VaultOptionTile(
-              colors: c,
-              icon: Icons.delete_forever_outlined,
-              title: 'Delete Phone & Cloud data',
-              subtitle: 'Deletes Cloud Vault first, then clears local copy',
-              destructive: true,
-              onTap: _busy ? null : _deleteEverywhere,
-            ),
-          ],
-        ],
-      ),
+        );
+      },
     );
   }
 }

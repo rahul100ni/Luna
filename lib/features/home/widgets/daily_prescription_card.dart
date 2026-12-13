@@ -58,7 +58,7 @@ class _DailyPrescriptionCardState extends ConsumerState<DailyPrescriptionCard>
     DateTime? lastPeriod,
     bool hasAnchor,
   ) {
-    final now = DateTime.now().toCalendarDate();
+    final now = CycleEngine.currentNow().toCalendarDate();
     final recentParts = <String>[];
     for (int i = 1; i <= 3; i++) {
       final d = now.addCalendarDays(-i);
@@ -142,8 +142,29 @@ class _DailyPrescriptionCardState extends ConsumerState<DailyPrescriptionCard>
         final map = jsonDecode(cached) as Map<String, dynamic>;
         final decoded = DailyPrescription.fromMap(map);
         if (!decoded.isFallback) {
+          final aligned = DailyPrescription(
+            headline: DeepSeekService.alignResponseCycleReferences(
+              decoded.headline,
+              hasCycleAnchor: hasAnchor,
+              dayOfCycle: day,
+              phase: phase,
+              isCalibrating: isCalibrating,
+            ),
+            biologicalBrief: DeepSeekService.alignResponseCycleReferences(
+              decoded.biologicalBrief,
+              hasCycleAnchor: hasAnchor,
+              dayOfCycle: day,
+              phase: phase,
+              isCalibrating: isCalibrating,
+            ),
+            focusAndPacing: decoded.focusAndPacing,
+            movementCue: decoded.movementCue,
+            somaticReset: decoded.somaticReset,
+            cues: decoded.cues,
+            isFallback: false,
+          );
           setState(() {
-            _prescription = decoded;
+            _prescription = aligned;
             _expanded = false;
           });
           return;
@@ -230,8 +251,29 @@ class _DailyPrescriptionCardState extends ConsumerState<DailyPrescriptionCard>
           final map = jsonDecode(cached) as Map<String, dynamic>;
           final decoded = DailyPrescription.fromMap(map);
           if (!decoded.isFallback) {
+            final aligned = DailyPrescription(
+              headline: DeepSeekService.alignResponseCycleReferences(
+                decoded.headline,
+                hasCycleAnchor: hasAnchor,
+                dayOfCycle: day,
+                phase: phase,
+                isCalibrating: isCalibrating,
+              ),
+              biologicalBrief: DeepSeekService.alignResponseCycleReferences(
+                decoded.biologicalBrief,
+                hasCycleAnchor: hasAnchor,
+                dayOfCycle: day,
+                phase: phase,
+                isCalibrating: isCalibrating,
+              ),
+              focusAndPacing: decoded.focusAndPacing,
+              movementCue: decoded.movementCue,
+              somaticReset: decoded.somaticReset,
+              cues: decoded.cues,
+              isFallback: false,
+            );
             if (mounted) {
-              setState(() => _prescription = decoded);
+              setState(() => _prescription = aligned);
             }
             return;
           }
@@ -343,6 +385,7 @@ class _DailyPrescriptionCardState extends ConsumerState<DailyPrescriptionCard>
 
   @override
   Widget build(BuildContext context) {
+    ref.watch(currentCalendarDateProvider);
     final profile = ref.watch(profileProvider);
     final cycleState = ref.watch(cycleStateProvider);
     final hasCycleAnchor = ref.watch(hasCycleAnchorProvider);

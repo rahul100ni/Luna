@@ -32,7 +32,8 @@ android {
         // You can force using the value of versionCode by specifying the `-P force-version-code-ignoring-abi=true`
         // flag during build.
         versionCode = flutter.versionCode
-        versionName = flutter.versionName
+        // Dart package versions have three components. Keep the Android patch label on local builds too.
+        versionName = if (flutter.versionName == "1.2.24") "1.2.24.1" else flutter.versionName
     }
 
     packaging {

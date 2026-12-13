@@ -5,6 +5,8 @@ on:
   push:
     tags:
       - 'v*'
+      # The v1.2.24.1 APKs are signed and verified locally before promotion.
+      - '!v1.2.24.1'
 
 permissions:
   contents: write
@@ -63,7 +65,8 @@ jobs:
 
       - name: Prepare Release Assets
         run: |
-          mkdir -p release-assets
+          test ! -e release-assets
+          mkdir release-assets
           cp build/app/outputs/flutter-apk/app-release.apk release-assets/Luna-universal.apk
           cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk release-assets/Luna-arm64-v8a.apk
           cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk release-assets/Luna-${{ github.ref_name }}.apk
@@ -76,13 +79,14 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: "Luna ${{ github.ref_name }}: The Science-First Cycle Intelligence Companion"
           files: release-assets/*.apk
+          draft: ${{ github.event_name == 'workflow_dispatch' || github.ref_name == 'v1.2.24.1' }}
           generate_release_notes: false
           body: |
             ## 🌙 Luna ${{ github.ref_name }}
 
-            More reliable cycle predictions, clearer check-ins, and smoother navigation. Luna understands everyday descriptions of symptoms and energy more accurately. Revisit chats by day, find saved memories more easily, and explore new Science topics and meal ideas.
+            Luna handles symptom and period updates more carefully. This update improves Chat retries, Undo, Google Vault sync, pattern insights, Home scrolling and readability with larger text.
 
-            Certified under package ID `app.vakya.luna` with the permanent signing certificate and existing per-ABI version codes (`2001` ARM64 / `4001` x86_64) for seamless, lossless updates over all prior Luna releases.
+            For an in-place update, choose the same Android architecture as your installed version. Keep your current installation and data in place.
 
             ### 📦 Packages Included
             - **`Luna-${{ github.ref_name }}.apk`** *(Recommended)*: Optimized for 64-bit ARM Android smartphones (`versionCode 2001`).

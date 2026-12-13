@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:ffi' show Abi;
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -10,19 +11,47 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../../core/constants/phase_constants.dart';
 import '../../core/services/admin_auth_service.dart';
+import '../../core/services/deepseek_service.dart';
 import '../../core/services/storage_service.dart';
 import '../../core/services/telemetry_service.dart';
 import '../../core/theme/luna_tokens.dart';
 import 'admin_pin_ui.dart';
+
+enum _AiKeyConfigState {
+  checking,
+  configured,
+  notConfigured,
+  unableToCheck,
+}
 
 // ── Firebase Realtime Database REST endpoints ────────────────────────────────
 const _dbBase =
     'https://luna-8ce40-default-rtdb.asia-southeast1.firebasedatabase.app/luna/versions';
 
 class VersionManagerScreen extends StatefulWidget {
+  // Older listings use the ARM64 alias. A split installation must stay on
+  // its own ABI to keep the Android version code unchanged on rollback.
+  static String apkUrlForAbi(String url, Abi abi) {
+    const base = 'https://github.com/rahul100ni/Luna/releases/download/';
+    const releases = {'stable-1.2.24': 'v1.2.24', 'v1.2.24.1': 'v1.2.24.1'};
+    for (final tag in releases.entries) {
+      final dir = '$base${tag.key}/';
+      if (url != '${dir}Luna-${tag.value}.apk' &&
+          url != '${dir}Luna-arm64-v8a.apk') {
+        continue;
+      }
+      if (abi == Abi.androidX64) return '${dir}Luna-x86_64.apk';
+      if (abi == Abi.androidArm) return '${dir}Luna-armeabi-v7a.apk';
+    }
+    return url;
+  }
+
   final PhaseColors colors;
   final VoidCallback onClose;
   final String? installedVersionOverride;
+
+  @visibleForTesting
+  static http.Client? rtdbClientOverride;
 
   const VersionManagerScreen({
     super.key,
@@ -54,7 +83,11 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
   // Remote API Key state
   final _apiKeyCtrl = TextEditingController();
   bool _loadingApiKey = false;
+  bool _savingApiKey = false;
   bool _obscureKey = true;
+  _AiKeyConfigState _aiKeyState = _AiKeyConfigState.checking;
+  String _aiKeyMaskedHint = '';
+  String? _aiKeyStatusError;
 
   // Add Version Form state
   bool _showAddForm = false;
@@ -103,9 +136,7 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
       HapticFeedback.heavyImpact();
 
       if (_isAdmin) {
-        AdminAuthService.lock();
-        setState(() => _isAdmin = false);
-        _showSnack('Admin Mode Closed');
+        _showSnack('Admin Mode is already active. Use Lock Session to close.');
         return;
       }
 
@@ -155,30 +186,30 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
       return;
     }
     setState(() => _loadingMetrics = true);
-    TokenMetrics metrics = TokenMetrics.empty();
+    TokenMetrics metrics;
     try {
-      final rawEvents = await AdminAuthService.fetchTelemetryEvents();
-      if (rawEvents != null) {
-        int totalTokens = 0;
-        int totalRequests = 0;
-        for (final val in rawEvents.values) {
-          if (val is Map) {
-            totalRequests++;
-            totalTokens += (val['tokens'] as num?)?.toInt() ?? 0;
-          }
+      if (AdminAuthService.hasConfiguredGateway) {
+        final result = await AdminAuthService.fetchTelemetryResult();
+        if (!mounted) return;
+        if (result.authExpired || !AdminAuthService.isUnlocked) {
+          _relockOnAuthFailure(401);
+          return;
         }
-        metrics = TokenMetrics(
-          todayTokens: 0,
-          weekTokens: totalTokens,
-          totalTokens: totalTokens,
-          todayRequests: 0,
-          totalRequests: totalRequests,
-          estimatedCostUsd: (totalTokens / 1000000.0) * 0.28,
-        );
-      } else if (!AdminAuthService.hasConfiguredGateway) {
+        if (result.reachable) {
+          metrics = result.events == null || result.events!.isEmpty
+              ? TokenMetrics.empty()
+              : TelemetryService.aggregateEvents(result.events!);
+        } else {
+          metrics = TokenMetrics.unavailable(
+            result.error ?? 'Unable to load usage metrics right now.',
+          );
+        }
+      } else {
         metrics = await TelemetryService.fetchTokenMetrics();
       }
-    } catch (_) {}
+    } catch (_) {
+      metrics = TokenMetrics.unavailable('Unable to load usage metrics right now.');
+    }
     if (mounted) {
       setState(() {
         _metrics = metrics;
@@ -190,19 +221,43 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
   // ── Fetch Server AI Config Status (Never exposes plaintext key) ───────────
   Future<void> _fetchRemoteKey() async {
     if (!AdminAuthService.isUnlocked) return;
-    setState(() => _loadingApiKey = true);
+    setState(() {
+      _loadingApiKey = true;
+      _aiKeyState = _AiKeyConfigState.checking;
+      _aiKeyStatusError = null;
+    });
     try {
-      final cfg = await AdminAuthService.fetchAiConfigStatus();
+      final cfg = await AdminAuthService.fetchAiConfigStatusResult();
       if (!mounted) return;
-      if (cfg == null && !AdminAuthService.isUnlocked) {
+      if (cfg.authExpired || !AdminAuthService.isUnlocked) {
         _relockOnAuthFailure(401);
         return;
       }
-      if (cfg != null && cfg.hasApiKey) {
-        _apiKeyCtrl.clear();
+      setState(() {
+        if (!cfg.reachable) {
+          _aiKeyState = _AiKeyConfigState.unableToCheck;
+          _aiKeyMaskedHint = '';
+          _aiKeyStatusError = cfg.error ?? 'Unable to verify server AI key.';
+        } else if (cfg.hasApiKey) {
+          _aiKeyState = _AiKeyConfigState.configured;
+          _aiKeyMaskedHint = cfg.maskedKey;
+          _aiKeyStatusError = null;
+        } else {
+          _aiKeyState = _AiKeyConfigState.notConfigured;
+          _aiKeyMaskedHint = '';
+          _aiKeyStatusError = null;
+        }
+      });
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _aiKeyState = _AiKeyConfigState.unableToCheck;
+          _aiKeyStatusError = 'Unable to check server AI key.';
+        });
       }
-    } catch (_) {}
-    if (mounted) setState(() => _loadingApiKey = false);
+    } finally {
+      if (mounted) setState(() => _loadingApiKey = false);
+    }
   }
 
   // ── Update Server AI Provider Key (Admin Only) ────────────────────────────
@@ -213,27 +268,37 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
       return;
     }
     final key = _apiKeyCtrl.text.trim();
-    if (key.length < 10) {
-      _showSnack('Please enter a valid API key');
+    if (key.isEmpty && _aiKeyState == _AiKeyConfigState.configured) {
+      _showSnack('Current server AI key kept unchanged. Paste a new key only to replace it.');
+      return;
+    }
+    if (key.length < 10 || RegExp(r'\s').hasMatch(key)) {
+      _showSnack('Please enter a valid API key without spaces');
       return;
     }
 
-    setState(() => _loadingApiKey = true);
+    setState(() => _savingApiKey = true);
     try {
-      final ok = await AdminAuthService.updateAiApiKey(key);
+      final res = await AdminAuthService.updateAiApiKeyDetailed(key);
       if (!mounted) return;
-      if (!AdminAuthService.isUnlocked) {
+      if (res.authExpired || !AdminAuthService.isUnlocked) {
         _relockOnAuthFailure(401);
         return;
       }
-      if (ok) {
+      if (res.ok) {
+        DeepSeekService.setApiKey(key);
         _apiKeyCtrl.clear();
-        _showSnack('Server AI key updated securely ✓');
+        setState(() {
+          _aiKeyState = _AiKeyConfigState.configured;
+          _aiKeyMaskedHint = res.maskedKey;
+          _aiKeyStatusError = null;
+        });
+        _showSnack('Server AI key updated and active on this device ✓');
       } else {
-        _showSnack('Failed to update server AI key');
+        _showSnack(res.error ?? 'Failed to update server AI key');
       }
     } finally {
-      if (mounted) setState(() => _loadingApiKey = false);
+      if (mounted) setState(() => _savingApiKey = false);
     }
   }
 
@@ -246,7 +311,7 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
 
   // ── Open Link in External Browser ────────────────────────────────────────
   Future<void> _openInBrowser(String url) async {
-    final trimmed = url.trim();
+    final trimmed = VersionManagerScreen.apkUrlForAbi(url.trim(), Abi.current());
     if (!_isValidHttpUrl(trimmed)) {
       _showSnack('Please enter a valid http/https URL');
       return;
@@ -310,33 +375,37 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
     });
     try {
       if (AdminAuthService.hasConfiguredGateway) {
-        final gatewayList = await AdminAuthService.fetchPublicVersions();
-        if (!mounted) return;
-        if (gatewayList != null) {
-          final parsed = gatewayList
-              .map((v) => _VersionEntry(
-                    id: v['id']?.toString() ?? '',
-                    version: v['version']?.toString().trim() ?? '',
-                    description: v['notes']?.toString() ??
-                        v['description']?.toString() ??
-                        '',
-                    url: v['url']?.toString().trim() ?? '',
-                    date: v['createdAt']?.toString() ??
-                        v['date']?.toString() ??
-                        '',
-                  ))
-              .where((e) => e.version.isNotEmpty || e.url.isNotEmpty)
-              .toList();
-          _sortVersionsDescending(parsed);
-          setState(() {
-            _versions = parsed;
-            _loading = false;
-          });
-          return;
+        try {
+          final gatewayList = await AdminAuthService.fetchPublicVersions();
+          if (!mounted) return;
+          if (gatewayList != null) {
+            final parsed = gatewayList
+                .map((v) => _VersionEntry(
+                      id: v['id']?.toString() ?? '',
+                      version: v['version']?.toString().trim() ?? '',
+                      description: v['notes']?.toString() ??
+                          v['description']?.toString() ??
+                          '',
+                      url: v['url']?.toString().trim() ?? '',
+                      date: v['createdAt']?.toString() ??
+                          v['date']?.toString() ??
+                          '',
+                    ))
+                .where((e) => e.version.isNotEmpty || e.url.isNotEmpty)
+                .toList();
+            _sortVersionsDescending(parsed);
+            setState(() {
+              _versions = parsed;
+              _loading = false;
+            });
+            return;
+          }
+        } catch (_) {
+          // Seamlessly fall back to Firebase RTDB read for public updates.
         }
       }
-      final res = await http
-          .get(Uri.parse('$_dbBase.json'))
+      final getFn = VersionManagerScreen.rtdbClientOverride?.get ?? http.get;
+      final res = await getFn(Uri.parse('$_dbBase.json'))
           .timeout(const Duration(seconds: 10));
 
       if (!mounted) return;
@@ -567,7 +636,8 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
   // ── Download + install APK ────────────────────────────────────────────────
   Future<void> _downloadAndInstall(_VersionEntry ver) async {
     if (_isDownloading) return;
-    final trimmedUrl = ver.url.trim();
+    final trimmedUrl =
+        VersionManagerScreen.apkUrlForAbi(ver.url.trim(), Abi.current());
     if (!_isValidHttpUrl(trimmedUrl)) {
       _showSnack('Invalid APK download URL');
       return;
@@ -879,11 +949,16 @@ class _VersionManagerScreenState extends State<VersionManagerScreen> {
                     // 2. Active Remote API Key Management
                     _AdminApiKeyCard(
                       ctrl: _apiKeyCtrl,
-                      loading: _loadingApiKey,
+                      loadingStatus: _loadingApiKey,
+                      saving: _savingApiKey,
+                      keyState: _aiKeyState,
+                      maskedHint: _aiKeyMaskedHint,
+                      statusError: _aiKeyStatusError,
                       obscure: _obscureKey,
                       colors: c,
                       onToggleObscure: () =>
                           setState(() => _obscureKey = !_obscureKey),
+                      onRefreshStatus: _fetchRemoteKey,
                       onSave: _saveRemoteKey,
                     ),
                     const SizedBox(height: 16),
@@ -1209,7 +1284,48 @@ class _AdminTelemetryCard extends StatelessWidget {
           ),
           const SizedBox(height: 14),
 
-          if (stacked)
+          if (!metrics.isAvailable)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: const Color(0xFFD94F6E).withValues(alpha: 0.1),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: const Color(0xFFD94F6E).withValues(alpha: 0.28),
+                ),
+              ),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.cloud_off_rounded,
+                    size: 17,
+                    color: Color(0xFFFF9DB2),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      metrics.unavailableReason ??
+                          'Usage telemetry is currently unavailable.',
+                      style: LunaTypography.body(
+                        const Color(0xFFFFC1CE),
+                        fontSize: 12,
+                        height: 1.35,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  TextButton(
+                    onPressed: loading ? null : onRefresh,
+                    child: Text(
+                      'Retry',
+                      style: LunaTypography.label(adminGold, fontSize: 12),
+                    ),
+                  ),
+                ],
+              ),
+            )
+          else if (stacked)
             Column(
               children: [
                 _MetricRowTile(
@@ -1223,7 +1339,7 @@ class _AdminTelemetryCard extends StatelessWidget {
                 _MetricRowTile(
                   title: 'THIS WEEK',
                   value: _formatNum(metrics.weekTokens),
-                  subtitle: 'past 7 days',
+                  subtitle: 'past 7 days · ${metrics.weekRequests} req',
                   accentColor: c.accent,
                   colors: c,
                 ),
@@ -1231,7 +1347,8 @@ class _AdminTelemetryCard extends StatelessWidget {
                 _MetricRowTile(
                   title: 'ALL-TIME',
                   value: _formatNum(metrics.totalTokens),
-                  subtitle: '~\$${metrics.estimatedCostUsd.toStringAsFixed(3)}',
+                  subtitle:
+                      '~\$${metrics.estimatedCostUsd.toStringAsFixed(3)} · ${metrics.totalRequests} req',
                   accentColor: const Color(0xFF6BBF9B),
                   colors: c,
                 ),
@@ -1256,18 +1373,18 @@ class _AdminTelemetryCard extends StatelessWidget {
                     child: _MetricTile(
                       title: 'THIS WEEK',
                       value: _formatNum(metrics.weekTokens),
-                      subtitle: 'past 7 days',
+                      subtitle: '7d · ${metrics.weekRequests} req',
                       accentColor: c.accent,
                       colors: c,
                     ),
                   ),
-                  const SizedBox(height: 8),
+                  const SizedBox(width: 8),
                   Expanded(
                     child: _MetricTile(
                       title: 'ALL-TIME',
                       value: _formatNum(metrics.totalTokens),
                       subtitle:
-                          '~\$${metrics.estimatedCostUsd.toStringAsFixed(3)}',
+                          '~\$${metrics.estimatedCostUsd.toStringAsFixed(3)} · ${metrics.totalRequests} req',
                       accentColor: const Color(0xFF6BBF9B),
                       colors: c,
                     ),
@@ -1406,24 +1523,62 @@ class _MetricTile extends StatelessWidget {
 // ── Admin API Key Card ────────────────────────────────────────────────────────
 class _AdminApiKeyCard extends StatelessWidget {
   final TextEditingController ctrl;
-  final bool loading;
+  final bool loadingStatus;
+  final bool saving;
+  final _AiKeyConfigState keyState;
+  final String maskedHint;
+  final String? statusError;
   final bool obscure;
   final PhaseColors colors;
   final VoidCallback onToggleObscure;
+  final VoidCallback onRefreshStatus;
   final VoidCallback onSave;
 
   const _AdminApiKeyCard({
     required this.ctrl,
-    required this.loading,
+    required this.loadingStatus,
+    required this.saving,
+    required this.keyState,
+    required this.maskedHint,
+    this.statusError,
     required this.obscure,
     required this.colors,
     required this.onToggleObscure,
+    required this.onRefreshStatus,
     required this.onSave,
   });
 
   @override
   Widget build(BuildContext context) {
     final c = colors;
+    final (statusLabel, statusDetail, statusColor, statusIcon) = switch (keyState) {
+      _AiKeyConfigState.checking => (
+          'Checking...',
+          'Verifying server key state',
+          c.accent,
+          Icons.sync_rounded,
+        ),
+      _AiKeyConfigState.configured => (
+          'Configured',
+          maskedHint.isNotEmpty
+              ? 'Active key on server: $maskedHint'
+              : 'Active key is configured on server (hidden for security)',
+          const Color(0xFF4CAF88),
+          Icons.check_circle_outline_rounded,
+        ),
+      _AiKeyConfigState.notConfigured => (
+          'Not configured',
+          'No DeepSeek API key is saved on the server yet.',
+          const Color(0xFFF2B43A),
+          Icons.warning_amber_rounded,
+        ),
+      _AiKeyConfigState.unableToCheck => (
+          'Unable to check',
+          statusError ?? 'Could not reach server to check AI configuration.',
+          const Color(0xFFD94F6E),
+          Icons.cloud_off_rounded,
+        ),
+    };
 
     return Container(
       padding: const EdgeInsets.all(16),
@@ -1453,15 +1608,58 @@ class _AdminApiKeyCard extends StatelessWidget {
                   style: LunaTypography.cardTitle(c.onSurface, fontSize: 19),
                 ),
               ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                decoration: BoxDecoration(
+                  color: statusColor.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(LunaTokens.radiusPill),
+                  border: Border.all(color: statusColor.withValues(alpha: 0.32)),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(statusIcon, size: 12, color: statusColor),
+                    const SizedBox(width: 5),
+                    Text(
+                      statusLabel,
+                      style: LunaTypography.label(
+                        statusColor,
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             ],
           ),
-          const SizedBox(height: 4),
-          Text(
-            'Syncs via Firebase RTDB to all app users without exposing keys in git',
-            style: GoogleFonts.dmSans(
-                fontSize: 11, color: c.onSurface.withValues(alpha: 0.45)),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  statusDetail,
+                  style: GoogleFonts.dmSans(
+                    fontSize: 11.5,
+                    color: c.onSurface.withValues(alpha: 0.64),
+                  ),
+                ),
+              ),
+              if (keyState == _AiKeyConfigState.unableToCheck)
+                TextButton(
+                  onPressed: loadingStatus ? null : onRefreshStatus,
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
+                  child: Text(
+                    'Retry',
+                    style: LunaTypography.label(c.accent, fontSize: 11.5),
+                  ),
+                ),
+            ],
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 10),
           TextField(
             controller: ctrl,
             obscureText: obscure,
@@ -1475,9 +1673,11 @@ class _AdminApiKeyCard extends StatelessWidget {
               focusedBorder: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(12),
                   borderSide: BorderSide(color: c.accent, width: 1.5)),
-              hintText: 'Enter API key',
+              hintText: keyState == _AiKeyConfigState.configured
+                  ? 'Replace active key (leave blank to keep current)'
+                  : 'Enter DeepSeek API key',
               hintStyle: TextStyle(
-                  fontSize: 12, color: c.onSurface.withValues(alpha: 0.3)),
+                  fontSize: 12, color: c.onSurface.withValues(alpha: 0.38)),
               contentPadding:
                   const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
               suffixIcon: IconButton(
@@ -1492,7 +1692,7 @@ class _AdminApiKeyCard extends StatelessWidget {
           ),
           const SizedBox(height: 10),
           GestureDetector(
-            onTap: loading ? null : onSave,
+            onTap: saving ? null : onSave,
             child: Container(
               width: double.infinity,
               padding: const EdgeInsets.symmetric(vertical: 10),
@@ -1502,14 +1702,16 @@ class _AdminApiKeyCard extends StatelessWidget {
                 border: Border.all(color: c.primary.withValues(alpha: 0.4)),
               ),
               child: Center(
-                child: loading
+                child: saving
                     ? const SizedBox(
                         width: 14,
                         height: 14,
                         child: CircularProgressIndicator(
                             strokeWidth: 2, color: Colors.white))
                     : Text(
-                        'Sync Key to All Devices',
+                        keyState == _AiKeyConfigState.configured
+                            ? 'Replace Server Key'
+                            : 'Save Key to Server',
                         style: LunaTypography.label(
                             c.accent,
                             fontSize: 12.5,

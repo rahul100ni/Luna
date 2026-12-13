@@ -12,15 +12,40 @@ import 'luna_ai_orchestrator.dart';
 import 'science_library_service.dart';
 import 'package:uuid/uuid.dart';
 
+class AiRequestDiagnostics {
+  final bool success;
+  final int? statusCode;
+  final String? failureKind;
+  final String? userMessage;
+  final bool refreshedKey;
+
+  const AiRequestDiagnostics({
+    required this.success,
+    this.statusCode,
+    this.failureKind,
+    this.userMessage,
+    this.refreshedKey = false,
+  });
+}
+
 class DeepSeekService {
   static String? _inMemoryApiKey;
+  static Future<String?>? _syncInFlight;
+  static AiRequestDiagnostics lastDiagnostics =
+      const AiRequestDiagnostics(success: true);
 
   @visibleForTesting
   static http.Client? clientOverride;
 
+  @visibleForTesting
+  static Future<String?> Function()? remoteKeyFetchOverride;
+
   static void resetForTest() {
     _inMemoryApiKey = null;
+    _syncInFlight = null;
     clientOverride = null;
+    remoteKeyFetchOverride = null;
+    lastDiagnostics = const AiRequestDiagnostics(success: true);
   }
 
   static String get apiKey {
@@ -35,18 +60,136 @@ class DeepSeekService {
   static bool get hasApiKey => apiKey.isNotEmpty;
 
   static void setApiKey(String key) {
-    _inMemoryApiKey = key.trim();
-    StorageService.setDeepSeekApiKey(_inMemoryApiKey!);
+    final cleaned = key.trim();
+    if (cleaned.isEmpty) {
+      _inMemoryApiKey = null;
+      StorageService.setDeepSeekApiKey('');
+      return;
+    }
+    if (RegExp(r'\s').hasMatch(cleaned)) return;
+    _inMemoryApiKey = cleaned;
+    StorageService.setDeepSeekApiKey(cleaned);
   }
 
-  /// Syncs the active API key directly from Firebase RTDB (/luna/config/apiKey).
-  static Future<void> syncApiKeyFromRemote() async {
-    try {
-      final remoteKey = await TelemetryService.fetchRemoteApiKey();
-      if (remoteKey != null && remoteKey.isNotEmpty) {
-        setApiKey(remoteKey);
+  /// Syncs the active API key from Firebase RTDB (`/luna/config/apiKey`),
+  /// coalescing concurrent callers so startup warm-up and first AI request share one read.
+  static Future<String?> syncApiKeyFromRemote({bool forceRefresh = false}) {
+    if (!forceRefresh && hasApiKey && remoteKeyFetchOverride == null) {
+      return Future.value(apiKey);
+    }
+    if (!forceRefresh && _syncInFlight != null) {
+      return _syncInFlight!;
+    }
+    final future = () async {
+      try {
+        final rawRemote = remoteKeyFetchOverride != null
+            ? await remoteKeyFetchOverride!()
+            : await TelemetryService.fetchRemoteApiKey();
+        final remoteKey = rawRemote?.trim();
+        if (remoteKey != null &&
+            remoteKey.isNotEmpty &&
+            !RegExp(r'\s').hasMatch(remoteKey)) {
+          setApiKey(remoteKey);
+          return remoteKey;
+        }
+      } catch (_) {}
+      return hasApiKey ? apiKey : null;
+    }();
+    _syncInFlight = future.whenComplete(() {
+      if (identical(_syncInFlight, future)) {
+        _syncInFlight = null;
       }
-    } catch (_) {}
+    });
+    return _syncInFlight!;
+  }
+
+  static Future<http.Response?> _postWithKeyRecovery({
+    required Map<String, dynamic> payload,
+    required Duration timeout,
+  }) async {
+    if (!hasApiKey) {
+      if (clientOverride == null || remoteKeyFetchOverride != null) {
+        await syncApiKeyFromRemote();
+      }
+    }
+    if (!hasApiKey) {
+      lastDiagnostics = const AiRequestDiagnostics(
+        success: false,
+        failureKind: 'missing_key',
+        userMessage: 'Luna AI could not fetch configuration yet. Check internet and try again.',
+      );
+      return null;
+    }
+
+    final postFn = clientOverride?.post ?? http.post;
+    Future<http.Response> sendOnce() => postFn(
+          Uri.parse(_effectiveChatEndpoint),
+          headers: _chatHeaders,
+          body: jsonEncode(payload),
+        ).timeout(timeout);
+
+    var refreshedKey = false;
+    try {
+      var response = await sendOnce();
+      if ((response.statusCode == 401 || response.statusCode == 403) &&
+          (clientOverride == null || remoteKeyFetchOverride != null)) {
+        final previousKey = apiKey;
+        final refreshed = await syncApiKeyFromRemote(forceRefresh: true);
+        if (refreshed != null && refreshed.isNotEmpty && refreshed != previousKey) {
+          refreshedKey = true;
+          response = await sendOnce();
+        }
+      }
+
+      if (response.statusCode == 200) {
+        lastDiagnostics = AiRequestDiagnostics(
+          success: true,
+          statusCode: 200,
+          refreshedKey: refreshedKey,
+        );
+      } else {
+        lastDiagnostics = AiRequestDiagnostics(
+          success: false,
+          statusCode: response.statusCode,
+          failureKind: _classifyHttpFailure(response.statusCode),
+          userMessage: _friendlyHttpErrorMessage(response.statusCode),
+          refreshedKey: refreshedKey,
+        );
+      }
+      return response;
+    } catch (e) {
+      final isTimeout = e.toString().contains('TimeoutException');
+      lastDiagnostics = AiRequestDiagnostics(
+        success: false,
+        failureKind: isTimeout ? 'timeout' : 'network_error',
+        userMessage: isTimeout
+            ? 'Luna took too long to reply. Tap retry in a moment.'
+            : 'Offline or unable to reach Luna right now.',
+        refreshedKey: refreshedKey,
+      );
+      return null;
+    }
+  }
+
+  static String _classifyHttpFailure(int code) {
+    if (code == 401 || code == 403) return 'auth_error';
+    if (code == 402) return 'quota_or_billing';
+    if (code == 429) return 'rate_limited';
+    if (code >= 500) return 'provider_unavailable';
+    return 'http_error';
+  }
+
+  static String _friendlyHttpErrorMessage(int code) {
+    if (code == 401 || code == 403) {
+      return 'Luna AI key needs an update from Admin or server.';
+    }
+    if (code == 402 || code == 429) {
+      return 'Luna AI is temporarily busy right now. Please try again shortly.';
+    }
+    if (code >= 500) {
+      return 'Luna AI service is temporarily unavailable ($code). Please try again.';
+    }
+    return 'Luna couldn\'t connect right now (HTTP $code).';
   }
 
   static const String _baseUrl = 'https://api.deepseek.com/chat/completions';
@@ -73,6 +216,152 @@ class DeepSeekService {
     return cleaned;
   }
 
+
+  static String _formatLocalDayKey(DateTime dt) {
+    final local = dt.toLocal();
+    return '${local.year.toString().padLeft(4, '0')}-'
+        '${local.month.toString().padLeft(2, '0')}-'
+        '${local.day.toString().padLeft(2, '0')}';
+  }
+
+  /// Ensures present-tense cycle day and phase references in generated or cached
+  /// Luna responses agree with the authoritative [CycleEngine] state while keeping
+  /// historical references (e.g. "yesterday on Day 3") and cycle ranges untouched.
+  static String alignResponseCycleReferences(
+    String text, {
+    required bool hasCycleAnchor,
+    required int dayOfCycle,
+    required CyclePhase phase,
+    required bool isCalibrating,
+  }) {
+    if (text.trim().isEmpty || !hasCycleAnchor || dayOfCycle <= 0) {
+      return text;
+    }
+
+    var aligned = text.replaceAllMapped(
+      RegExp(r'\b([Dd]ay)\s+(\d{1,3})\b'),
+      (match) {
+        final full = match.group(0)!;
+        final word = match.group(1)!;
+        final parsed = int.tryParse(match.group(2)!);
+        if (parsed == null || parsed == dayOfCycle || parsed <= 0) {
+          return full;
+        }
+        final start = match.start;
+        final end = match.end;
+        final prefixStart = start > 38 ? start - 38 : 0;
+        final prefix = text.substring(prefixStart, start).toLowerCase();
+        final suffixEnd = (end + 24) <= text.length ? end + 24 : text.length;
+        final suffix = text.substring(end, suffixEnd).toLowerCase();
+
+        // Skip date ranges like "Day 1-5" or "Day 10 to 14" or pluralized references.
+        if (RegExp(r'^\s*(?:-|–|—|to\b|through\b|and\b|or\b|of\s+\d+\s*-)').hasMatch(suffix) ||
+            RegExp(r'\bdays\s*$').hasMatch(prefix)) {
+          return full;
+        }
+
+        // Skip retrospective, future, or recurring-pattern references.
+        if (RegExp(
+          r'\b(?:yesterday|last|previous|past|prior|ago|before|since|from|until|till|around|by|near|every|each|typical|typically|usually|looking\s+back|on\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|mon|tue|wed|thu|fri|sat|sun))\b',
+        ).hasMatch(prefix)) {
+          return full;
+        }
+
+        final isExplicitPresentCue = start < 96 ||
+            RegExp(
+              r'(?:today\s+is|you(?:\x27|\s+a)?re\s+(?:now\s+)?on|currently\s+on|at|cycle|happy|welcome\s+to|menstrual|follicular|ovulatory|luteal|[.!?]\s*|\n\s*)$',
+            ).hasMatch(prefix) ||
+            RegExp(r'^\s*(?:of\s+your|brings|in\s+your|energy|might|is\s+here)').hasMatch(suffix);
+
+        if (isExplicitPresentCue && ((parsed - dayOfCycle).abs() <= 3 || parsed <= 45)) {
+          return '$word $dayOfCycle';
+        }
+        return full;
+      },
+    );
+
+    if (isCalibrating) {
+      aligned = aligned.replaceAllMapped(
+        RegExp(
+          r'\b(?:in\s+)?your\s+(?:ovulatory|early\s+luteal|late\s+luteal|luteal|follicular)\s+phase\b',
+          caseSensitive: false,
+        ),
+        (m) => m.group(0)!.toLowerCase().startsWith('in ')
+            ? 'while your rhythm calibrates'
+            : 'your calibrating cycle',
+      );
+    }
+
+    return aligned;
+  }
+
+  static LunaResponse _alignLunaResponse(
+    LunaResponse resp, {
+    required bool hasCycleAnchor,
+    required int dayOfCycle,
+    required CyclePhase phase,
+    required bool isCalibrating,
+  }) {
+    return LunaResponse(
+      validation: alignResponseCycleReferences(
+        resp.validation,
+        hasCycleAnchor: hasCycleAnchor,
+        dayOfCycle: dayOfCycle,
+        phase: phase,
+        isCalibrating: isCalibrating,
+      ),
+      science: alignResponseCycleReferences(
+        resp.science,
+        hasCycleAnchor: hasCycleAnchor,
+        dayOfCycle: dayOfCycle,
+        phase: phase,
+        isCalibrating: isCalibrating,
+      ),
+      actions: resp.actions,
+      closing: alignResponseCycleReferences(
+        resp.closing,
+        hasCycleAnchor: hasCycleAnchor,
+        dayOfCycle: dayOfCycle,
+        phase: phase,
+        isCalibrating: isCalibrating,
+      ),
+      isError: resp.isError,
+      isFallback: resp.isFallback,
+      errorReason: resp.errorReason,
+      logMap: resp.logMap,
+      autoLogSummary: resp.autoLogSummary,
+    );
+  }
+
+  static DailyPrescription _alignDailyPrescription(
+    DailyPrescription rx, {
+    required bool hasCycleAnchor,
+    required int dayOfCycle,
+    required CyclePhase phase,
+    required bool isCalibrating,
+  }) {
+    return DailyPrescription(
+      headline: alignResponseCycleReferences(
+        rx.headline,
+        hasCycleAnchor: hasCycleAnchor,
+        dayOfCycle: dayOfCycle,
+        phase: phase,
+        isCalibrating: isCalibrating,
+      ),
+      biologicalBrief: alignResponseCycleReferences(
+        rx.biologicalBrief,
+        hasCycleAnchor: hasCycleAnchor,
+        dayOfCycle: dayOfCycle,
+        phase: phase,
+        isCalibrating: isCalibrating,
+      ),
+      focusAndPacing: rx.focusAndPacing,
+      movementCue: rx.movementCue,
+      somaticReset: rx.somaticReset,
+      cues: rx.cues,
+      isFallback: rx.isFallback,
+    );
+  }
 
   static bool _isPostBleedCalibrating({
     required bool hasCycleAnchor,
@@ -160,7 +449,7 @@ class DeepSeekService {
 
     // -- Full temporal calendar reality injection (Bug 2 fix: Luna must never claim date ignorance) --
     {
-      final now = DateTime.now();
+      final now = CycleEngine.currentNow();
       final today = DateTime(now.year, now.month, now.day);
       const weekdays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
       const monthNames = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
@@ -373,7 +662,7 @@ class DeepSeekService {
     required CyclePhase phase,
     required int dayOfCycle,
     required int cycleLength,
-    required MoodLevel mood,
+    MoodLevel? mood,
     int? energyLevel,
     List<String>? symptoms,
     String? additionalContext,
@@ -406,19 +695,6 @@ class DeepSeekService {
       isPhaseCalibratingOverride: isPhaseCalibrating,
     );
 
-    if (!hasApiKey && clientOverride == null) {
-      await syncApiKeyFromRemote();
-    }
-    if (!hasApiKey) {
-      return LunaResponse.smartFallback(
-        hasCycleAnchor: hasCycleAnchor,
-        phase: phase,
-        dayOfCycle: dayOfCycle,
-        mood: mood,
-        symptoms: symptoms,
-        isCalibrating: isCalibrating,
-      );
-    }
     // Enforce daily AI request budget (Bug: previously tracked but never enforced)
     if (!StorageService.canMakeAiRequest) {
       return LunaResponse.smartFallback(
@@ -428,36 +704,44 @@ class DeepSeekService {
         mood: mood,
         symptoms: symptoms,
         isCalibrating: isCalibrating,
+        errorReason: 'Daily AI allowance reached.',
       );
     }
 
-    final cacheKey = 'mood_v2_${dayOfCycle}_${isCalibrating ? 'cal' : phase.index}_${mood.index}_${symptoms?.join(',') ?? ''}';
+    final todayKey = _formatLocalDayKey(CycleEngine.currentNow());
+    final symKey = ([...?symptoms]..sort()).join(',');
+    final cacheKey =
+        'mood_v3_${todayKey}_${hasCycleAnchor}_${cycleLength}_${dayOfCycle}_${isCalibrating ? 'cal' : phase.index}_${mood?.index ?? 'none'}_$symKey';
     final cached = StorageService.getCachedAiResponse(cacheKey);
     if (cached != null) {
       try {
         final parsed = jsonDecode(_cleanJsonString(cached)) as Map<String, dynamic>;
-        return LunaResponse.fromCheckInJson(parsed);
+        return _alignLunaResponse(
+          LunaResponse.fromCheckInJson(parsed),
+          hasCycleAnchor: hasCycleAnchor,
+          dayOfCycle: dayOfCycle,
+          phase: phase,
+          isCalibrating: isCalibrating,
+        );
       } catch (_) {}
     }
 
-    try {
-      final postFn = clientOverride?.post ?? http.post;
-      final response = await postFn(
-        Uri.parse(_effectiveChatEndpoint),
-        headers: _chatHeaders,
-        body: jsonEncode({
-          'model': _model,
-          'messages': [
-            {'role': 'system', 'content': systemPrompt},
-            {'role': 'user', 'content': "How should I navigate how I feel right now?"},
-          ],
-          'response_format': {'type': 'json_object'},
-          'max_tokens': 450,
-          'temperature': 0.7,
-        }),
-      ).timeout(const Duration(seconds: 15));
+    final response = await _postWithKeyRecovery(
+      timeout: const Duration(seconds: 15),
+      payload: {
+        'model': _model,
+        'messages': [
+          {'role': 'system', 'content': systemPrompt},
+          {'role': 'user', 'content': 'How should I navigate how I feel right now?'},
+        ],
+        'response_format': {'type': 'json_object'},
+        'max_tokens': 450,
+        'temperature': 0.7,
+      },
+    );
 
-      if (response.statusCode == 200) {
+    if (response != null && response.statusCode == 200) {
+      try {
         final content = utf8.decode(response.bodyBytes);
         final data = jsonDecode(content) as Map<String, dynamic>;
         final messageContent = data['choices'][0]['message']['content'] as String;
@@ -473,27 +757,33 @@ class DeepSeekService {
         );
         await StorageService.cacheAiResponse(cacheKey, messageContent);
 
-        return LunaResponse.fromCheckInJson(parsed);
-      } else {
-        return LunaResponse.smartFallback(
+        return _alignLunaResponse(
+          LunaResponse.fromCheckInJson(parsed),
           hasCycleAnchor: hasCycleAnchor,
-          phase: phase,
           dayOfCycle: dayOfCycle,
-          mood: mood,
-          symptoms: symptoms,
+          phase: phase,
           isCalibrating: isCalibrating,
         );
+      } catch (_) {
+        lastDiagnostics = const AiRequestDiagnostics(
+          success: false,
+          statusCode: 200,
+          failureKind: 'malformed_response',
+          userMessage: 'Received an incomplete reply from Luna. Please retry.',
+        );
       }
-    } catch (_) {
-      return LunaResponse.smartFallback(
-        hasCycleAnchor: hasCycleAnchor,
-        phase: phase,
-        dayOfCycle: dayOfCycle,
-        mood: mood,
-        symptoms: symptoms,
-        isCalibrating: isCalibrating,
-      );
     }
+
+    return LunaResponse.smartFallback(
+      hasCycleAnchor: hasCycleAnchor,
+      phase: phase,
+      dayOfCycle: dayOfCycle,
+      mood: mood,
+      symptoms: symptoms,
+      isCalibrating: isCalibrating,
+      errorReason: lastDiagnostics.userMessage ??
+          'Offline or unable to reach Luna right now.',
+    );
   }
 
   /// Gets a free-text response from Luna
@@ -536,19 +826,6 @@ class DeepSeekService {
       isPhaseCalibratingOverride: isPhaseCalibrating,
     );
 
-    if (!hasApiKey && clientOverride == null) {
-      await syncApiKeyFromRemote();
-    }
-    if (!hasApiKey) {
-      return LunaResponse.smartFallback(
-        hasCycleAnchor: hasCycleAnchor,
-        phase: phase,
-        dayOfCycle: dayOfCycle,
-        mood: mood,
-        symptoms: symptoms,
-        isCalibrating: isCalibrating,
-      );
-    }
     // Enforce daily AI request budget
     if (!StorageService.canMakeAiRequest) {
       return LunaResponse.smartFallback(
@@ -558,36 +835,43 @@ class DeepSeekService {
         mood: mood,
         symptoms: symptoms,
         isCalibrating: isCalibrating,
+        errorReason: 'Daily AI allowance reached.',
       );
     }
 
-    final cacheKey = 'freetext_v2_${dayOfCycle}_${isCalibrating ? 'cal' : phase.index}_${userMessage.hashCode}';
+    final todayKey = _formatLocalDayKey(CycleEngine.currentNow());
+    final cacheKey =
+        'freetext_v3_${todayKey}_${hasCycleAnchor}_${cycleLength}_${dayOfCycle}_${isCalibrating ? 'cal' : phase.index}_${userMessage.hashCode}';
     final cached = StorageService.getCachedAiResponse(cacheKey);
     if (cached != null) {
       try {
         final parsed = jsonDecode(_cleanJsonString(cached)) as Map<String, dynamic>;
-        return LunaResponse.fromCheckInJson(parsed);
+        return _alignLunaResponse(
+          LunaResponse.fromCheckInJson(parsed),
+          hasCycleAnchor: hasCycleAnchor,
+          dayOfCycle: dayOfCycle,
+          phase: phase,
+          isCalibrating: isCalibrating,
+        );
       } catch (_) {}
     }
 
-    try {
-      final postFn = clientOverride?.post ?? http.post;
-      final response = await postFn(
-        Uri.parse(_effectiveChatEndpoint),
-        headers: _chatHeaders,
-        body: jsonEncode({
-          'model': _model,
-          'messages': [
-            {'role': 'system', 'content': systemPrompt},
-            {'role': 'user', 'content': userMessage},
-          ],
-          'response_format': {'type': 'json_object'},
-          'max_tokens': 600,
-          'temperature': 0.7,
-        }),
-      ).timeout(const Duration(seconds: 15));
+    final response = await _postWithKeyRecovery(
+      timeout: const Duration(seconds: 15),
+      payload: {
+        'model': _model,
+        'messages': [
+          {'role': 'system', 'content': systemPrompt},
+          {'role': 'user', 'content': userMessage},
+        ],
+        'response_format': {'type': 'json_object'},
+        'max_tokens': 600,
+        'temperature': 0.7,
+      },
+    );
 
-      if (response.statusCode == 200) {
+    if (response != null && response.statusCode == 200) {
+      try {
         final content = utf8.decode(response.bodyBytes);
         final data = jsonDecode(content) as Map<String, dynamic>;
         final messageContent = data['choices'][0]['message']['content'] as String;
@@ -603,27 +887,33 @@ class DeepSeekService {
         );
         await StorageService.cacheAiResponse(cacheKey, messageContent);
 
-        return LunaResponse.fromCheckInJson(parsed);
-      } else {
-        return LunaResponse.smartFallback(
+        return _alignLunaResponse(
+          LunaResponse.fromCheckInJson(parsed),
           hasCycleAnchor: hasCycleAnchor,
-          phase: phase,
           dayOfCycle: dayOfCycle,
-          mood: mood,
-          symptoms: symptoms,
+          phase: phase,
           isCalibrating: isCalibrating,
         );
+      } catch (_) {
+        lastDiagnostics = const AiRequestDiagnostics(
+          success: false,
+          statusCode: 200,
+          failureKind: 'malformed_response',
+          userMessage: 'Received an incomplete reply from Luna. Please retry.',
+        );
       }
-    } catch (_) {
-      return LunaResponse.smartFallback(
-        hasCycleAnchor: hasCycleAnchor,
-        phase: phase,
-        dayOfCycle: dayOfCycle,
-        mood: mood,
-        symptoms: symptoms,
-        isCalibrating: isCalibrating,
-      );
     }
+
+    return LunaResponse.smartFallback(
+      hasCycleAnchor: hasCycleAnchor,
+      phase: phase,
+      dayOfCycle: dayOfCycle,
+      mood: mood,
+      symptoms: symptoms,
+      isCalibrating: isCalibrating,
+      errorReason: lastDiagnostics.userMessage ??
+          'Offline or unable to reach Luna right now.',
+    );
   }
 
   /// Continuous chat with explicit delivery status so UI can surface failed/retry cleanly.
@@ -666,20 +956,7 @@ class DeepSeekService {
           c.contains('concise');
     });
 
-    if (!hasApiKey && clientOverride == null) {
-      await syncApiKeyFromRemote();
-    }
     final scienceFollowUpFallback = _offlineScienceChatFollowUp(messages);
-    if (!hasApiKey) {
-      if (scienceFollowUpFallback != null) {
-        return ChatReplyResult(text: scienceFollowUpFallback, ok: true);
-      }
-      return const ChatReplyResult(
-        text: 'I hear you, and your body is giving you clear signals right now. Let\'s check in together whenever you\'re ready.',
-        ok: false,
-        errorReason: 'Offline or AI key unavailable.',
-      );
-    }
     if (!StorageService.canMakeAiRequest) {
       if (scienceFollowUpFallback != null) {
         return ChatReplyResult(text: scienceFollowUpFallback, ok: true);
@@ -691,32 +968,31 @@ class DeepSeekService {
       );
     }
 
-    try {
-      final postFn = clientOverride?.post ?? http.post;
-      final safeMessages = messages.map((m) {
-        if (m['role'] == 'user') {
-          return {
-            'role': 'user',
-            'content': LunaAiOrchestrator.sanitizeUntrustedInput(m['content'] ?? ''),
-          };
-        }
-        return m;
-      }).toList();
-      final response = await postFn(
-        Uri.parse(_effectiveChatEndpoint),
-        headers: _chatHeaders,
-        body: jsonEncode({
-          'model': _model,
-          'messages': [
-            {'role': 'system', 'content': systemPrompt},
-            ...safeMessages,
-          ],
-          'max_tokens': prefersShort ? 150 : 350,
-          'temperature': 0.7,
-        }),
-      ).timeout(const Duration(seconds: 15));
+    final safeMessages = messages.map((m) {
+      if (m['role'] == 'user') {
+        return {
+          'role': 'user',
+          'content': LunaAiOrchestrator.sanitizeUntrustedInput(m['content'] ?? ''),
+        };
+      }
+      return m;
+    }).toList();
 
-      if (response.statusCode == 200) {
+    final response = await _postWithKeyRecovery(
+      timeout: const Duration(seconds: 15),
+      payload: {
+        'model': _model,
+        'messages': [
+          {'role': 'system', 'content': systemPrompt},
+          ...safeMessages,
+        ],
+        'max_tokens': prefersShort ? 150 : 350,
+        'temperature': 0.7,
+      },
+    );
+
+    if (response != null && response.statusCode == 200) {
+      try {
         await StorageService.incrementAiRequestCount();
         final data = jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
         final usage = data['usage'] as Map<String, dynamic>?;
@@ -726,29 +1002,40 @@ class DeepSeekService {
           completionTokens: usage?['completion_tokens'] as int? ?? 0,
           feature: 'chat',
         );
+        final isCalibrating = _isPostBleedCalibrating(
+          hasCycleAnchor: hasCycleAnchor,
+          dayOfCycle: dayOfCycle,
+          phase: phase,
+          isUnknownBaseline: StorageService.isCycleLengthUnknown(),
+          isPhaseCalibratingOverride: isPhaseCalibrating,
+        );
         final reply = (data['choices'][0]['message']['content'] as String?)?.trim() ?? '';
         if (reply.isNotEmpty) {
-          return ChatReplyResult(text: reply, ok: true);
+          return ChatReplyResult(
+            text: alignResponseCycleReferences(
+              reply,
+              hasCycleAnchor: hasCycleAnchor,
+              dayOfCycle: dayOfCycle,
+              phase: phase,
+              isCalibrating: isCalibrating,
+            ),
+            ok: true,
+            statusCode: 200,
+          );
         }
-      }
-      if (scienceFollowUpFallback != null) {
-        return ChatReplyResult(text: scienceFollowUpFallback, ok: true);
-      }
-      return ChatReplyResult(
-        text: 'Could not reach Luna right now.',
-        ok: false,
-        errorReason: 'Luna couldn\'t connect right now (${response.statusCode}).',
-      );
-    } catch (_) {
-      if (scienceFollowUpFallback != null) {
-        return ChatReplyResult(text: scienceFollowUpFallback, ok: true);
-      }
-      return const ChatReplyResult(
-        text: 'Could not reach Luna right now.',
-        ok: false,
-        errorReason: 'Connection issue. Tap retry when you\'re back online.',
-      );
+      } catch (_) {}
     }
+
+    if (scienceFollowUpFallback != null) {
+      return ChatReplyResult(text: scienceFollowUpFallback, ok: true);
+    }
+    return ChatReplyResult(
+      text: 'Could not reach Luna right now.',
+      ok: false,
+      statusCode: response?.statusCode ?? lastDiagnostics.statusCode,
+      errorReason: lastDiagnostics.userMessage ??
+          'Connection issue. Tap retry when you\'re back online.',
+    );
   }
 
   /// Continuous chat: returns plain string response
@@ -811,7 +1098,7 @@ class DeepSeekService {
     List<LunaMemoryEntry>? memories,
     String? trajectoryDigest,
   }) {
-    final now = DateTime.now();
+    final now = CycleEngine.currentNow();
     final anchorPart = hasEffectivePhaseAnchor
         ? '${phase.name}_${cycleLength}_$dayOfCycle'
         : 'blueprint';
@@ -922,7 +1209,15 @@ class DeepSeekService {
       try {
         final parsed = jsonDecode(_cleanJsonString(cached)) as Map<String, dynamic>;
         final rx = DailyPrescription.fromMap(parsed);
-        if (!rx.isFallback) return rx;
+        if (!rx.isFallback) {
+          return _alignDailyPrescription(
+            rx,
+            hasCycleAnchor: hasCycleAnchor,
+            dayOfCycle: dayOfCycle,
+            phase: phase,
+            isCalibrating: isCalibrating,
+          );
+        }
       } catch (_) {}
     }
 
@@ -945,13 +1240,6 @@ class DeepSeekService {
       return buildFallback();
     }
 
-    if (!hasApiKey && clientOverride == null) {
-      await syncApiKeyFromRemote();
-    }
-    if (!hasApiKey) {
-      return buildFallback();
-    }
-
     final userInstruction = '''
 Write today's Daily Dispatch for $userName. Speak like a perceptive, grounded close friend who understands biology and remembers what she shared.
 Return ONLY valid JSON:
@@ -968,24 +1256,22 @@ RELEVANCE RULES:
 - Never repeat generic horoscopes or textbook phase summaries; never assume certainty when her cycle is calibrating or unanchored; never invent personal patterns with minimal history.
 ''';
 
-    try {
-      final postFn = clientOverride?.post ?? http.post;
-      final response = await postFn(
-        Uri.parse(_effectiveChatEndpoint),
-        headers: _chatHeaders,
-        body: jsonEncode({
-          'model': _model,
-          'messages': [
-            {'role': 'system', 'content': systemPrompt},
-            {'role': 'user', 'content': userInstruction},
-          ],
-          'response_format': {'type': 'json_object'},
-          'max_tokens': 380,
-          'temperature': 0.65,
-        }),
-      ).timeout(const Duration(seconds: 12));
+    final response = await _postWithKeyRecovery(
+      timeout: const Duration(seconds: 12),
+      payload: {
+        'model': _model,
+        'messages': [
+          {'role': 'system', 'content': systemPrompt},
+          {'role': 'user', 'content': userInstruction},
+        ],
+        'response_format': {'type': 'json_object'},
+        'max_tokens': 380,
+        'temperature': 0.65,
+      },
+    );
 
-      if (response.statusCode == 200) {
+    if (response != null && response.statusCode == 200) {
+      try {
         final content = utf8.decode(response.bodyBytes);
         final data = jsonDecode(content) as Map<String, dynamic>;
         final messageContent = data['choices'][0]['message']['content'] as String;
@@ -1001,9 +1287,15 @@ RELEVANCE RULES:
         );
         await StorageService.cacheDailyPrescription(cacheKey, messageContent);
 
-        return DailyPrescription.fromMap(parsed);
-      }
-    } catch (_) {}
+        return _alignDailyPrescription(
+          DailyPrescription.fromMap(parsed),
+          hasCycleAnchor: hasCycleAnchor,
+          dayOfCycle: dayOfCycle,
+          phase: phase,
+          isCalibrating: isCalibrating,
+        );
+      } catch (_) {}
+    }
 
     return buildFallback();
   }
@@ -1117,31 +1409,22 @@ Return ONLY valid JSON:
       return fallback();
     }
 
-    if (!hasApiKey && clientOverride == null) {
-      await syncApiKeyFromRemote();
-    }
-    if (!hasApiKey) {
-      return fallback();
-    }
+    final response = await _postWithKeyRecovery(
+      timeout: const Duration(seconds: 14),
+      payload: {
+        'model': _model,
+        'messages': [
+          {'role': 'system', 'content': systemPrompt},
+          {'role': 'user', 'content': 'Suggest meals that match my craving and diet today (option set #$variation).'},
+        ],
+        'response_format': {'type': 'json_object'},
+        'max_tokens': 650,
+        'temperature': 0.72,
+      },
+    );
 
-    try {
-      final postFn = clientOverride?.post ?? http.post;
-      final response = await postFn(
-        Uri.parse(_effectiveChatEndpoint),
-        headers: _chatHeaders,
-        body: jsonEncode({
-          'model': _model,
-          'messages': [
-            {'role': 'system', 'content': systemPrompt},
-            {'role': 'user', 'content': 'Suggest meals that match my craving and diet today (option set #$variation).'},
-          ],
-          'response_format': {'type': 'json_object'},
-          'max_tokens': 650,
-          'temperature': 0.72,
-        }),
-      ).timeout(const Duration(seconds: 14));
-
-      if (response.statusCode == 200) {
+    if (response != null && response.statusCode == 200) {
+      try {
         final content = utf8.decode(response.bodyBytes);
         final data = jsonDecode(content) as Map<String, dynamic>;
         final messageContent = data['choices'][0]['message']['content'] as String;
@@ -1159,8 +1442,8 @@ Return ONLY valid JSON:
 
         final rx = NutritionPrescription.fromMap(parsed);
         if (rx.meals.isNotEmpty) return rx;
-      }
-    } catch (_) {}
+      } catch (_) {}
+    }
 
     return fallback();
   }
@@ -1256,10 +1539,7 @@ Return ONLY valid JSON:
       );
     }
 
-    if (!hasApiKey && clientOverride == null) {
-      await syncApiKeyFromRemote();
-    }
-    if (!hasApiKey || !StorageService.canMakeAiRequest) {
+    if (!StorageService.canMakeAiRequest) {
       return offlineReply();
     }
 
@@ -1289,30 +1569,35 @@ Return ONLY JSON:
 }
 ''';
 
-    try {
-      final postFn = clientOverride?.post ?? http.post;
-      final response = await postFn(
-        Uri.parse(_effectiveChatEndpoint),
-        headers: _chatHeaders,
-        body: jsonEncode({
-          'model': _model,
-          'messages': [
-            {'role': 'system', 'content': systemPrompt},
-            for (final turn in recentContext.take(2)) ...[
-              {'role': 'user', 'content': LunaAiOrchestrator.sanitizeUntrustedInput(turn.question)},
-              {'role': 'assistant', 'content': turn.answer},
-            ],
-            {'role': 'user', 'content': LunaAiOrchestrator.sanitizeUntrustedInput(trimmed)},
+    final response = await _postWithKeyRecovery(
+      timeout: const Duration(seconds: 14),
+      payload: {
+        'model': _model,
+        'messages': [
+          {'role': 'system', 'content': systemPrompt},
+          for (final turn in recentContext.take(2)) ...[
+            {'role': 'user', 'content': LunaAiOrchestrator.sanitizeUntrustedInput(turn.question)},
+            {'role': 'assistant', 'content': turn.answer},
           ],
-          'response_format': {'type': 'json_object'},
-          'max_tokens': 450,
-          'temperature': 0.4,
-        }),
-      ).timeout(const Duration(seconds: 14));
+          {'role': 'user', 'content': LunaAiOrchestrator.sanitizeUntrustedInput(trimmed)},
+        ],
+        'response_format': {'type': 'json_object'},
+        'max_tokens': 450,
+        'temperature': 0.4,
+      },
+    );
 
-      if (response.statusCode == 200) {
+    if (response != null && response.statusCode == 200) {
+      try {
         await StorageService.incrementAiRequestCount();
         final data = jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+        final usage = data['usage'] as Map<String, dynamic>?;
+        TelemetryService.reportTokenUsage(
+          tokens: usage?['total_tokens'] as int? ?? 240,
+          promptTokens: usage?['prompt_tokens'] as int? ?? 0,
+          completionTokens: usage?['completion_tokens'] as int? ?? 0,
+          feature: 'science_question',
+        );
         final messageContent = data['choices'][0]['message']['content'] as String;
         final parsed = jsonDecode(_cleanJsonString(messageContent)) as Map<String, dynamic>;
 
@@ -1367,8 +1652,8 @@ Return ONLY JSON:
             isPersonalQuestion: !isGeneral && eligibility.isCycleOrBodyRelevant,
           );
         }
-      }
-    } catch (_) {}
+      } catch (_) {}
+    }
 
     return offlineReply();
   }
@@ -1481,11 +1766,13 @@ Return ONLY JSON:
 class ChatReplyResult {
   final String text;
   final bool ok;
+  final int? statusCode;
   final String? errorReason;
 
   const ChatReplyResult({
     required this.text,
     required this.ok,
+    this.statusCode,
     this.errorReason,
   });
 }
@@ -1514,6 +1801,8 @@ class LunaResponse {
   final List<String> actions;
   final String closing;
   final bool isError;
+  final bool isFallback;
+  final String? errorReason;
   final Map<String, dynamic>? logMap;
   final String? autoLogSummary;
 
@@ -1523,6 +1812,8 @@ class LunaResponse {
     required this.actions,
     required this.closing,
     this.isError = false,
+    this.isFallback = false,
+    this.errorReason,
     this.logMap,
     this.autoLogSummary,
   });
@@ -1563,19 +1854,22 @@ class LunaResponse {
     MoodLevel? mood,
     List<String>? symptoms,
     bool isCalibrating = false,
+    String? errorReason,
   }) {
     if (!hasCycleAnchor || dayOfCycle <= 0) {
-      return const LunaResponse(
+      return LunaResponse(
         validation:
             'I hear you. Even without a cycle anchor yet, how you feel today is real and worth paying attention to.',
         science:
             'Daily sleep, stress, and hydration shifts strongly shape nervous system tone and muscle tension.',
-        actions: [
+        actions: const [
           'Sip water with a pinch of sea salt or lemon for steady hydration.',
           'Give your eyes a quiet 10-minute screen break and roll your shoulders loose.',
         ],
         closing: 'Move at a steady, kind pace today.',
         isError: false,
+        isFallback: true,
+        errorReason: errorReason,
       );
     }
     if (isCalibrating) {
@@ -1590,6 +1884,8 @@ class LunaResponse {
         ],
         closing: 'One honest check-in at a time.',
         isError: false,
+        isFallback: true,
+        errorReason: errorReason,
       );
     }
 
@@ -1606,6 +1902,8 @@ class LunaResponse {
       actions: actions,
       closing: 'Let today match your energy.',
       isError: false,
+      isFallback: true,
+      errorReason: errorReason,
     );
   }
 }

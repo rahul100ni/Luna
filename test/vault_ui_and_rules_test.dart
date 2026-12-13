@@ -366,7 +366,14 @@ void main() {
 
       await tester.ensureVisible(find.text('Continue'));
       await tester.tap(find.text('Continue'));
-      await _settleRealAsync(tester, steps: 24);
+      // Native SQLite and the recovery file are outside the widget fake clock.
+      // Wait for the actual dialog transition, including on a busy test runner.
+      for (var attempt = 0; attempt < 20; attempt++) {
+        await _settleRealAsync(tester, steps: 5);
+        if (find.text('Google Vault already has history').evaluate().isEmpty) {
+          break;
+        }
+      }
       expect(find.text('Google Vault already has history'), findsNothing);
 
       late List<PeriodEntry> periods;
@@ -395,7 +402,9 @@ void main() {
       final fields = find.byType(TextField);
       expect(fields, findsNWidgets(2));
       await tester.enterText(fields.at(0), 'pass1234');
+      await tester.pump();
       await tester.enterText(fields.at(1), 'pass1234');
+      await tester.pump();
       await tester.tap(find.text('Create & Share File'));
       await _settleRealAsync(tester);
 
@@ -444,21 +453,30 @@ void main() {
         return http.Response(jsonEncode({'versions': []}), 200);
       }
       if (req.url.path.endsWith('/admin/status')) {
-        return http.Response(jsonEncode({'configured': true, 'passwordVersion': 1}), 200);
+        return http.Response(
+          jsonEncode({
+            'configured': true,
+            'authMode': 'pin',
+            'requiresPinMigration': false,
+            'passwordVersion': 1,
+          }),
+          200,
+        );
       }
       if (req.url.path.endsWith('/admin/login')) {
         final body = jsonDecode(req.body) as Map<String, dynamic>;
-        if (body['password'] == 'CentralPass!2026') {
+        if (body['pin'] == '061942') {
           return http.Response(
             jsonEncode({
               'adminToken': 'tok_vault_ui',
               'expiresAt': DateTime.now().toUtc().add(const Duration(hours: 1)).toIso8601String(),
               'passwordVersion': 1,
+              'authMode': 'pin',
             }),
             200,
           );
         }
-        return http.Response(jsonEncode({'error': 'Invalid admin password'}), 401);
+        return http.Response(jsonEncode({'error': 'Incorrect PIN.', 'remainingAttempts': 4}), 401);
       }
       if (req.url.path.endsWith('/admin/telemetry')) {
         return http.Response(jsonEncode({'events': {}}), 200);
@@ -477,11 +495,11 @@ void main() {
       await _settleRealAsync(tester);
 
       await tester.scrollUntilVisible(
-        find.text('Luna v1.2.24'),
+        find.text('Luna v1.2.24.1'),
         250,
         scrollable: find.byType(Scrollable).first,
       );
-      final footer = find.text('Luna v1.2.24');
+      final footer = find.text('Luna v1.2.24.1');
       await tester.ensureVisible(footer);
       await tester.pump();
       for (var i = 0; i < 5; i++) {
@@ -505,30 +523,30 @@ void main() {
 
       expect(find.text('Central Admin Access'), findsOneWidget);
 
-      await tester.enterText(
-        find.byKey(const ValueKey('central-admin-password-field')),
-        'wrong-pass',
-      );
-      await tester.pump();
-      await tester.tap(find.text('Unlock Admin'));
+      for (final ch in '999999'.split('')) {
+        final k = find.byKey(ValueKey('admin-pin-key-$ch'));
+        await tester.ensureVisible(k);
+        await tester.tap(k);
+        await tester.pump(const Duration(milliseconds: 20));
+      }
       await _settleRealAsync(tester, steps: 4);
-      expect(find.textContaining('Invalid admin password'), findsOneWidget);
+      expect(find.textContaining('Incorrect PIN'), findsOneWidget);
       expect(find.text('ADMIN'), findsNothing);
 
-      await tester.enterText(
-        find.byKey(const ValueKey('central-admin-password-field')),
-        'CentralPass!2026',
-      );
-      await tester.pump();
-      await tester.tap(find.text('Unlock Admin'));
+      for (final ch in '061942'.split('')) {
+        final k = find.byKey(ValueKey('admin-pin-key-$ch'));
+        await tester.ensureVisible(k);
+        await tester.tap(k);
+        await tester.pump(const Duration(milliseconds: 20));
+      }
       await _settleRealAsync(tester, steps: 6);
       expect(find.text('Central Admin Access'), findsNothing);
       expect(find.text('ADMIN'), findsOneWidget);
     }, () => client);
   });
 
-  test('Staged hardened database.admin.rules.json matches final rules & preserves DeepSeek read', () {
-    final raw = File('database.admin.rules.json').readAsStringSync();
+  test('Canonical database.rules.json matches final hardened rules & preserves DeepSeek read', () {
+    final raw = File('database.rules.json').readAsStringSync();
     final decoded = jsonDecode(raw) as Map<String, dynamic>;
     final luna = (decoded['rules'] as Map<String, dynamic>)['luna'] as Map<String, dynamic>;
 

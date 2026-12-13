@@ -29,28 +29,51 @@ class DiscoveredPattern {
   });
 }
 
+enum PatternEvaluationStatus {
+  insufficientData,
+  analyzedNoPattern,
+  patternFound,
+}
+
 /// Comprehensive longitudinal intelligence profile built from user logs
 class LongitudinalProfile {
   final int totalLogsAnalyzed;
   final int estimatedCyclesTracked;
+  final int distinctPhasesWithData;
+  final int energyLogsAnalyzed;
+  final bool isCycleLengthUnknown;
   final double averageEnergy;
   final Map<CyclePhase, double> phaseEnergyAverages;
   final Map<CyclePhase, List<String>> dominantPhaseSymptoms;
   final List<DiscoveredPattern> patterns;
+  final List<String> missingRequirements;
   final String aiContextDigest;
 
   const LongitudinalProfile({
     required this.totalLogsAnalyzed,
     required this.estimatedCyclesTracked,
+    this.distinctPhasesWithData = 0,
+    this.energyLogsAnalyzed = 0,
+    this.isCycleLengthUnknown = false,
     required this.averageEnergy,
     required this.phaseEnergyAverages,
     required this.dominantPhaseSymptoms,
     required this.patterns,
+    this.missingRequirements = const [],
     required this.aiContextDigest,
   });
 
-  bool get hasSufficientData => totalLogsAnalyzed >= 7;
+  bool get hasSufficientData =>
+      totalLogsAnalyzed >= 7 &&
+      distinctPhasesWithData >= 2 &&
+      !(isCycleLengthUnknown && estimatedCyclesTracked < 2);
   bool get hasPatterns => patterns.isNotEmpty;
+  PatternEvaluationStatus get status {
+    if (patterns.isNotEmpty) return PatternEvaluationStatus.patternFound;
+    if (!hasSufficientData) return PatternEvaluationStatus.insufficientData;
+    return PatternEvaluationStatus.analyzedNoPattern;
+  }
+
   int get calibrationTarget => 7;
   double get calibrationProgress => (totalLogsAnalyzed / 7).clamp(0.0, 1.0);
 }
@@ -61,12 +84,14 @@ class PatternAnalysisService {
     required List<LogEntry> logs,
     required UserProfile profile,
     List<PeriodEntry>? periodHistory,
+    DateTime? asOf,
+    bool isCycleLengthUnknown = false,
   }) {
     // Only analyze logs that contain actual biomarker observations (mood, energy, sleep, flow, cramps, symptoms, notes).
     // Bare period anchor records (with only periodStarted = true) do NOT count as health check-ins.
     final biomarkerLogs = logs.where((e) => e.hasBiomarkerData).toList();
     if (biomarkerLogs.isEmpty) {
-      return _emptyProfile();
+      return _emptyProfile(isCycleLengthUnknown: isCycleLengthUnknown);
     }
 
     final cycleLength = profile.averageCycleLength > 0 ? profile.averageCycleLength : 28;
@@ -80,7 +105,8 @@ class PatternAnalysisService {
       CyclePhase.earlyLuteal: [],
       CyclePhase.lateLuteal: [],
     };
-
+    final logCycleDay = <String, int>{};
+    final logCycleStart = <String, DateTime>{};
 
     double energySum = 0;
     int energyCount = 0;
@@ -89,28 +115,38 @@ class PatternAnalysisService {
         energySum += log.energyLevel!;
         energyCount++;
       }
-      final phase = CycleEngine.phaseForDate(log.date, profile, periodHistory: periodHistory);
+      final phase = CycleEngine.phaseForDate(
+        log.date,
+        profile,
+        asOf: asOf,
+        periodHistory: periodHistory,
+        isCycleLengthUnknown: isCycleLengthUnknown,
+      );
       if (phase != null) {
         phaseLogs[phase]?.add(log);
       }
-
+      final ctx = CycleEngine.findCycleContext(log.date, profile, periodHistory);
+      if (ctx != null) {
+        final cycleStartCal = ctx.cycleStart.toCalendarDate();
+        logCycleStart[log.id] = cycleStartCal;
+        final d = log.date.toCalendarDate().calendarDaysDifference(cycleStartCal) + 1;
+        if (d > 0) logCycleDay[log.id] = d;
+      }
     }
 
-    final averageEnergy = energyCount > 0 ? energySum / energyCount : 3.0;
+    int countObservedCycles(Iterable<LogEntry> subset) {
+      return subset.map((l) => logCycleStart[l.id]).whereType<DateTime>().toSet().length;
+    }
 
-    // 2. Compute phase energy averages
+    final averageEnergy = energyCount > 0 ? energySum / energyCount : 0.0;
+
+    // 2. Compute phase energy averages (represent absence explicitly; never fake 3.0)
     final phaseEnergyAverages = <CyclePhase, double>{};
     for (final entry in phaseLogs.entries) {
-      if (entry.value.isEmpty) {
-        phaseEnergyAverages[entry.key] = 3.0;
-      } else {
-        final energyLogs = entry.value.where((e) => e.energyLevel != null).toList();
-        if (energyLogs.isEmpty) {
-          phaseEnergyAverages[entry.key] = 3.0;
-        } else {
-          final sum = energyLogs.fold<int>(0, (prev, e) => prev + e.energyLevel!);
-          phaseEnergyAverages[entry.key] = sum / energyLogs.length;
-        }
+      final energyLogs = entry.value.where((e) => e.energyLevel != null).toList();
+      if (energyLogs.isNotEmpty) {
+        final sum = energyLogs.fold<int>(0, (prev, e) => prev + e.energyLevel!);
+        phaseEnergyAverages[entry.key] = sum / energyLogs.length;
       }
     }
 
@@ -152,100 +188,186 @@ class PatternAnalysisService {
     final menstrualLogs = phaseLogs[CyclePhase.menstrual] ?? [];
 
     final distinctPhasesWithData = phaseLogs.values.where((l) => l.isNotEmpty).length;
+    final calibratingCycleLength = isCycleLengthUnknown && estimatedCycles < 2;
+    final missingRequirements = <String>[
+      if (calibratingCycleLength)
+        'Log another period start so Luna can confirm your cycle length',
+      if (totalLogs < 7) 'Log ${7 - totalLogs} more daily wellness check-ins',
+      if (distinctPhasesWithData < 2)
+        'Log check-ins across at least 2 cycle phases ($distinctPhasesWithData/2 logged)',
+    ];
 
     // Enforce rigorous threshold: Luna requires at least 7 biomarker logs across the cycle
-    // spanning at least 2 distinct phases before declaring personal patterns.
-    if (totalLogs >= 7 && distinctPhasesWithData >= 2) {
+    // spanning at least 2 distinct confirmed phases (and confirmed cycle length) before
+    // declaring phase-based personal patterns.
+    if (!calibratingCycleLength && totalLogs >= 7 && distinctPhasesWithData >= 2) {
       final lateLutealEnergyLogs = lateLutealLogs.where((e) => e.energyLevel != null).toList();
       final follicularEnergyLogs = follicularLogs.where((e) => e.energyLevel != null).toList();
       final ovulatoryEnergyLogs = ovulatoryLogs.where((e) => e.energyLevel != null).toList();
-      final lateLutealEnergy = phaseEnergyAverages[CyclePhase.lateLuteal] ?? 3.0;
-      final follicularEnergy = phaseEnergyAverages[CyclePhase.follicular] ?? 3.0;
-      final ovulatoryEnergy = phaseEnergyAverages[CyclePhase.ovulatory] ?? 3.0;
+      final lateLutealEnergy = phaseEnergyAverages[CyclePhase.lateLuteal];
+      final follicularEnergy = phaseEnergyAverages[CyclePhase.follicular];
+      final ovulatoryEnergy = phaseEnergyAverages[CyclePhase.ovulatory];
 
-      // Pattern A: Luteal Energy Crash (requires >= 3 late luteal & >= 2 follicular logs)
-      if (lateLutealEnergyLogs.length >= 3 && follicularEnergyLogs.length >= 2) {
-        if (lateLutealEnergy <= 2.4 || (follicularEnergy - lateLutealEnergy) >= 1.0) {
+      // Pattern A: Luteal Energy Crash (requires >= 3 late luteal & >= 2 follicular energy logs, and an actual drop)
+      if (lateLutealEnergy != null &&
+          follicularEnergy != null &&
+          lateLutealEnergyLogs.length >= 3 &&
+          follicularEnergyLogs.length >= 2) {
+        if (lateLutealEnergy < follicularEnergy &&
+            (follicularEnergy - lateLutealEnergy) >= 1.0) {
+          final troughDays = lateLutealEnergyLogs
+              .map((l) => logCycleDay[l.id])
+              .whereType<int>()
+              .toSet()
+              .toList()
+            ..sort();
+          final troughCycles = countObservedCycles(lateLutealEnergyLogs);
           patterns.add(DiscoveredPattern(
             id: 'luteal_energy_trough',
             title: 'Late-Luteal Energy Trough',
             category: 'Energy',
-            emoji: 'ðŸ“‰',
+            emoji: '📉',
             description: 'Your stamina drops in the late luteal phase (avg ${lateLutealEnergy.toStringAsFixed(1)}/5 vs ${follicularEnergy.toStringAsFixed(1)}/5 in follicular).',
             clinicalInsight: 'Rising progesterone and falling estrogen elevate basal body temperature and alter GABA receptors. This physiological shift calls for restorative pacing rather than pushing through.',
-            confidence: lateLutealEnergyLogs.length >= 5 || estimatedCycles >= 2 ? 'Confirmed' : 'Emerging',
-            cycleDays: [cycleLength - 5, cycleLength - 4, cycleLength - 3, cycleLength - 2, cycleLength - 1],
+            confidence: troughCycles >= 2 && lateLutealEnergyLogs.length >= 4 ? 'Confirmed' : 'Emerging',
+            cycleDays: troughDays.isNotEmpty
+                ? troughDays
+                : [cycleLength - 5, cycleLength - 4, cycleLength - 3, cycleLength - 2, cycleLength - 1],
             associatedPhase: CyclePhase.lateLuteal,
           ));
         }
       }
 
-      // Pattern B: Estrogen Dopamine Surge (requires >= 2 follicular & >= 2 ovulatory logs)
-      if (follicularEnergyLogs.length >= 2 && ovulatoryEnergyLogs.length >= 2) {
-        if (follicularEnergy >= 3.8 || ovulatoryEnergy >= 3.8) {
-          patterns.add(DiscoveredPattern(
-            id: 'estrogen_dopamine_peak',
-            title: 'Estrogen Peak Acceleration',
-            category: 'Energy',
-            emoji: 'âš¡',
-            description: 'Pronounced stamina and focus across Days 10-14 (avg ${ovulatoryEnergy.toStringAsFixed(1)}/5 energy).',
-            clinicalInsight: 'Estrogen sensitizes dopamine D2 receptors in the prefrontal cortex, enhancing focus, verbal memory, and metabolic efficiency.',
-            confidence: (follicularEnergyLogs.length + ovulatoryEnergyLogs.length) >= 6 ? 'Confirmed' : 'Emerging',
-            cycleDays: [10, 11, 12, 13, 14],
-            associatedPhase: CyclePhase.ovulatory,
-          ));
-        }
+      // Pattern B: Estrogen Dopamine Surge (requires actual high energy in the described phase/days)
+      if (ovulatoryEnergyLogs.length >= 2 &&
+          ovulatoryEnergy != null &&
+          ovulatoryEnergy >= 3.8) {
+        final peakDays = ovulatoryEnergyLogs
+            .where((l) => (l.energyLevel ?? 0) >= 4)
+            .map((l) => logCycleDay[l.id])
+            .whereType<int>()
+            .toSet()
+            .toList()
+          ..sort();
+        final peakCycles = countObservedCycles(ovulatoryEnergyLogs);
+        final dayRange = peakDays.isEmpty
+            ? 'the ovulatory window'
+            : (peakDays.length == 1
+                ? 'Day ${peakDays.first}'
+                : 'Days ${peakDays.first}-${peakDays.last}');
+        patterns.add(DiscoveredPattern(
+          id: 'estrogen_dopamine_peak',
+          title: 'Estrogen Peak Acceleration',
+          category: 'Energy',
+          emoji: '⚡',
+          description: 'Pronounced stamina and focus across $dayRange (avg ${ovulatoryEnergy.toStringAsFixed(1)}/5 energy).',
+          clinicalInsight: 'Estrogen sensitizes dopamine D2 receptors in the prefrontal cortex, enhancing focus, verbal memory, and metabolic efficiency.',
+          confidence: peakCycles >= 2 && ovulatoryEnergyLogs.length >= 4 ? 'Confirmed' : 'Emerging',
+          cycleDays: peakDays,
+          associatedPhase: CyclePhase.ovulatory,
+        ));
+      } else if (follicularEnergyLogs.length >= 3 &&
+          follicularEnergy != null &&
+          follicularEnergy >= 3.8) {
+        final peakDays = follicularEnergyLogs
+            .where((l) => (l.energyLevel ?? 0) >= 4)
+            .map((l) => logCycleDay[l.id])
+            .whereType<int>()
+            .toSet()
+            .toList()
+          ..sort();
+        final peakCycles = countObservedCycles(follicularEnergyLogs);
+        final dayRange = peakDays.isEmpty
+            ? 'the follicular phase'
+            : (peakDays.length == 1
+                ? 'Day ${peakDays.first}'
+                : 'Days ${peakDays.first}-${peakDays.last}');
+        patterns.add(DiscoveredPattern(
+          id: 'estrogen_dopamine_peak',
+          title: 'Follicular Energy Rise',
+          category: 'Energy',
+          emoji: '⚡',
+          description: 'Higher stamina and focus across $dayRange (avg ${follicularEnergy.toStringAsFixed(1)}/5 energy).',
+          clinicalInsight: 'Rising estrogen in the follicular phase supports dopamine signaling, focus, and physical recovery.',
+          confidence: peakCycles >= 2 && follicularEnergyLogs.length >= 4 ? 'Confirmed' : 'Emerging',
+          cycleDays: peakDays,
+          associatedPhase: CyclePhase.follicular,
+        ));
       }
 
       // Pattern C: Late Luteal Mood Sensitivity (requires >= 3 late luteal logs & >= 2 sensitive logs)
-      final sensitiveMoodLogs = lateLutealLogs.where(
-        (l) => l.mood == MoodLevel.struggling || l.mood == MoodLevel.low,
-      ).length;
+      final sensitiveMoodEntries = lateLutealLogs
+          .where((l) => l.mood == MoodLevel.struggling || l.mood == MoodLevel.low)
+          .toList();
+      final sensitiveMoodLogs = sensitiveMoodEntries.length;
       if (lateLutealLogs.length >= 3 && sensitiveMoodLogs >= 2 && (sensitiveMoodLogs / lateLutealLogs.length) >= 0.5) {
+        final moodDays = sensitiveMoodEntries
+            .map((l) => logCycleDay[l.id])
+            .whereType<int>()
+            .toSet()
+            .toList()
+          ..sort();
+        final moodCycles = countObservedCycles(sensitiveMoodEntries);
         patterns.add(DiscoveredPattern(
           id: 'pms_mood_vulnerability',
           title: 'Premenstrual Emotional Sensitivity',
           category: 'Mood',
-          emoji: 'ðŸ’œ',
+          emoji: '💜',
           description: 'A recurring shift toward emotional tenderness in late luteal ($sensitiveMoodLogs of ${lateLutealLogs.length} late luteal check-ins).',
           clinicalInsight: 'The acute drop in allopregnanolone alters GABA-A receptor plasticity, heightening emotional processing. Protecting boundaries and avoiding stimulants 4 days pre-bleed is profoundly protective.',
-          confidence: lateLutealLogs.length >= 5 ? 'Confirmed' : 'Emerging',
-          cycleDays: [cycleLength - 4, cycleLength - 3, cycleLength - 2, cycleLength - 1],
+          confidence: moodCycles >= 2 && lateLutealLogs.length >= 5 ? 'Confirmed' : 'Emerging',
+          cycleDays: moodDays.isNotEmpty
+              ? moodDays
+              : [cycleLength - 4, cycleLength - 3, cycleLength - 2, cycleLength - 1],
           associatedPhase: CyclePhase.lateLuteal,
         ));
       }
 
-      // Pattern D: Cramp Velocity Pattern (requires >= 3 menstrual logs & >= 2 cramp logs)
-      final crampLogs = menstrualLogs.where(
+      // Pattern D: Cramp Velocity Pattern (report actual observed cramp days)
+      final crampLogEntries = menstrualLogs.where(
         (l) => l.cramps == CrampLevel.moderate || l.cramps == CrampLevel.severe,
-      ).length;
-      if (menstrualLogs.length >= 3 && crampLogs >= 2) {
+      ).toList();
+      if (menstrualLogs.length >= 3 && crampLogEntries.length >= 2) {
+        final crampDays = crampLogEntries
+            .map((l) => logCycleDay[l.id])
+            .whereType<int>()
+            .toSet()
+            .toList()
+          ..sort();
+        final crampCycles = countObservedCycles(crampLogEntries);
+        final crampDayLabel = crampDays.isEmpty
+            ? 'early bleeding'
+            : (crampDays.length == 1
+                ? 'Day ${crampDays.first}'
+                : 'Days ${crampDays.first}-${crampDays.last}');
         patterns.add(DiscoveredPattern(
           id: 'cramp_velocity',
           title: 'Early-Bleed Prostaglandin Spike',
           category: 'Symptoms',
-          emoji: 'ðŸ©¸',
-          description: 'Uterine cramping clusters predictably during Days 1-2 of bleeding before tapering off.',
-          clinicalInsight: 'Uterine contractions driven by PGF2-alpha prostaglandins peak within the first 36 hours. Early warmth and magnesium glycinate before flow begins minimizes prostaglandin accumulation.',
-          confidence: menstrualLogs.length >= 5 ? 'Confirmed' : 'Emerging',
-          cycleDays: [1, 2],
+          emoji: '🩸',
+          description: 'Uterine cramping clusters during $crampDayLabel of bleeding.',
+          clinicalInsight: 'Uterine contractions driven by PGF2-alpha prostaglandins peak early in bleeding. Early warmth and magnesium glycinate can help ease cramping.',
+          confidence: crampCycles >= 2 && menstrualLogs.length >= 5 ? 'Confirmed' : 'Emerging',
+          cycleDays: crampDays,
           associatedPhase: CyclePhase.menstrual,
         ));
       }
 
       // Pattern E: Sugar & Craving Marker (requires >= 10 total logs & >= 2 luteal cravings)
-      final lutealCravingLogs = lateLutealLogs.where(
+      final lutealCravingEntries = lateLutealLogs.where(
         (l) => l.symptoms.any((s) => s.toLowerCase().contains('crav') || s.toLowerCase().contains('sweet') || s.toLowerCase().contains('choc')),
-      ).length;
+      ).toList();
+      final lutealCravingLogs = lutealCravingEntries.length;
       if (totalLogs >= 10 && lutealCravingLogs >= 2) {
+        final cravingCycles = countObservedCycles(lutealCravingEntries);
         patterns.add(DiscoveredPattern(
           id: 'magnesium_sugar_craving',
           title: 'Luteal Micronutrient Craving Signal',
           category: 'Nutrition',
-          emoji: 'ðŸ«',
+          emoji: '🍫',
           description: 'Carbohydrate and chocolate cravings consistently emerge 24-72 hours prior to your period.',
           clinicalInsight: 'Metabolic demand rises ~150-300 kcal/day in late luteal while cellular magnesium drops. Your cravings are intelligent biological signals for calories and magnesium.',
-          confidence: lutealCravingLogs >= 4 ? 'Confirmed' : 'Emerging',
+          confidence: cravingCycles >= 2 && lutealCravingLogs >= 4 ? 'Confirmed' : 'Emerging',
           cycleDays: [cycleLength - 3, cycleLength - 2, cycleLength - 1],
           associatedPhase: CyclePhase.lateLuteal,
         ));
@@ -256,8 +378,24 @@ class PatternAnalysisService {
     final digestBuffer = StringBuffer();
     digestBuffer.writeln('LONGITUDINAL BIOMARKER DISCOVERIES & PERSONALIZED PATTERNS:');
     digestBuffer.writeln('- Total Health Logs Analyzed: $totalLogs across ~$estimatedCycles cycle(s)');
-    digestBuffer.writeln('- Overall Energy Baseline: ${averageEnergy.toStringAsFixed(1)}/5');
-    digestBuffer.writeln('- Energy By Phase: Follicular: ${phaseEnergyAverages[CyclePhase.follicular]?.toStringAsFixed(1)}/5 | Ovulation: ${phaseEnergyAverages[CyclePhase.ovulatory]?.toStringAsFixed(1)}/5 | Luteal: ${phaseEnergyAverages[CyclePhase.lateLuteal]?.toStringAsFixed(1)}/5 | Menstrual: ${phaseEnergyAverages[CyclePhase.menstrual]?.toStringAsFixed(1)}/5');
+    if (energyCount > 0) {
+      digestBuffer.writeln('- Overall Energy Baseline: ${averageEnergy.toStringAsFixed(1)}/5 ($energyCount energy logs)');
+      final phaseParts = <String>[
+        for (final p in [
+          CyclePhase.follicular,
+          CyclePhase.ovulatory,
+          CyclePhase.lateLuteal,
+          CyclePhase.menstrual,
+        ])
+          if (phaseEnergyAverages.containsKey(p))
+            '${p.name}: ${phaseEnergyAverages[p]!.toStringAsFixed(1)}/5',
+      ];
+      if (phaseParts.isNotEmpty) {
+        digestBuffer.writeln('- Energy By Phase: ${phaseParts.join(' | ')}');
+      }
+    } else {
+      digestBuffer.writeln('- Overall Energy Baseline: Not yet logged');
+    }
 
     if (dominantPhaseSymptoms.isNotEmpty) {
       digestBuffer.writeln('- Frequently Recurring Symptoms by Phase:');
@@ -270,7 +408,15 @@ class PatternAnalysisService {
 
     digestBuffer.writeln('- Verified Personal Behavioral & Physiological Patterns:');
     if (patterns.isEmpty) {
-      digestBuffer.writeln('  * Baseline calibration in progress ($totalLogs/7 check-ins). No recurring hormonal deviations confirmed yet. Provide observant, supportive guidance without assuming unverified patterns.');
+      if (calibratingCycleLength || totalLogs < 7 || distinctPhasesWithData < 2) {
+        digestBuffer.writeln(
+          '  * Calibration in progress ($totalLogs/7 check-ins, $distinctPhasesWithData/2 cycle phases). ${missingRequirements.join("; ")}. No recurring hormonal deviations confirmed yet.',
+        );
+      } else {
+        digestBuffer.writeln(
+          '  * Evaluated $totalLogs check-ins across $distinctPhasesWithData cycle phases; readings appear steady so far with no recurring hormonal dips or spikes crossing pattern thresholds yet.',
+        );
+      }
     } else {
       for (final p in patterns) {
         digestBuffer.writeln('  * [${p.category}] ${p.title} (${p.confidence}): ${p.description}');
@@ -287,22 +433,33 @@ class PatternAnalysisService {
     return LongitudinalProfile(
       totalLogsAnalyzed: totalLogs,
       estimatedCyclesTracked: estimatedCycles,
+      distinctPhasesWithData: distinctPhasesWithData,
+      energyLogsAnalyzed: energyCount,
+      isCycleLengthUnknown: isCycleLengthUnknown,
       averageEnergy: averageEnergy,
       phaseEnergyAverages: phaseEnergyAverages,
       dominantPhaseSymptoms: dominantPhaseSymptoms,
       patterns: patterns,
+      missingRequirements: missingRequirements,
       aiContextDigest: digestBuffer.toString(),
     );
   }
 
-  static LongitudinalProfile _emptyProfile() {
-    return const LongitudinalProfile(
+  static LongitudinalProfile _emptyProfile({bool isCycleLengthUnknown = false}) {
+    return LongitudinalProfile(
       totalLogsAnalyzed: 0,
       estimatedCyclesTracked: 0,
-      averageEnergy: 3.0,
-      phaseEnergyAverages: {},
-      dominantPhaseSymptoms: {},
-      patterns: [],
+      distinctPhasesWithData: 0,
+      energyLogsAnalyzed: 0,
+      isCycleLengthUnknown: isCycleLengthUnknown,
+      averageEnergy: 0.0,
+      phaseEnergyAverages: const {},
+      dominantPhaseSymptoms: const {},
+      patterns: const [],
+      missingRequirements: const [
+        'Log at least 7 daily wellness check-ins',
+        'Check in across at least 2 cycle phases',
+      ],
       aiContextDigest: 'No historical health logs recorded yet. This is her initial check-in session.',
     );
   }

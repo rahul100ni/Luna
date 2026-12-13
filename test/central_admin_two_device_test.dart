@@ -62,24 +62,54 @@ Future<void> _settle(WidgetTester tester, {int steps = 10}) async {
   await tester.pump(const Duration(milliseconds: 150));
 }
 
-Future<({Process process, int port, Directory dir})> _startStagingGateway() async {
-  final dir = await Directory.systemTemp.createTemp('luna-admin-staging-');
+Future<void> _tapPinDigits(WidgetTester tester, String pin) async {
+  for (final ch in pin.split('')) {
+    final keyFinder = find.byKey(ValueKey('admin-pin-key-$ch'));
+    await tester.ensureVisible(keyFinder);
+    await tester.tap(keyFinder);
+    await tester.pump(const Duration(milliseconds: 25));
+  }
+}
+
+Future<({Process process, int port, Directory dir})> _startStagingGateway({
+  String? legacyBetaPassword,
+  Directory? reuseDir,
+}) async {
+  final dir = reuseDir ?? await Directory.systemTemp.createTemp('luna-admin-staging-');
   final stateFile = '${dir.path}${Platform.pathSeparator}state.json';
   final runnerScript = '${dir.path}${Platform.pathSeparator}staging_runner.js';
   final gatewayModule = File('backend/admin_gateway/src/gateway.js').absolute.path.replaceAll(r'\', r'\\');
   final serverModule = File('backend/admin_gateway/src/server.js').absolute.path.replaceAll(r'\', r'\\');
   final stateEscaped = stateFile.replaceAll(r'\', r'\\');
+  final legacyInit = legacyBetaPassword == null
+      ? ''
+      : '''
+const { hashSecretScrypt } = require('$gatewayModule');
+if (!store.state.admin) {
+  const { saltHex, hashHex } = hashSecretScrypt(${jsonEncode(legacyBetaPassword)});
+  store.state.admin = {
+    passwordHash: hashHex,
+    passwordSalt: saltHex,
+    passwordVersion: 1,
+    updatedAt: '2026-12-10T08:00:00Z'
+  };
+  store._persist();
+}
+''';
 
   File(runnerScript).writeAsStringSync('''
 const { AdminGateway, FileStateStore } = require('$gatewayModule');
 const { createNodeHttpServer } = require('$serverModule');
 const store = new FileStateStore('$stateEscaped');
-store.state.telemetryEvents = { e1: { app: 'luna', version: '1.2.24', tokens: 240, timestamp: '2026-12-10T00:00:00Z' } };
+if (!store.state.versions || Object.keys(store.state.versions).length === 0) {
+  store.state.telemetryEvents = { e1: { app: 'luna', version: '1.2.24', tokens: 240, timestamp: '2026-12-10T00:00:00Z' } };
+}
+$legacyInit
 const gw = new AdminGateway({
   store,
   hmacSecret: 'staging-integration-hmac-secret-2026',
-  maxFailedAttempts: 4,
-  lockoutSeconds: 60,
+  maxFailedAttempts: 3,
+  lockoutSeconds: 120,
 });
 const server = createNodeHttpServer(gw);
 server.listen(0, '127.0.0.1', () => {
@@ -141,21 +171,25 @@ void main() {
   });
 
   testWidgets(
-    'Two independent installations prove owner-bootstrapped central admin auth, cross-device publish, secret isolation, and rotation revocation',
+    'Two independent installs share 6-digit leading-zero PIN, enforce wrong-PIN lockout across server restart, rotate & revoke sessions, and keep public updates open',
     (tester) async {
+      await tester.binding.setSurfaceSize(const Size(393, 851));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
       late ({Process process, int port, Directory dir}) srv;
       await tester.runAsync(() async {
         srv = await _startStagingGateway();
       });
+      var currentProc = srv.process;
       addTearDown(() async {
-        srv.process.kill();
+        currentProc.kill();
         if (srv.dir.existsSync()) srv.dir.deleteSync(recursive: true);
       });
 
-      final gatewayUrl = 'http://127.0.0.1:${srv.port}';
+      var gatewayUrl = 'http://127.0.0.1:${srv.port}';
       AdminAuthService.gatewayBaseUrlOverride = gatewayUrl;
 
-      // ── 1. Fresh install on Device A starts locked & stranger cannot claim ownership ──
+      // ── 1. Device A creates shared leading-zero PIN '004219' via UI keypad ──
       await tester.runAsync(() async {
         await databaseFactory.setDatabasesPath(dbDirA.path);
         SharedPreferences.setMockInitialValues({'onboarding_complete': true});
@@ -169,41 +203,73 @@ void main() {
             createdAt: DateTime(2026, 1, 1),
           ),
         );
+      });
 
-        expect(AdminAuthService.isUnlocked, isFalse);
+      await tester.pumpWidget(
+        ProviderScope(
+          child: MaterialApp(
+            home: VersionManagerScreen(
+              colors: PhaseConstants.neutralColors,
+              onClose: () {},
+            ),
+          ),
+        ),
+      );
+      await _settle(tester);
 
-        // First phone sets shared password once (no owner account / Google login needed)
-        final bootA = await AdminAuthService.setupInitialPassword('SharedPass#2026');
-        expect(bootA.ok, isTrue);
-        expect(AdminAuthService.isUnlocked, isTrue);
+      for (int i = 0; i < 5; i++) {
+        await tester.tap(find.text('Luna Updates'));
+        await tester.pump(const Duration(milliseconds: 30));
+      }
+      await _settle(tester, steps: 8);
+      expect(find.text('Create Shared Admin PIN'), findsOneWidget);
 
-        // Second setup attempt is blocked (one-time atomic setup)
-        final duplicateSetup = await AdminAuthService.setupInitialPassword('HijackPassword!99');
+      await _tapPinDigits(tester, '004219');
+      await _settle(tester, steps: 3);
+      expect(find.text('Confirm Admin PIN'), findsOneWidget);
+
+      // Mismatch gives feedback and clears confirmation
+      await _tapPinDigits(tester, '004218');
+      await _settle(tester, steps: 3);
+      expect(find.textContaining('did not match'), findsOneWidget);
+      expect(AdminAuthService.isUnlocked, isFalse);
+
+      // Matching confirmation unlocks & saves atomically
+      await _tapPinDigits(tester, '004219');
+      await _settle(tester, steps: 10);
+      expect(find.text('ADMIN'), findsOneWidget);
+      expect(AdminAuthService.isUnlocked, isTrue);
+
+      await tester.runAsync(() async {
+        // Re-setup attempt is blocked (409)
+        final duplicateSetup = await AdminAuthService.setupInitialPin('999999');
         expect(duplicateSetup.ok, isFalse);
 
-        // Device A publishes release v1.2.24 via central backend
+        // Publish release from Device A
         final pubRes = await AdminAuthService.publishVersion(
-          id: 'rc_1224',
-          version: 'v1.2.24',
-          notes: 'Verified cross-device build',
-          url: 'https://releases.luna.app/Luna-1.2.24-arm64-v8a.apk',
+          id: 'rc_1225',
+          version: 'v1.2.25',
+          notes: 'Next candidate build',
+          url: 'https://releases.luna.app/Luna-v1.2.25.apk',
         );
         expect(pubRes.statusCode, 201);
 
-        // Verify portable backup never contains admin password or session token
+        // Export backup does not leak token or PIN
         final backupJson = await PortableBackupService.exportEncryptedJson(
           password: 'backup-user-pass',
         );
-        expect(backupJson.contains('SharedPass#2026'), isFalse);
+        expect(backupJson.contains('004219'), isFalse);
         expect(backupJson.contains(AdminAuthService.activeToken!), isFalse);
 
-        // Close Device A completely (also requires password on Device A upon reopen!)
         await StorageService.closeForTest();
         AdminAuthService.lock();
-        expect(AdminAuthService.isUnlocked, isFalse);
       });
 
-      // ── 2. Independent fresh Device B UI stays locked until central password enters ──
+      // Unmount Device A tree cleanly
+      await tester.pumpWidget(const SizedBox.shrink());
+      await _settle(tester, steps: 3);
+
+      // ── 2. Independent Device B sees public update without PIN, then unlocks with same PIN '004219' ──
       await tester.runAsync(() async {
         await databaseFactory.setDatabasesPath(dbDirB.path);
         SharedPreferences.setMockInitialValues({'onboarding_complete': true});
@@ -231,11 +297,11 @@ void main() {
       );
       await _settle(tester);
 
-      // Public releases load on Device B cleanly with NO admin password
-      expect(find.text('v1.2.24'), findsOneWidget);
+      // Ordinary users see & can install updates without Admin access
+      expect(find.text('v1.2.25'), findsOneWidget);
+      expect(find.text('Install APK'), findsOneWidget);
       expect(find.text('ADMIN'), findsNothing);
 
-      // Device B 5-taps title -> prompts Shared Central Admin password
       for (int i = 0; i < 5; i++) {
         await tester.tap(find.text('Luna Updates'));
         await tester.pump(const Duration(milliseconds: 30));
@@ -243,37 +309,23 @@ void main() {
       await _settle(tester, steps: 8);
       expect(find.text('Central Admin Access'), findsOneWidget);
 
-      await tester.enterText(
-        find.byKey(const ValueKey('central-admin-password-field')),
-        'SharedPass#2026',
-      );
-      await tester.pump();
-      await tester.tap(find.text('Unlock Admin'));
+      await _tapPinDigits(tester, '004219');
       await _settle(tester, steps: 10);
       expect(find.text('ADMIN'), findsOneWidget);
-
       final deviceBToken = AdminAuthService.activeToken!;
 
-      // ── 3. Changing shared password requires current password & invalidates Device B session ──
+      // Rotate PIN on Device A -> invalidates Device B's token AND old PIN
       await tester.runAsync(() async {
-        // Re-login as Device A (same shared password) and test wrong current password fails
-        final loginA = await AdminAuthService.loginWithPassword('SharedPass#2026', deviceId: 'devA');
+        final loginA = await AdminAuthService.loginWithPin('004219', deviceId: 'devA');
         expect(loginA.ok, isTrue);
 
-        final badChange = await AdminAuthService.changeSharedPassword(
-          currentPassword: 'WrongCurrentPassword',
-          newPassword: 'UpdatedPass#2027',
+        final rotated = await AdminAuthService.changeSharedPin(
+          currentPin: '004219',
+          newPin: '091827',
         );
-        expect(badChange.ok, isFalse);
+        expect(rotated.ok, isTrue);
+        expect(rotated.session?.passwordVersion, 2);
 
-        final goodChange = await AdminAuthService.changeSharedPassword(
-          currentPassword: 'SharedPass#2026',
-          newPassword: 'UpdatedPass#2027',
-        );
-        expect(goodChange.ok, isTrue);
-        expect(goodChange.session?.passwordVersion, 2);
-
-        // Device B's old active session token is now IMMEDIATELY rejected!
         final staleReq = await http.post(
           Uri.parse('$gatewayUrl/admin/versions'),
           headers: {
@@ -284,14 +336,141 @@ void main() {
         );
         expect(staleReq.statusCode, 401);
 
-        // Old password fails on Device B; updated password unlocks cleanly
-        final oldLogin = await AdminAuthService.loginWithPassword('SharedPass#2026', deviceId: 'devB');
-        expect(oldLogin.ok, isFalse);
+        // Old PIN fails cleanly
+        final oldTry = await AdminAuthService.loginWithPin('004219', deviceId: 'devB');
+        expect(oldTry.ok, isFalse);
 
-        final newLogin = await AdminAuthService.loginWithPassword('UpdatedPass#2027', deviceId: 'devB');
-        expect(newLogin.ok, isTrue);
-        expect(newLogin.session?.passwordVersion, 2);
+        // 3 wrong attempts trigger lockout, AND lockout persists after server process restart!
+        for (int i = 0; i < 3; i++) {
+          await AdminAuthService.loginWithPin('111111', deviceId: 'wrong_$i');
+        }
+        final lockedBeforeRestart = await AdminAuthService.loginWithPin('091827', deviceId: 'devB');
+        expect(lockedBeforeRestart.rateLimited, isTrue);
       });
+
+      // Restart staging gateway reusing persistent FileStateStore: lock MUST still hold!
+      await tester.runAsync(() async {
+        currentProc.kill();
+        await currentProc.exitCode;
+        final restarted = await _startStagingGateway(reuseDir: srv.dir);
+        currentProc = restarted.process;
+        gatewayUrl = 'http://127.0.0.1:${restarted.port}';
+        AdminAuthService.gatewayBaseUrlOverride = gatewayUrl;
+
+        final lockedAfterRestart = await AdminAuthService.loginWithPin('091827', deviceId: 'devA_restarted');
+        expect(lockedAfterRestart.rateLimited, isTrue);
+      });
+    },
+  );
+
+  testWidgets(
+    'Existing v1.2.24 beta shared password migrates atomically via UI to 6-digit PIN and revokes legacy sessions',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(393, 851));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      late ({Process process, int port, Directory dir}) srv;
+      await tester.runAsync(() async {
+        srv = await _startStagingGateway(legacyBetaPassword: 'OldBetaPassword#2026');
+      });
+      addTearDown(() async {
+        srv.process.kill();
+        if (srv.dir.existsSync()) srv.dir.deleteSync(recursive: true);
+      });
+
+      final gatewayUrl = 'http://127.0.0.1:${srv.port}';
+      AdminAuthService.gatewayBaseUrlOverride = gatewayUrl;
+
+      await tester.runAsync(() async {
+        await databaseFactory.setDatabasesPath(dbDirA.path);
+        SharedPreferences.setMockInitialValues({'onboarding_complete': true});
+        await StorageService.init();
+      });
+
+      // Grab a legacy password token representing an active old-beta session before upgrade
+      late String legacyToken;
+      await tester.runAsync(() async {
+        final legacyRes = await AdminAuthService.loginWithPassword('OldBetaPassword#2026');
+        expect(legacyRes.ok, isTrue);
+        expect(legacyRes.requiresPinMigration, isTrue);
+        legacyToken = legacyRes.session!.token;
+        AdminAuthService.lock();
+      });
+
+      await tester.pumpWidget(
+        ProviderScope(
+          child: MaterialApp(
+            home: VersionManagerScreen(
+              colors: PhaseConstants.neutralColors,
+              onClose: () {},
+            ),
+          ),
+        ),
+      );
+      await _settle(tester);
+
+      for (int i = 0; i < 5; i++) {
+        await tester.tap(find.text('Luna Updates'));
+        await tester.pump(const Duration(milliseconds: 30));
+      }
+      await _settle(tester, steps: 8);
+
+      // Must prompt legacy password upgrade, NEVER first-time setup
+      expect(find.text('Upgrade Beta to 6-Digit PIN'), findsOneWidget);
+      expect(find.text('Create Shared Admin PIN'), findsNothing);
+
+      await tester.enterText(
+        find.byKey(const ValueKey('migrate-admin-password-field')),
+        'OldBetaPassword#2026',
+      );
+      await tester.tap(find.byKey(const ValueKey('migrate-admin-verify-btn')));
+      await _settle(tester, steps: 6);
+
+      expect(find.text('Choose Your 6-Digit PIN'), findsOneWidget);
+      await _tapPinDigits(tester, '074185');
+      await _settle(tester, steps: 3);
+      expect(find.text('Confirm Your New PIN'), findsOneWidget);
+      await _tapPinDigits(tester, '074185');
+      await _settle(tester, steps: 10);
+
+      expect(find.text('ADMIN'), findsOneWidget);
+      expect(AdminAuthService.activePasswordVersion, 2);
+
+      await tester.runAsync(() async {
+        // Legacy password session token from before migration is revoked
+        final staleRes = await http.post(
+          Uri.parse('$gatewayUrl/admin/versions'),
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Luna-Admin-Token': legacyToken,
+          },
+          body: jsonEncode({'version': 'v1.2.25', 'url': 'https://example.com/a.apk'}),
+        );
+        expect(staleRes.statusCode, 401);
+
+        // Status never reopens setup and now requires PIN on any second device
+        final st = await AdminAuthService.fetchStatus();
+        expect(st.configured, isTrue);
+        expect(st.authMode, 'pin');
+        expect(st.requiresPinMigration, isFalse);
+
+        final devB = await AdminAuthService.loginWithPin('074185', deviceId: 'devB');
+        expect(devB.ok, isTrue);
+        expect(devB.session?.passwordVersion, 2);
+      });
+
+      // Unlock starts two real local HTTP requests. Let their completions
+      // reach the widget tree before tearing down the staging gateway.
+      final progress = find.byType(CircularProgressIndicator, skipOffstage: false);
+      final checking = find.text('Checking...', skipOffstage: false);
+      for (var i = 0; i < 80; i++) {
+        await _settle(tester, steps: 1);
+        if (progress.evaluate().isEmpty && checking.evaluate().isEmpty) break;
+      }
+      expect(progress, findsNothing);
+      expect(checking, findsNothing);
+      expect(find.text('ADMIN'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
     },
   );
 }

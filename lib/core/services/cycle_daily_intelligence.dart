@@ -196,7 +196,13 @@ class CycleDailyIntelligence {
   };
 
   /// Returns tailored guidance for any day of the cycle
-  static DayGuidance getGuidance(int dayOfCycle, CyclePhase phase) {
+  static DayGuidance getGuidance(
+    int dayOfCycle,
+    CyclePhase phase, {
+    int cycleLength = 28,
+    int periodLength = 5,
+    bool isCalibrating = false,
+  }) {
     if (dayOfCycle <= 0) {
       // Unanchored or generic daily wellness
       return const DayGuidance(
@@ -207,12 +213,16 @@ class CycleDailyIntelligence {
       );
     }
 
-    if (_dailyMap.containsKey(dayOfCycle)) {
-      return _dailyMap[dayOfCycle]!;
+    if (isCalibrating) {
+      return DayGuidance(
+        dayHighlight: 'Calibrating · Day $dayOfCycle',
+        doThis: 'Log symptoms, energy, or flow when noticeable so Luna can learn your personal rhythm.',
+        avoidThis: 'Assuming fixed textbook phase dates before your cycle baseline is confirmed.',
+        biologicalContext: 'Luna is waiting for confirmed cycle history before calling later phases.',
+      );
     }
 
-    // For longer cycles (e.g. Day 29-35)
-    if (dayOfCycle > 28) {
+    if (dayOfCycle > cycleLength) {
       return DayGuidance(
         dayHighlight: 'Extended Cycle Day $dayOfCycle · Gentle Holding Pattern',
         doThis: 'Maintain anti-inflammatory warmth, light walking, and magnesium: bleed expected shortly.',
@@ -221,7 +231,14 @@ class CycleDailyIntelligence {
       );
     }
 
-    // Fallback based on phase
+    if (cycleLength == 28 &&
+        periodLength == 5 &&
+        _dailyMap.containsKey(dayOfCycle) &&
+        PhaseConstants.phaseFromDay(dayOfCycle, 28, periodLength: 5) == phase) {
+      return _dailyMap[dayOfCycle]!;
+    }
+
+    // Fallback based on resolved phase
     final phaseInfo = PhaseConstants.getPhaseInfo(phase);
     return DayGuidance(
       dayHighlight: '${phaseInfo.name} Phase · Day $dayOfCycle',

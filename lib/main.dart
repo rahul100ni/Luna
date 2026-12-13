@@ -90,7 +90,11 @@ Future<void> warmUpBackgroundServices() async {
   }
 
   try {
+    NotificationService.onNavigateToRoute = (route) {
+      _router.go(route);
+    };
     await NotificationService.init();
+    NotificationService.flushPendingNavigation();
     final profile = StorageService.getProfile();
     if (profile != null) {
       final history = await StorageService.getPeriodHistory();
@@ -229,9 +233,41 @@ class LunaApp extends ConsumerStatefulWidget {
 
 class _LunaAppState extends ConsumerState<LunaApp> with WidgetsBindingObserver {
   late DateTime _lastActiveDate;
+  Timer? _midnightTimer;
 
-  DateTime _currentCalendarDate() =>
-      (LunaApp.nowOverride?.call() ?? DateTime.now()).toCalendarDate();
+  DateTime _currentNow() =>
+      LunaApp.nowOverride?.call() ?? CycleEngine.currentNow();
+
+  DateTime _currentCalendarDate() => _currentNow().toCalendarDate();
+
+  void _scheduleMidnightRollover() {
+    _midnightTimer?.cancel();
+    if (LunaApp.nowOverride != null || CycleEngine.hasClockOverride) {
+      return;
+    }
+    final now = _currentNow();
+    final nextMidnight = DateTime(now.year, now.month, now.day + 1, 0, 0, 2);
+    final delay = nextMidnight.difference(now);
+    if (delay.isNegative || delay.inSeconds > 90000) return;
+    _midnightTimer = Timer(delay, () {
+      if (!mounted) return;
+      _syncCalendarDateRollover();
+      _scheduleMidnightRollover();
+    });
+  }
+
+  void _syncCalendarDateRollover() {
+    final today = _currentCalendarDate();
+    if (today.calendarDaysDifference(_lastActiveDate) != 0) {
+      _lastActiveDate = today;
+      ref.read(currentCalendarDateProvider.notifier).state = today;
+      unawaited(StorageService.invalidateDailyAiCaches());
+      final cycleState = ref.read(cycleStateProvider);
+      if (cycleState != null && cycleState.isAnchored) {
+        unawaited(NotificationService.schedulePhaseNotifications(cycleState));
+      }
+    }
+  }
 
   @override
   void initState() {
@@ -240,10 +276,12 @@ class _LunaAppState extends ConsumerState<LunaApp> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     CloudGroundTruthService.onLocalDataMerged = _handleRemoteMerge;
     GoogleVaultService.onVaultDataChanged = _handleRemoteMerge;
+    _scheduleMidnightRollover();
   }
 
   @override
   void dispose() {
+    _midnightTimer?.cancel();
     if (CloudGroundTruthService.onLocalDataMerged == _handleRemoteMerge) {
       CloudGroundTruthService.onLocalDataMerged = null;
     }
@@ -257,6 +295,7 @@ class _LunaAppState extends ConsumerState<LunaApp> with WidgetsBindingObserver {
   void _handleRemoteMerge() {
     if (!mounted) return;
     ref.invalidate(profileProvider);
+    unawaited(StorageService.invalidateDailyAiCaches());
     unawaited(_refreshAfterRemoteMerge());
   }
 
@@ -265,6 +304,7 @@ class _LunaAppState extends ConsumerState<LunaApp> with WidgetsBindingObserver {
     if (!mounted) return;
     await ref.read(logEntriesProvider.notifier).refresh();
     if (!mounted) return;
+    _syncCalendarDateRollover();
     final cycleState = ref.read(cycleStateProvider);
     try {
       if (cycleState != null && cycleState.isAnchored) {
@@ -278,17 +318,8 @@ class _LunaAppState extends ConsumerState<LunaApp> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      final today = _currentCalendarDate();
-      if (today.calendarDaysDifference(_lastActiveDate) != 0) {
-        _lastActiveDate = today;
-        ref.invalidate(cycleStateProvider);
-        ref.invalidate(todayLogProvider);
-        ref.invalidate(cycleGapAnalysisProvider);
-        final cycleState = ref.read(cycleStateProvider);
-        if (cycleState != null) {
-          unawaited(NotificationService.schedulePhaseNotifications(cycleState));
-        }
-      }
+      _syncCalendarDateRollover();
+      _scheduleMidnightRollover();
       if (StorageService.onboardingComplete) {
         unawaited(CloudGroundTruthService.syncIfPending());
       }

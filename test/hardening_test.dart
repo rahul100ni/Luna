@@ -759,7 +759,7 @@ void main() {
         await tester.pump(const Duration(milliseconds: 300));
 
         expect(find.text('v1.1.24.61'), findsNothing);
-        final versionFinder = find.textContaining('v1.2.24');
+        final versionFinder = find.textContaining('v1.2.24.1');
         await tester.scrollUntilVisible(versionFinder.first, 300);
         expect(versionFinder, findsWidgets);
 
@@ -869,11 +869,11 @@ void main() {
           for (int i = 0; i < 6; i++) {
             await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
             await tester.pump(const Duration(milliseconds: 100));
-            if (find.text('Period started on this day').evaluate().isNotEmpty) break;
+            if (find.text('Undo').evaluate().isNotEmpty) break;
           }
 
           // Initially _periodStarted is pre-populated true from anchor
-          final toggle = find.text('Period started on this day');
+          final toggle = find.text('Undo');
           await tester.scrollUntilVisible(toggle, 200);
           await tester.tap(toggle);
           await tester.pump(const Duration(milliseconds: 250));

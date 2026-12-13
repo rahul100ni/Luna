@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as path;
+import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/user_profile.dart';
@@ -60,6 +61,17 @@ class StorageService {
   static const String guestScope = 'guest';
   static const String _activeScopePrefsKey = 'luna_active_account_scope';
   static const String _accountRegistryPrefsKey = 'luna_account_registry_v1';
+  static const String _storageGenPrefsKey = 'luna_storage_generation_v1';
+  static int _storageGeneration = 0;
+
+  /// Monotonic generation incremented on wipe, restore, and scope switches so
+  /// delayed callbacks cannot resurrect wiped or replaced data even in guest scope.
+  static int get storageGeneration => _storageGeneration;
+
+  static Future<void> _bumpStorageGeneration() async {
+    _storageGeneration++;
+    await _prefs?.setInt(_storageGenPrefsKey, _storageGeneration);
+  }
   static const Set<String> _accountScopedKeys = {
     'user_profile',
     'onboarding_complete',
@@ -67,9 +79,11 @@ class StorageService {
     'cycle_length_unknown',
     'period_length_unknown',
     'last_chat_session',
+    'chat_fresh_after_v1',
     'custom_science_tiles',
     'legacy_starts_migrated',
     'sync_meta_v1',
+    'last_synced_baseline_v1',
     'cloud_sync_dirty',
     'cloud_sync_id',
     'last_cloud_sync_time',
@@ -313,6 +327,7 @@ class StorageService {
 
   static Future<void> init({String? scope}) async {
     _prefs = await SharedPreferences.getInstance();
+    _storageGeneration = _prefs?.getInt(_storageGenPrefsKey) ?? _storageGeneration;
     try {
       final resolvedScope = scope ?? (_prefs?.getString(_activeScopePrefsKey) ?? guestScope);
       await _activateScope(resolvedScope);
@@ -687,6 +702,7 @@ class StorageService {
 
   // â”€â”€ Clear All Data (full reset of ACTIVE account container only) â”€â”€â”€â”€â”€
   static Future<void> clearAllData() async {
+    await _bumpStorageGeneration();
     final wipedScope = _activeScope;
     await _database.transaction((txn) async {
       await txn.execute('DROP TABLE IF EXISTS pending_restore');
@@ -709,6 +725,38 @@ class StorageService {
       _cachedMemories = const [];
       await invalidateDailyAiCaches();
     }
+    chatSessionVersion.value++;
+    customScienceVersion.value++;
+  }
+
+  /// Device-wide wipe: clears the active scope, all saved account containers,
+  /// the guest container, registry entries, and local recovery_points JSON files.
+  static Future<void> clearAllDeviceData({
+    Directory? recoveryDirOverride,
+  }) async {
+    await _bumpStorageGeneration();
+    final scopes = <String>{
+      guestScope,
+      _activeScope,
+      ...listSavedAccountContainers().map((c) => c.scope),
+    };
+    for (final scope in scopes) {
+      if (scope != _activeScope) {
+        await removeLocalAccountContainer(scope);
+      }
+    }
+    await clearAllData();
+    await _prefs?.remove(_accountRegistryPrefsKey);
+    await _prefs?.remove(_activeScopePrefsKey);
+    try {
+      final baseDir = recoveryDirOverride ??
+          await getApplicationDocumentsDirectory()
+              .timeout(const Duration(seconds: 2));
+      final recoveryDir = Directory('${baseDir.path}/recovery_points');
+      if (await recoveryDir.exists()) {
+        await recoveryDir.delete(recursive: true);
+      }
+    } catch (_) {}
     chatSessionVersion.value++;
     customScienceVersion.value++;
   }
@@ -766,6 +814,7 @@ class StorageService {
     for (final k in keys.toList()) {
       await prefs.remove(k);
     }
+    dispatchContextVersion.value++;
   }
 
   static Future<void> replaceSnapshotRows(List<PeriodEntry> periods,
@@ -1015,6 +1064,20 @@ class StorageService {
       return ChatHistoryService.migrateAndNormalize(raw);
     } catch (_) {
       return [];
+    }
+  }
+
+  static DateTime? getChatFreshAfter() {
+    final raw = _prefs?.getString(_k('chat_fresh_after_v1'));
+    if (raw == null || raw.isEmpty) return null;
+    return DateTime.tryParse(raw);
+  }
+
+  static Future<void> setChatFreshAfter(DateTime? dt) async {
+    if (dt == null) {
+      await _prefs?.remove(_k('chat_fresh_after_v1'));
+    } else {
+      await _prefs?.setString(_k('chat_fresh_after_v1'), dt.toIso8601String());
     }
   }
 
@@ -1721,6 +1784,13 @@ class StorageService {
     };
   }
 
+  static String? getLastSyncedBaselineJson() =>
+      _prefs?.getString(_k('last_synced_baseline_v1'));
+
+  static Future<void> saveLastSyncedBaselineJson(String raw) async {
+    await _prefs?.setString(_k('last_synced_baseline_v1'), raw);
+  }
+
   static Future<void> saveSyncMeta(Map<String, dynamic> meta) async {
     await _prefs?.setString(_k(_syncMetaPrefsKey), jsonEncode(meta));
   }
@@ -1904,10 +1974,10 @@ class StorageService {
       _prefs?.getBool(_k('google_vault_enabled')) ?? false;
 
   static String? get googleVaultUid =>
-      _prefs?.getString(_k('google_vault_uid'));
+      isGoogleVaultEnabled ? _prefs?.getString(_k('google_vault_uid')) : null;
 
   static String? get googleVaultEmail =>
-      _prefs?.getString(_k('google_vault_email'));
+      isGoogleVaultEnabled ? _prefs?.getString(_k('google_vault_email')) : null;
 
   static bool hasExplicitCloudOptIn() {
     if (isGoogleVaultEnabled && (googleVaultUid?.isNotEmpty ?? false)) {
@@ -1943,8 +2013,35 @@ class StorageService {
   static Future<void> clearGoogleVaultBinding({String? scope}) async {
     final target = scope ?? _activeScope;
     await _prefs?.setBool(_k('google_vault_enabled', target), false);
+    await _prefs?.remove(_k('google_vault_uid', target));
+    await _prefs?.remove(_k('google_vault_email', target));
     await _prefs?.setString(_k('google_vault_sync_status', target), 'savedLocally');
     await _prefs?.remove(_k('google_vault_last_error', target));
+
+    final existing = listSavedAccountContainers();
+    final updated = <AccountContainerInfo>[];
+    bool changed = false;
+    for (final c in existing) {
+      if (c.scope == target && (c.uid != null || c.email != null)) {
+        updated.add(
+          AccountContainerInfo(
+            scope: c.scope,
+            uid: null,
+            email: null,
+            displayName: c.displayName,
+            lastActiveAt: DateTime.now().toUtc(),
+            lastBackedUpAt: c.lastBackedUpAt,
+          ),
+        );
+        changed = true;
+      } else {
+        updated.add(c);
+      }
+    }
+    if (changed) {
+      await _saveAccountRegistry(updated);
+    }
+    dispatchContextVersion.value++;
   }
 
   static String getVaultSyncStateName() =>
@@ -2057,6 +2154,7 @@ class StorageService {
     String? displayName,
   }) async {
     if (_activeScope == targetScope) return;
+    await _bumpStorageGeneration();
     _lastSyncMicros = 0;
     await invalidateDailyAiCaches();
     await _activateScope(targetScope);

@@ -968,9 +968,9 @@ void main() {
           // 1. CalendarScreen: Mark period start on Day 1.
           await _pumpSharedScreen(tester, container, const CalendarScreen(), tag: 'cal-1');
           await _selectCalendarDay(tester, day1);
-          final startBtn = find.text('Period Start').evaluate().isNotEmpty
-              ? find.text('Period Start')
-              : find.text('Mark as Period Start');
+          final startBtn = find.text('Record period start').evaluate().isNotEmpty
+              ? find.text('Record period start')
+              : find.text('My period started today');
           await _tapVisible(tester, startBtn.first);
           await _drainUiAsync(
             tester,
@@ -981,7 +981,7 @@ void main() {
           expect(container.read(periodHistoryProvider).first.startDate.toCalendarDate(), day1);
           final storedAfterStart = await tester.runAsync(StorageService.getPeriodHistory);
           expect(storedAfterStart!.first.startDate.toCalendarDate(), day1);
-          expect(find.text('Period start date'), findsOneWidget);
+          expect(find.textContaining('Started on'), findsOneWidget);
 
           // 2. LogScreen: Log Medium flow + Good mood on Day 2.
           await _pumpSharedScreen(tester, container, LogScreen(initialDate: day2), tag: 'log-d2');
@@ -1004,7 +1004,7 @@ void main() {
           await _selectCalendarDay(tester, day3);
           await _tapVisible(tester, find.text('Ended on this day'));
           await tester.pumpAndSettle();
-          await _tapVisible(tester, find.text('Confirm End'));
+          await _tapVisible(tester, find.text('Confirm end'));
           await _drainUiAsync(
             tester,
             until: () => container.read(periodHistoryProvider).first.endDate != null,
@@ -1073,7 +1073,11 @@ void main() {
 
           // 6. LogScreen: Log Spotting on Day 6 (outside 4-day window) -> does NOT trigger Extended bleed.
           await _pumpSharedScreen(tester, container, LogScreen(initialDate: day6), tag: 'log-d6');
+          await _tapVisible(tester, find.text('Add sleep, spotting, cramps & notes (optional)'));
+          await tester.pumpAndSettle();
           await _tapVisible(tester, find.text('Spotting'));
+          await _tapVisible(tester, find.text('Done'));
+          await tester.pumpAndSettle();
           await _tapVisible(tester, find.textContaining('Save today'));
           await _drainUiAsync(tester);
           await tester.pump(const Duration(milliseconds: 1500));
@@ -1124,10 +1128,16 @@ void main() {
             await container.read(periodHistoryProvider.notifier).recordPeriodStop(existingEnd);
           });
 
-          // 1. Tapping inside existing [start..end] span shows overlap dialog; Cancel preserves state.
+          // 1. Inside existing [start..end] span: Calendar suppresses routine start; LogScreen Period dates -> overlap dialog; Cancel preserves state.
           await _pumpSharedScreen(tester, container, const CalendarScreen(), tag: 'cal-overlap');
           await _selectCalendarDay(tester, existingDay2);
-          await _tapVisible(tester, find.text('Period Start'));
+          expect(find.text('Period day 2'), findsOneWidget);
+          expect(find.text('Record period start'), findsNothing);
+
+          await _pumpSharedScreen(tester, container, LogScreen(initialDate: existingDay2), tag: 'log-overlap-cancel');
+          await _tapVisible(tester, find.text('Period dates'));
+          await tester.pumpAndSettle();
+          await _tapVisible(tester, find.text('Record period start'));
           await tester.pumpAndSettle();
           expect(find.text('Overlaps recorded period'), findsOneWidget);
           await tester.tap(find.text('Cancel'));
@@ -1137,8 +1147,9 @@ void main() {
           expect(container.read(periodHistoryProvider).first.startDate.toCalendarDate(), existingStart);
 
           // 2. Tapping 5 days BEFORE existingStart triggers bidirectional guard -> "Move start here".
+          await _pumpSharedScreen(tester, container, const CalendarScreen(), tag: 'cal-move-earlier');
           await _selectCalendarDay(tester, movedEarlier);
-          await _tapVisible(tester, find.text('Period Start'));
+          await _tapVisible(tester, find.text('Record period start'));
           await tester.pumpAndSettle();
           expect(find.text('Move existing start or add new?'), findsOneWidget);
           await tester.tap(find.text('Move start here'));
@@ -1161,7 +1172,7 @@ void main() {
             LogScreen(initialDate: movedEarlier),
             tag: 'log-moved',
           );
-          expect(find.text('Period started on this day'), findsOneWidget);
+          expect(find.textContaining('Started on'), findsOneWidget);
 
           await _pumpSharedScreen(tester, container, const InsightsScreen(), tag: 'insights-moved');
           expect(find.textContaining('Follicular Phase · Day 9 of 28'), findsOneWidget);
@@ -1201,7 +1212,7 @@ void main() {
             LogScreen(initialDate: today),
             tag: 'log-unmark',
           );
-          await _tapVisible(tester, find.text('Period started today'));
+          await _tapVisible(tester, find.text('Undo'));
 
           final saveBtn = find.text('Save today 💜');
           expect(saveBtn, findsOneWidget);
@@ -1240,7 +1251,7 @@ void main() {
             LogScreen(initialDate: today),
             tag: 'log-unmark-no-row',
           );
-          await _tapVisible(tester, find.text('Period started today'));
+          await _tapVisible(tester, find.text('Undo'));
           await _tapVisible(tester, find.text('Save today 💜'));
           await _drainUiAsync(tester);
           await tester.pump(const Duration(milliseconds: 1500));
@@ -1330,7 +1341,9 @@ void main() {
             LogScreen(initialDate: splitDate),
             tag: 'log-overlap-split',
           );
-          await _tapVisible(tester, find.text('My period started on this day'));
+          await _tapVisible(tester, find.text('Period dates'));
+          await tester.pumpAndSettle();
+          await _tapVisible(tester, find.text('Record period start'));
           await tester.pumpAndSettle();
           expect(find.text('Overlaps recorded period'), findsOneWidget);
           await tester.tap(find.text('New cycle start'));

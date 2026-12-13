@@ -630,7 +630,7 @@ void main() {
         // Emoji avatar initial must not produce unpaired surrogate (\uFFFD)
         expect(find.text('\uFFFD'), findsNothing);
 
-        final dataTile = find.text('Cloud vault, backup, and reset options');
+        final dataTile = find.text('Local storage, backup, and reset options');
         await tester.scrollUntilVisible(
           dataTile,
           150,
@@ -733,7 +733,7 @@ void main() {
         await tester.pumpAndSettle();
 
         // 2. Trigger Wipe Device Only, then navigate back BEFORE pendingUpload completes
-        final dataTile = find.text('Cloud vault, backup, and reset options');
+        final dataTile = find.text('Local storage, backup, and reset options');
         await tester.scrollUntilVisible(
           dataTile,
           150,

@@ -364,7 +364,7 @@ void main() {
 
       // LogScreen is a pushed modal with a sticky Save footer (no inactive bottom nav).
       expect(find.byType(LunaBottomNav), findsNothing);
-      final detailTrigger = find.text('Add flow, sleep, cramps & notes (optional)');
+      final detailTrigger = find.text('Add sleep, spotting, cramps & notes (optional)');
       await tester.scrollUntilVisible(
         detailTrigger,
         150,
@@ -383,8 +383,10 @@ void main() {
       await tester.tap(find.text('Spotting'));
       await _settle(tester, steps: 3);
 
-      // FLOW options inside the open sheet must stay visible after tapping Spotting.
-      expect(find.text('Heavy'), findsOneWidget);
+      // Routine period FLOW intensities (Light/Medium/Heavy) must stay absent outside recorded periods.
+      expect(find.text('Light'), findsNothing);
+      expect(find.text('Medium'), findsNothing);
+      expect(find.text('Heavy'), findsNothing);
 
       await tester.tap(find.text('Done'));
       await _settle(tester, steps: 4);
@@ -629,13 +631,13 @@ void main() {
       }
       await _settle(tester, steps: 4);
 
+      // B2 fix: Device-wide "Wipe Device Only" clears all local containers
+      // (both active Google UID and previous Guest data) so guest history
+      // cannot reappear after a full device wipe.
       expect(find.text('ONBOARDING_ROUTE'), findsOneWidget);
       expect(StorageService.activeScope, StorageService.guestScope);
-      expect(StorageService.getLastChatSession().length, 1);
-      expect(
-        StorageService.getLastChatSession().first['text'],
-        'Guest chat stays safe',
-      );
+      expect(StorageService.getLastChatSession(), isEmpty);
+      expect(StorageService.onboardingComplete, isFalse);
       expect(StorageService.hasPendingCloudSync(), isFalse);
       expect(tester.takeException(), isNull);
     },

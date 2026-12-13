@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -12,12 +14,14 @@ class PlannedNotification {
   final String title;
   final String body;
   final DateTime scheduledDate;
+  final String payloadRoute;
 
   const PlannedNotification({
     required this.id,
     required this.title,
     required this.body,
     required this.scheduledDate,
+    this.payloadRoute = '/home',
   });
 }
 
@@ -42,6 +46,107 @@ class NotificationService {
       'Daily cycle intelligence, period reminders, and comfort updates';
 
   static const Color brandColor = Color(0xFFD94F6E);
+
+  static const Set<String> _allowedRoutes = {
+    '/home',
+    '/log',
+    '/luna',
+    '/calendar',
+    '/insights',
+  };
+
+  static void Function(String route)? onNavigateToRoute;
+  static String? _pendingRoute;
+  static String? _lastHandledPayload;
+  static DateTime? _lastHandledAt;
+
+  static String encodePayload({
+    required String route,
+    required String type,
+    String? accountScope,
+  }) {
+    return jsonEncode({
+      'v': 1,
+      'route': route,
+      'type': type,
+      if (accountScope != null) 'accountScope': accountScope,
+    });
+  }
+
+  static String? parseSafeRouteFromPayload(
+    String? rawPayload, {
+    String? currentScope,
+    bool hasProfile = true,
+  }) {
+    if (!hasProfile) return null;
+    if (rawPayload == null || rawPayload.trim().isEmpty) return null;
+    try {
+      final decoded = jsonDecode(rawPayload);
+      if (decoded is! Map) return null;
+      final route = decoded['route']?.toString();
+      if (route == null || !_allowedRoutes.contains(route)) return null;
+      final payloadScope = decoded['accountScope']?.toString();
+      if (payloadScope != null &&
+          currentScope != null &&
+          payloadScope != currentScope) {
+        return null;
+      }
+      return route;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static void handleNotificationPayload(String? rawPayload, {DateTime? now}) {
+    if (rawPayload == null || rawPayload.trim().isEmpty) return;
+    final currentTime = now ?? DateTime.now();
+    // Debounce accidental double-delivery (e.g. cold-launch + callback) within 5s,
+    // while allowing recurring daily reminders with the same payload on later taps/days.
+    if (rawPayload == _lastHandledPayload &&
+        _lastHandledAt != null &&
+        currentTime.difference(_lastHandledAt!).abs() < const Duration(seconds: 5)) {
+      return;
+    }
+    final route = parseSafeRouteFromPayload(
+      rawPayload,
+      currentScope: StorageService.isInitialized ? StorageService.activeScope : null,
+      hasProfile: !StorageService.isInitialized || StorageService.getProfile() != null,
+    );
+    if (route == null) return;
+    _lastHandledPayload = rawPayload;
+    _lastHandledAt = currentTime;
+    if (onNavigateToRoute != null &&
+        StorageService.isInitialized &&
+        StorageService.getProfile() != null) {
+      onNavigateToRoute!(route);
+    } else {
+      _pendingRoute = route;
+    }
+  }
+
+  static void flushPendingNavigation() {
+    final route = _pendingRoute;
+    if (route == null || onNavigateToRoute == null) return;
+    if (!StorageService.isInitialized || StorageService.getProfile() == null) {
+      return;
+    }
+    _pendingRoute = null;
+    onNavigateToRoute!(route);
+  }
+
+  @visibleForTesting
+  static void resetForTest() {
+    onNavigateToRoute = null;
+    _pendingRoute = null;
+    _lastHandledPayload = null;
+    _lastHandledAt = null;
+  }
+
+  static String dailyCheckinTitleForHour(int hour) {
+    if (hour >= 5 && hour < 12) return 'Time for your morning check-in ☀️';
+    if (hour >= 12 && hour < 17) return 'Time for your afternoon check-in 🌿';
+    return 'Time for your daily check-in 🌙';
+  }
 
   /// Initializes timezone data, notification channels, and Android settings.
   /// Idempotent and single-flight safe when triggered asynchronously at launch.
@@ -68,10 +173,16 @@ class NotificationService {
         _initialized = await _plugin.initialize(
               initSettings,
               onDidReceiveNotificationResponse: (details) {
-                // App opened from notification: can deeplink here in future
+                handleNotificationPayload(details.payload);
               },
             ) ??
             false;
+        if (_initialized) {
+          final launchDetails = await _plugin.getNotificationAppLaunchDetails();
+          if (launchDetails?.didNotificationLaunchApp == true) {
+            handleNotificationPayload(launchDetails?.notificationResponse?.payload);
+          }
+        }
       } catch (e) {
         debugPrint('NotificationService init error: $e');
       }
@@ -188,6 +299,7 @@ class NotificationService {
           title: 'Checking in on you 🌙',
           body: 'Is today Day 1? Tap to log your bleed and align your daily guidance. 💕',
           scheduledDate: expectedTrigger,
+          payloadRoute: '/log',
         ));
       }
 
@@ -202,6 +314,7 @@ class NotificationService {
           title: 'Thinking of you 🫂',
           body: 'Cycle variation is completely normal. Tap to update your rhythm or check in today.',
           scheduledDate: overdueTrigger,
+          payloadRoute: '/log',
         ));
       } else {
         final overdueDay = nextPeriod.addCalendarDays(2);
@@ -212,6 +325,7 @@ class NotificationService {
             title: 'Thinking of you 🫂',
             body: 'Cycle variation is completely normal. Tap to update your rhythm or check in today.',
             scheduledDate: overdueTrigger,
+            payloadRoute: '/log',
           ));
         }
       }
@@ -321,6 +435,7 @@ class NotificationService {
         body: notif.body,
         scheduledDate: notif.scheduledDate,
         scheduleMode: safeScheduleMode,
+        payloadRoute: notif.payloadRoute,
       );
     }
   }
@@ -347,7 +462,7 @@ class NotificationService {
 
     await _plugin.zonedSchedule(
       10,
-      'Time for your evening check-in 🌙',
+      dailyCheckinTitleForHour(hour),
       'Take 30 seconds to log your mood, energy, and physical state today.',
       scheduled,
       const NotificationDetails(
@@ -361,6 +476,11 @@ class NotificationService {
           color: brandColor,
           styleInformation: BigTextStyleInformation(''),
         ),
+      ),
+      payload: encodePayload(
+        route: '/luna',
+        type: 'daily_checkin',
+        accountScope: StorageService.isInitialized ? StorageService.activeScope : null,
       ),
       androidScheduleMode: scheduleMode,
       uiLocalNotificationDateInterpretation:
@@ -376,6 +496,7 @@ class NotificationService {
     required String body,
     required DateTime scheduledDate,
     required AndroidScheduleMode scheduleMode,
+    String payloadRoute = '/home',
   }) async {
     final now = DateTime.now();
     if (!scheduledDate.isAfter(now)) return;
@@ -398,6 +519,11 @@ class NotificationService {
           color: brandColor,
           styleInformation: BigTextStyleInformation(''),
         ),
+      ),
+      payload: encodePayload(
+        route: payloadRoute,
+        type: 'cycle_reminder_$id',
+        accountScope: StorageService.isInitialized ? StorageService.activeScope : null,
       ),
       androidScheduleMode: scheduleMode,
       uiLocalNotificationDateInterpretation:

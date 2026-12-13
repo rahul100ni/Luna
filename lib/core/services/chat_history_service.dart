@@ -1,4 +1,5 @@
 import 'package:intl/intl.dart';
+import 'cycle_engine.dart';
 import 'luna_ai_orchestrator.dart';
 
 /// A single local calendar day's grouped chat thread in Luna AI.
@@ -95,17 +96,25 @@ class ChatHistoryService {
     DateTime? nowOverride,
   }) {
     if (raw.isEmpty) return const [];
-    final fallbackNow = (nowOverride ?? DateTime.now()).toLocal();
-    final seenTurnKeys = <String>{};
+    final rawAnchor = (nowOverride ?? CycleEngine.currentNow()).toLocal();
+    final fallbackNow = nowOverride != null
+        ? rawAnchor
+        : DateTime(rawAnchor.year, rawAnchor.month, rawAnchor.day);
+    final indexByTurnKey = <String, int>{};
     final out = <Map<String, dynamic>>[];
 
     for (final item in raw) {
       final map = Map<String, dynamic>.from(item);
-      final isUser = map['isUser'] == true;
+      final isUser = map['isUser'] == true ||
+          map['role']?.toString().toLowerCase() == 'user';
       final text = map['text']?.toString() ?? '';
       if (text.trim().isEmpty && map['deliveryState'] != 'failed') continue;
 
-      final localTime = _parseLocalTime(map['time'], fallback: fallbackNow);
+      final rawTimeValue = map['time'] ??
+          map['timestamp'] ??
+          map['createdAt'] ??
+          map['created_at'];
+      final localTime = _parseLocalTime(rawTimeValue, fallback: fallbackNow);
       map['time'] = localTime.toIso8601String();
       map['isUser'] = isUser;
 
@@ -118,10 +127,21 @@ class ChatHistoryService {
       final turnId = map['turnId']?.toString().trim();
       final roleTag = isUser ? 'u' : 'a';
       final dedupKey = (turnId != null && turnId.isNotEmpty)
-          ? '$roleTag|tid:$turnId|${map['deliveryState'] ?? 'sent'}'
+          ? '$roleTag|tid:$turnId'
           : '$roleTag|${localTime.toUtc().toIso8601String()}|${text.trim()}';
-      if (!seenTurnKeys.add(dedupKey)) continue;
+      final existingIdx = indexByTurnKey[dedupKey];
+      if (existingIdx != null) {
+        final existingState =
+            out[existingIdx]['deliveryState']?.toString() ?? 'sent';
+        final newState = map['deliveryState']?.toString() ?? 'sent';
+        // Reconcile failed vs sent for the same (turnId, role): sent always wins.
+        if (existingState == 'failed' && newState != 'failed') {
+          out[existingIdx] = map;
+        }
+        continue;
+      }
 
+      indexByTurnKey[dedupKey] = out.length;
       out.add(map);
     }
 
@@ -144,7 +164,7 @@ class ChatHistoryService {
     final byDay = <String, List<Map<String, dynamic>>>{};
     final orderedKeys = <String>[];
     for (final msg in normalized) {
-      final dt = _parseLocalTime(msg['time'], fallback: DateTime.now());
+      final dt = _parseLocalTime(msg['time'], fallback: CycleEngine.currentNow());
       final dk = localDayKey(dt);
       if (!byDay.containsKey(dk)) {
         orderedKeys.add(dk);
@@ -169,7 +189,7 @@ class ChatHistoryService {
   }
 
   static String formatDayLabel(DateTime localDay, {DateTime? nowOverride}) {
-    final now = _localDateOnly(nowOverride ?? DateTime.now());
+    final now = _localDateOnly(nowOverride ?? CycleEngine.currentNow());
     final day = _localDateOnly(localDay);
     final diff = now.difference(day).inDays;
     if (diff == 0) return 'Today';
@@ -184,7 +204,7 @@ class ChatHistoryService {
   }
 
   static String formatNeutralDateFallback(DateTime localDay, {DateTime? nowOverride}) {
-    final now = _localDateOnly(nowOverride ?? DateTime.now());
+    final now = _localDateOnly(nowOverride ?? CycleEngine.currentNow());
     final day = _localDateOnly(localDay);
     if (day.year == now.year) {
       return DateFormat('EEEE, MMM d').format(day);
@@ -313,7 +333,7 @@ class ChatHistoryService {
 
     final byDay = <String, List<Map<String, dynamic>>>{};
     for (final msg in normalized) {
-      final dt = _parseLocalTime(msg['time'], fallback: DateTime.now());
+      final dt = _parseLocalTime(msg['time'], fallback: CycleEngine.currentNow());
       final dk = localDayKey(dt);
       byDay.putIfAbsent(dk, () => []).add(msg);
     }
@@ -324,8 +344,8 @@ class ChatHistoryService {
       final userCount = msgs.where(isGenuineUserMessage).length;
       if (genuineOnly && userCount == 0) continue;
 
-      final firstDt = _parseLocalTime(msgs.first['time'], fallback: DateTime.now());
-      final lastDt = _parseLocalTime(msgs.last['time'], fallback: DateTime.now());
+      final firstDt = _parseLocalTime(msgs.first['time'], fallback: CycleEngine.currentNow());
+      final lastDt = _parseLocalTime(msgs.last['time'], fallback: CycleEngine.currentNow());
       final localDay = _localDateOnly(firstDt);
       final topic = buildTopicTitle(msgs, localDay, nowOverride: nowOverride);
 

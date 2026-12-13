@@ -370,14 +370,21 @@ class PeriodHistoryNotifier extends StateNotifier<List<PeriodEntry>> {
   }
 }
 
+// -- Reactive Authoritative Local Calendar Day --------------------------------
+final currentCalendarDateProvider = StateProvider<DateTime>(
+  (ref) => CycleEngine.currentNow().toCalendarDate(),
+);
+
 // -- Cycle State Provider -------------------------------------------------------
 final cycleStateProvider = Provider<CycleState?>((ref) {
   final profile = ref.watch(profileProvider);
   final history = ref.watch(periodHistoryProvider);
   final isUnknown = ref.watch(isCycleLengthUnknownProvider);
+  final today = ref.watch(currentCalendarDateProvider);
   if (profile == null) return null;
   return CycleEngine.calculate(
     profile,
+    asOf: today,
     periodHistory: history,
     isCycleLengthUnknown: isUnknown,
   );
@@ -412,8 +419,14 @@ final currentPhaseProvider = Provider<CyclePhase>((ref) {
 final cycleGapAnalysisProvider = Provider<CycleGapAnalysis>((ref) {
   final profile = ref.watch(profileProvider);
   final history = ref.watch(periodHistoryProvider);
+  final today = ref.watch(currentCalendarDateProvider);
   if (profile == null) return CycleGapAnalysis.unknown;
-  return CycleEngine.analyzeGaps(profile, history, isCycleLengthUnknown: StorageService.isCycleLengthUnknown());
+  return CycleEngine.analyzeGaps(
+    profile,
+    history,
+    asOf: today,
+    isCycleLengthUnknown: StorageService.isCycleLengthUnknown(),
+  );
 });
 
 // -- Baseline Drift Suggestion Provider (non-destructive) ----------------------
@@ -546,7 +559,7 @@ class LogEntriesNotifier extends StateNotifier<List<LogEntry>> {
     await ready;
     await _ref.read(periodHistoryProvider.notifier).ready;
     if (!mounted) return;
-    final todayNorm = DateTime.now().toCalendarDate();
+    final todayNorm = CycleEngine.currentNow().toCalendarDate();
     final history = _ref.read(periodHistoryProvider);
     final anchorToday = history
         .where((p) => p.startDate.calendarDaysDifference(todayNorm) == 0)
@@ -767,8 +780,7 @@ class LogEntriesNotifier extends StateNotifier<List<LogEntry>> {
     final history = [..._ref.read(periodHistoryProvider)]
       ..sort((a, b) => b.startDate.toCalendarDate().compareTo(a.startDate.toCalendarDate()));
     final latestAnchor = history.isNotEmpty ? history.first.startDate.toCalendarDate() : null;
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
+    final today = CycleEngine.currentNow().toCalendarDate();
 
     // Completed historical cycles with explicit end dates (excluding active cycle)
     final explicitStopRuns = <int>[];
@@ -866,7 +878,7 @@ class LogEntriesNotifier extends StateNotifier<List<LogEntry>> {
   }
 
   LogEntry? get todayEntry {
-    final today = DateTime.now();
+    final today = CycleEngine.currentNow().toCalendarDate();
     try {
       return state.firstWhere(
         (e) =>
@@ -883,7 +895,7 @@ class LogEntriesNotifier extends StateNotifier<List<LogEntry>> {
 // -- Today Log Provider ---------------------------------------------------------
 final todayLogProvider = Provider<LogEntry?>((ref) {
   final entries = ref.watch(logEntriesProvider);
-  final today = DateTime.now();
+  final today = ref.watch(currentCalendarDateProvider);
   try {
     return entries.firstWhere(
       (e) =>
@@ -901,6 +913,8 @@ final patternProfileProvider = Provider<LongitudinalProfile>((ref) {
   final logs = ref.watch(logEntriesProvider);
   final profile = ref.watch(profileProvider);
   final history = ref.watch(periodHistoryProvider);
+  final today = ref.watch(currentCalendarDateProvider);
+  final isCycleUnknown = ref.watch(isCycleLengthUnknownProvider);
   if (profile == null) {
     return PatternAnalysisService.analyze(
       logs: logs,
@@ -909,14 +923,18 @@ final patternProfileProvider = Provider<LongitudinalProfile>((ref) {
         name: 'You',
         averageCycleLength: 28,
         averagePeriodLength: 5,
-        createdAt: DateTime.now(),
+        createdAt: today,
       ),
       periodHistory: history,
+      asOf: today,
+      isCycleLengthUnknown: isCycleUnknown,
     );
   }
   return PatternAnalysisService.analyze(
     logs: logs,
     profile: profile,
     periodHistory: history,
+    asOf: today,
+    isCycleLengthUnknown: isCycleUnknown,
   );
 });

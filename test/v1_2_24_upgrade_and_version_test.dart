@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:ffi' show Abi;
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -63,6 +64,29 @@ void _installStubFonts() {
 }
 
 void main() {
+  test('Version Manager preserves the installed split on both release links', () {
+    const base = 'https://github.com/rahul100ni/Luna/releases/download/';
+    for (final tag in ['stable-1.2.24', 'v1.2.24.1']) {
+      final dir = '$base$tag/';
+      final version = tag.replaceFirst('stable-', 'v');
+      for (final asset in ['Luna-$version.apk', 'Luna-arm64-v8a.apk']) {
+        final url = '$dir$asset';
+        expect(VersionManagerScreen.apkUrlForAbi(url, Abi.androidArm64), url);
+        expect(VersionManagerScreen.apkUrlForAbi(url, Abi.androidArm),
+            '${dir}Luna-armeabi-v7a.apk');
+        expect(VersionManagerScreen.apkUrlForAbi(url, Abi.androidX64),
+            '${dir}Luna-x86_64.apk');
+      }
+    }
+    for (final url in [
+      '${base}v1.2.24.1/Luna-universal.apk',
+      '${base}v1.1.24/Luna-v1.1.24.apk',
+      'https://example.com/Luna-v1.2.24.apk',
+    ]) {
+      expect(VersionManagerScreen.apkUrlForAbi(url, Abi.androidX64), url);
+    }
+  });
+
   late Directory dbDir;
 
   setUpAll(() {
@@ -145,7 +169,7 @@ void main() {
     expect(requests.any((u) => u.host == 'api.deepseek.com'), isTrue);
   });
 
-  testWidgets('Updater offers v1.2.24 to older build and stops offering after v1.2.24 is installed', (tester) async {
+  testWidgets('Updater offers v1.2.24.1 over stable v1.2.24 and recognizes the installed update', (tester) async {
     SharedPreferences.setMockInitialValues({'onboarding_complete': true});
     await tester.runAsync(() => StorageService.init());
 
@@ -155,17 +179,17 @@ void main() {
           jsonEncode({
             'versions': [
               {
-                'id': 'rel_1224',
-                'version': 'v1.2.24',
+                'id': 'rel_12241',
+                'version': 'v1.2.24.1',
                 'notes': 'Shared admin auth + lossless upgrade',
-                'url': 'https://github.com/vakya/luna/releases/download/v1.2.24/Luna-arm64-v8a.apk',
+                'url': 'https://github.com/rahul100ni/Luna/releases/download/v1.2.24.1/Luna-arm64-v8a.apk',
                 'date': '2026-12-10T08:00:00Z',
               },
               {
-                'id': 'rel_1124',
-                'version': 'v1.1.24.61',
+                'id': 'rel_1224',
+                'version': 'v1.2.24',
                 'notes': 'Previous release',
-                'url': 'https://github.com/vakya/luna/releases/download/v1.1.24.61/Luna-arm64-v8a.apk',
+                'url': 'https://github.com/rahul100ni/Luna/releases/download/stable-1.2.24/Luna-arm64-v8a.apk',
                 'date': '2026-10-01T08:00:00Z',
               },
             ],
@@ -180,24 +204,24 @@ void main() {
     AdminAuthService.clientOverride = client;
 
     await http.runWithClient(() async {
-      // 1. Older distributed build (v1.1.24.61) sees v1.2.24 offered
+      // 1. Older distributed build (v1.2.24) sees v1.2.24.1 offered
       await tester.pumpWidget(
         MaterialApp(
           home: VersionManagerScreen(
             colors: PhaseConstants.neutralColors,
             onClose: () {},
-            installedVersionOverride: 'v1.1.24.61',
+            installedVersionOverride: 'v1.2.24',
           ),
         ),
       );
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 60)));
       await tester.pump(const Duration(milliseconds: 200));
 
-      expect(find.text('v1.2.24'), findsOneWidget);
+      expect(find.text('v1.2.24.1'), findsOneWidget);
       expect(find.text('UPDATE AVAILABLE'), findsOneWidget);
       expect(find.text('Install APK'), findsWidgets);
 
-      // 2. Installed v1.2.24 stops offering v1.2.24
+      // 2. Installed v1.2.24.1 stops offering itself
       await tester.pumpWidget(
         MaterialApp(
           home: VersionManagerScreen(
@@ -210,7 +234,7 @@ void main() {
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 60)));
       await tester.pump(const Duration(milliseconds: 200));
 
-      expect(find.text('Installed v1.2.24 · Select a release'), findsOneWidget);
+      expect(find.text('Installed v1.2.24.1 · Select a release'), findsOneWidget);
       expect(find.text('INSTALLED'), findsOneWidget);
       expect(find.text('UPDATE AVAILABLE'), findsNothing);
       expect(find.text('Installed'), findsOneWidget);
