@@ -20,7 +20,8 @@ import '../../shared/widgets/period_action_helpers.dart';
 
 class LogScreen extends ConsumerStatefulWidget {
   final DateTime? initialDate;
-  const LogScreen({super.key, this.initialDate});
+  final bool editFlow;
+  const LogScreen({super.key, this.initialDate, this.editFlow = false});
 
   @override
   ConsumerState<LogScreen> createState() => _LogScreenState();
@@ -28,6 +29,8 @@ class LogScreen extends ConsumerStatefulWidget {
 
 class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserver {
   late final DateTime _targetDate;
+  LogEntry? _original;
+  late int _loadedGeneration;
   bool _loading = true;
   bool _loadFailed = false;
   bool _hasAnimatedOnce = false;
@@ -57,8 +60,8 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
   bool _periodStarted = false;
   bool _periodAlreadyLoggedToday = false;
   bool _periodToggledLocally = false;
-  DateTime? _pendingOverlapStopDate;
-  String? _pendingMovePeriodId;
+  PeriodEntry? _pendingOverlap;
+  PeriodEntry? _pendingMove;
   bool _explicitFlowCorrection = false;
   bool _periodDatesExpanded = false;
 
@@ -89,6 +92,7 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
       if (mounted) setState(() {});
     });
     final date = widget.initialDate ?? CycleEngine.currentNow();
+    _explicitFlowCorrection = widget.editFlow;
     _targetDate = DateTime(date.year, date.month, date.day);
     _loadDate();
   }
@@ -158,12 +162,18 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
   Future<void> _loadDate() async {
     try {
       await ref.read(periodHistoryProvider.notifier).ready;
+      final generation = StorageService.storageGeneration;
       final existing = await StorageService.getLogForDate(_targetDate);
+      if (generation != StorageService.storageGeneration) {
+        throw StateError('Profile changed.');
+      }
       if (!mounted) return;
       final anchored = ref.read(periodHistoryProvider).any(
           (p) => p.startDate.calendarDaysDifference(_targetDate) == 0);
       final initialOrder = _buildInitialSymptomOrder();
       setState(() {
+        _loadedGeneration = StorageService.storageGeneration;
+        _original = existing;
         _existingEntryId = existing?.id;
         _mood = existing?.mood ?? MoodLevel.decent;
         _moodSelected = existing?.mood != null;
@@ -176,8 +186,8 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
         _periodAlreadyLoggedToday = anchored;
         _periodStarted = anchored;
         _periodToggledLocally = false;
-        _pendingOverlapStopDate = null;
-        _pendingMovePeriodId = null;
+        _pendingOverlap = null;
+        _pendingMove = null;
         _sessionSymptomOrder = initialOrder;
         _loadFailed = false;
         _loading = false;
@@ -244,7 +254,7 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
     try {
       final trimmedNotes = _notesController.text.trim();
       final entryId = _existingEntryId ?? const Uuid().v4();
-      final entry = LogEntry(
+      var entry = LogEntry(
         id: entryId,
         date: _targetDate,
         mood: _moodSelected ? _mood : null,
@@ -256,12 +266,31 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
         notes: trimmedNotes.isEmpty ? null : trimmedNotes,
         periodStarted: _periodStarted,
       );
+      final latest = await StorageService.getLogForDate(_targetDate);
+      if (!mounted) return;
+      if (_loadedGeneration != StorageService.storageGeneration ||
+          (_original != null && latest?.id != _original?.id)) {
+        throw StateError(
+            'This log changed. Reopen it to review the latest version.');
+      }
+      if (latest != null) {
+        final conflicts = <String>[];
+        final base = _original ??
+            LogEntry(id: latest.id, date: _targetDate, symptoms: []);
+        entry = LogEntry.mergeEdits(base, latest, entry, conflicts);
+        if (conflicts.isNotEmpty) {
+          throw StateError(
+              'New edits to ${conflicts.join(", ")}. Reopen this date to review them.');
+        }
+      }
       final bool isRemoval = !entry.hasBiomarkerData && !entry.periodStarted;
       final bool isUpdate = !isRemoval && _existingEntryId != null;
 
       if (isRemoval) {
         if (_existingEntryId != null) {
-          await ref.read(logEntriesProvider.notifier).deleteEntry(_existingEntryId!);
+          await ref
+              .read(logEntriesProvider.notifier)
+              .deleteEntry(_existingEntryId!, expected: latest);
         } else if (_periodAlreadyLoggedToday) {
           final anchored = ref.read(periodHistoryProvider).where(
               (p) => p.startDate.calendarDaysDifference(_targetDate) == 0).firstOrNull;
@@ -270,20 +299,11 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
           }
         }
       } else {
-        if (entry.periodStarted && _pendingMovePeriodId != null) {
-          await ref
-              .read(periodHistoryProvider.notifier)
-              .editPeriodEntry(_pendingMovePeriodId!, _targetDate);
-          _pendingMovePeriodId = null;
-        }
-        if (entry.periodStarted && _pendingOverlapStopDate != null) {
-          await ref
-              .read(periodHistoryProvider.notifier)
-              .recordPeriodStop(_pendingOverlapStopDate!);
-          _pendingOverlapStopDate = null;
-        }
         await ref.read(logEntriesProvider.notifier).addEntry(entry,
-            removeStart: _periodAlreadyLoggedToday && !_periodStarted);
+            closePrevious: entry.periodStarted ? _pendingOverlap : null,
+            movePrevious: entry.periodStarted ? _pendingMove : null,
+            removeStart: _periodAlreadyLoggedToday && !_periodStarted,
+            expectedLog: latest);
       }
       if (!mounted) return;
       final isToday = _isLoggingToday;
@@ -1581,16 +1601,16 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
           setState(() {
             _periodToggledLocally = true;
             _periodStarted = true;
-            _pendingMovePeriodId = res.movePeriodEntry?.id;
-            _pendingOverlapStopDate = null;
+            _pendingMove = res.movePeriodEntry;
+            _pendingOverlap = null;
           });
           return;
         case PeriodConflictOutcome.newStartClosingPrevious:
           setState(() {
             _periodToggledLocally = true;
             _periodStarted = true;
-            _pendingOverlapStopDate = res.stopPreviousDate;
-            _pendingMovePeriodId = null;
+            _pendingOverlap = res.movePeriodEntry;
+            _pendingMove = null;
           });
           return;
         case PeriodConflictOutcome.newStartSeparate:
@@ -1601,8 +1621,8 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
       _periodToggledLocally = true;
       _periodStarted = !_periodStarted;
       if (!_periodStarted) {
-        _pendingOverlapStopDate = null;
-        _pendingMovePeriodId = null;
+        _pendingOverlap = null;
+        _pendingMove = null;
       }
     });
   }
@@ -1626,7 +1646,9 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
       final norm = picked.toCalendarDate();
       if (norm == entry.startDate.toCalendarDate()) return;
       try {
-        await ref.read(periodHistoryProvider.notifier).editPeriodEntry(entry.id, norm);
+        await ref
+            .read(periodHistoryProvider.notifier)
+            .editPeriodEntry(entry.id, norm, expected: entry);
         if (mounted) {
           setState(() {
             _periodStarted = norm == _targetDate.toCalendarDate();
@@ -1656,6 +1678,7 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
     if (_isMutatingPeriod) return;
     setState(() => _isMutatingPeriod = true);
     try {
+      final generation = StorageService.storageGeneration;
       final confirmed = await confirmEndPeriodDialog(
         context,
         colors: colors,
@@ -1663,14 +1686,26 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
         dayNumber: dayNumber,
         isToday: decision.isToday,
       );
-      if (!mounted || !confirmed) return;
-      await ref.read(periodHistoryProvider.notifier).recordPeriodStop(_targetDate);
+      if (!mounted ||
+          !confirmed ||
+          StorageService.storageGeneration != generation ||
+          decision.matchingPeriod == null) {
+        return;
+      }
+      await ref
+          .read(periodHistoryProvider.notifier)
+          .recordPeriodStop(_targetDate, expected: decision.matchingPeriod);
       if (mounted) {
         showLunaSnackBar(
           context,
           colors: colors,
           message: 'Final bleeding day (Day $dayNumber) recorded',
         );
+      }
+    } on StateError catch (e) {
+      if (mounted) {
+        showLunaSnackBar(context,
+            colors: colors, message: e.message, isError: true);
       }
     } finally {
       if (mounted) setState(() => _isMutatingPeriod = false);
@@ -1684,18 +1719,21 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
     if (_isMutatingPeriod) return;
     setState(() => _isMutatingPeriod = true);
     try {
-      final confirmed = await confirmClearEndPeriodDialog(
-        context,
-        colors: colors,
-      );
-      if (!mounted || !confirmed) return;
-      await ref.read(periodHistoryProvider.notifier).clearPeriodStop(endDate);
+      final changed = await ref
+          .read(periodHistoryProvider.notifier)
+          .chooseEnd(context, endDate, colors);
+      if (!changed) return;
       if (mounted) {
         showLunaSnackBar(
           context,
           colors: colors,
-          message: 'Period end date cleared',
+          message: 'Period dates updated',
         );
+      }
+    } on StateError catch (e) {
+      if (mounted) {
+        showLunaSnackBar(context,
+            colors: colors, message: e.message, isError: true);
       }
     } finally {
       if (mounted) setState(() => _isMutatingPeriod = false);
@@ -1780,8 +1818,8 @@ class _LogScreenState extends ConsumerState<LogScreen> with WidgetsBindingObserv
                     _periodToggledLocally = true;
                     _periodStarted = !_periodStarted;
                     if (!_periodStarted) {
-                      _pendingOverlapStopDate = null;
-                      _pendingMovePeriodId = null;
+                      _pendingOverlap = null;
+                      _pendingMove = null;
                     }
                   });
                 },

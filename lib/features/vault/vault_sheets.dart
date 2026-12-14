@@ -1467,6 +1467,7 @@ Future<void> showImportPortableBackupSheet(
     }
 
     if (!context.mounted) return;
+    final generation = StorageService.storageGeneration;
     final currentLocal = await VaultSnapshotData.captureLocal();
     if (!context.mounted) return;
 
@@ -1514,6 +1515,8 @@ Future<void> showImportPortableBackupSheet(
     );
     if (!context.mounted || mode == null) return;
 
+    if (generation != StorageService.storageGeneration) return;
+    try {
     VaultSnapshotData target = preview.snapshot;
     if (mode == 'merge' && currentLocal != null) {
       final plan = VaultMergePlanner.plan(
@@ -1540,9 +1543,16 @@ Future<void> showImportPortableBackupSheet(
 
     await VaultMergePlanner.commitSnapshotToActiveContainer(
       target,
+      expectedGeneration:generation,
+      expectedRevision:currentLocal?.revision,
+      requireCheckpoint:true,
       markDirty: StorageService.hasExplicitCloudOptIn(),
       createRecoveryPoint: true,
     );
+    } on StateError catch(e){
+      if(context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(e.message)));
+      return;
+    }
     await refreshLunaProvidersFromStorage(container);
     await CloudGroundTruthService.syncIfConnected();
     if (!context.mounted) return;

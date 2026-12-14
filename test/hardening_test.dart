@@ -759,7 +759,7 @@ void main() {
         await tester.pump(const Duration(milliseconds: 300));
 
         expect(find.text('v1.1.24.61'), findsNothing);
-        final versionFinder = find.textContaining('v1.2.24.1');
+        final versionFinder = find.textContaining('v1.2.24.2');
         await tester.scrollUntilVisible(versionFinder.first, 300);
         expect(versionFinder, findsWidgets);
 

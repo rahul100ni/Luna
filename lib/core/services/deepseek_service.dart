@@ -409,7 +409,9 @@ class DeepSeekService {
     buffer.writeln("USER CONTEXT & CURRENT BODY LOG:");
     buffer.writeln("- Name: $userName");
 
-    final isUnknownBaseline = StorageService.isCycleLengthUnknown();
+    final isUnknownBaseline = StorageService.isCycleLengthUnknown() ||
+        gapAnalysis?.withholdPrediction == true ||
+        isPhaseCalibratingOverride == true;
     final isCalibratingPostBleed = _isPostBleedCalibrating(
       hasCycleAnchor: hasCycleAnchor,
       dayOfCycle: dayOfCycle,
@@ -428,7 +430,7 @@ class DeepSeekService {
       buffer.writeln(
           "- Cycle Status: Day $dayOfCycle -- Baseline cycle length is still calibrating from real history (post-bleed phase not yet predicted).");
       buffer.writeln(
-          "- BASELINE MANDATE: She chose 'Luna will figure it out' and has NOT confirmed a baseline cycle length. NEVER claim a '28-day cycle', NEVER guess whether she is ovulating, fertile, or in her luteal phase, and NEVER invent phase-specific hormone claims until real cycles calibrate her rhythm.");
+          "- BASELINE MANDATE: Prediction confidence is insufficient. Never guess the current phase, ovulation or hormone levels. Do not assume a 28-day cycle.");
       buffer.writeln(
           "- Biological Phase: Calibrating Rhythm (Observing daily energy, sleep, and body signals while learning her personal cycle length)");
       buffer.writeln(
@@ -443,8 +445,10 @@ class DeepSeekService {
         buffer.writeln(
             "- Cycle Status: Day $dayOfCycle of $cycleLength-day cycle (${phaseInfo.name} Phase)");
       }
-      buffer.writeln("- Biological Phase: ${phaseInfo.name} (${phaseInfo.tagline})");
-      buffer.writeln("- Biological Hormone Reality: ${phaseInfo.scienceBody}");
+      buffer.writeln(
+          "- Biological Phase: ${phaseInfo.name} (${phaseInfo.tagline})");
+      buffer.writeln(
+          "- Phase guidance is estimated. A phase is not evidence of observed bleeding, ovulation or hormone levels.");
     }
 
     // -- Full temporal calendar reality injection (Bug 2 fix: Luna must never claim date ignorance) --
@@ -479,14 +483,20 @@ class DeepSeekService {
       buffer.writeln('- RULE: You are the app and you are always fully aware of real-world dates. When she asks for calendar dates instead of cycle days, map them directly and confidently. NEVER say you do not know the date or ask her what today is.');
     }
 
-    if (gapAnalysis != null && gapAnalysis.hasAbnormality) {
+    if (gapAnalysis != null &&
+        (gapAnalysis.hasAbnormality || gapAnalysis.lastCycleGap != null)) {
+      if (gapAnalysis.currentDaysOverdue > 0) {
+        buffer.writeln(
+            'Current cycle is ${gapAnalysis.currentDaysOverdue} days past the usual interval. Keep this distinct from the previous interval.');
+      }
       buffer.writeln();
       buffer.writeln("=================================================");
       buffer.writeln("CYCLE VARIATION & ABNORMALITY STATUS:");
       buffer.writeln("- ${gapAnalysis.biologicalSummary}");
       buffer.writeln("- CRITICAL CLINICAL GUIDANCE:");
       buffer.writeln("  ${gapAnalysis.clinicalGuidanceDirective}");
-      buffer.writeln("- INSTRUCTION: Address this biological variation directly, explaining the underlying follicular or luteal endocrinology rather than offering generic clichés or dos and don'ts.");
+      buffer.writeln(
+          "- Use the recorded dates. If discussing causes, describe general possibilities only.");
       buffer.writeln("=================================================");
     }
 
@@ -710,6 +720,7 @@ class DeepSeekService {
 
     final todayKey = _formatLocalDayKey(CycleEngine.currentNow());
     final symKey = ([...?symptoms]..sort()).join(',');
+    final cacheOwner = StorageService.storageGeneration;
     final cacheKey =
         'mood_v3_${todayKey}_${hasCycleAnchor}_${cycleLength}_${dayOfCycle}_${isCalibrating ? 'cal' : phase.index}_${mood?.index ?? 'none'}_$symKey';
     final cached = StorageService.getCachedAiResponse(cacheKey);
@@ -755,7 +766,9 @@ class DeepSeekService {
           completionTokens: usage?['completion_tokens'] as int? ?? 0,
           feature: 'mood_response',
         );
-        await StorageService.cacheAiResponse(cacheKey, messageContent);
+        if (cacheOwner == StorageService.storageGeneration) {
+          await StorageService.cacheAiResponse(cacheKey, messageContent);
+        }
 
         return _alignLunaResponse(
           LunaResponse.fromCheckInJson(parsed),
@@ -840,6 +853,7 @@ class DeepSeekService {
     }
 
     final todayKey = _formatLocalDayKey(CycleEngine.currentNow());
+    final cacheOwner = StorageService.storageGeneration;
     final cacheKey =
         'freetext_v3_${todayKey}_${hasCycleAnchor}_${cycleLength}_${dayOfCycle}_${isCalibrating ? 'cal' : phase.index}_${userMessage.hashCode}';
     final cached = StorageService.getCachedAiResponse(cacheKey);
@@ -885,7 +899,9 @@ class DeepSeekService {
           completionTokens: usage?['completion_tokens'] as int? ?? 0,
           feature: 'free_text',
         );
-        await StorageService.cacheAiResponse(cacheKey, messageContent);
+        if (cacheOwner == StorageService.storageGeneration) {
+          await StorageService.cacheAiResponse(cacheKey, messageContent);
+        }
 
         return _alignLunaResponse(
           LunaResponse.fromCheckInJson(parsed),
@@ -1187,6 +1203,7 @@ class DeepSeekService {
       isPhaseCalibratingOverride: isPhaseCalibrating,
     );
 
+    final cacheOwner = StorageService.storageGeneration;
     final cacheKey = dailyPrescriptionCacheKey(
       hasEffectivePhaseAnchor: effectivePhaseAnchor,
       cycleLength: cycleLength,
@@ -1285,7 +1302,9 @@ RELEVANCE RULES:
           completionTokens: usage?['completion_tokens'] as int? ?? 0,
           feature: 'daily_prescription',
         );
-        await StorageService.cacheDailyPrescription(cacheKey, messageContent);
+        if (cacheOwner == StorageService.storageGeneration) {
+          await StorageService.cacheDailyPrescription(cacheKey, messageContent);
+        }
 
         return _alignDailyPrescription(
           DailyPrescription.fromMap(parsed),
@@ -1386,14 +1405,39 @@ Return ONLY valid JSON:
 ''';
 
     final symSig = (symptoms ?? const <String>[]).join(',');
+    final cacheOwner = StorageService.storageGeneration;
     final cacheKey =
         'nutrition_v2_${hasCycleAnchor}_${dayOfCycle}_${isCalibrating ? 'cal' : phase.index}_${dietType}_${cravingVibe}_${symSig}_v$variation';
+    bool compatible(NutritionPrescription rx) {
+      if (rx.meals.isEmpty) return false;
+      if (dietType == 'non_veg') return true;
+      final food = rx.meals
+          .map((m) => [m.name, ...m.ingredients, m.prepSteps].join(' '))
+          .join(' ')
+          .toLowerCase()
+          .replaceAll(
+              RegExp(
+                  r'\b(?:almond|oat|soy|coconut|cashew|plant)\s+(?:milk|cream|yogurt)\b|\bpeanut butter\b'),
+              '');
+      if (RegExp(
+              r'\b(chicken|meat|fish|prawns?|pork|beef|lamb|turkey|salmon|tuna|bacon|seafood|shrimp|mutton|ham|gelatin)\b')
+          .hasMatch(food)) {
+        return false;
+      }
+      if (dietType != 'egg' &&
+          RegExp(r'\b(eggs?|omelettes?|mayonnaise)\b').hasMatch(food)) {
+        return false;
+      }
+      return dietType != 'vegan' ||
+          !RegExp(r'\b(dairy|milk|butter|ghee|paneer|cheese|cream|yogh?urt|honey|curd|whey)\b')
+              .hasMatch(food);
+    }
     final cached = StorageService.getCachedAiResponse(cacheKey);
     if (cached != null) {
       try {
         final parsed = jsonDecode(_cleanJsonString(cached)) as Map<String, dynamic>;
         final rx = NutritionPrescription.fromMap(parsed);
-        if (!rx.isFallback && rx.meals.isNotEmpty) return rx;
+        if (!rx.isFallback && compatible(rx)) return rx;
       } catch (_) {}
     }
 
@@ -1438,10 +1482,11 @@ Return ONLY valid JSON:
           completionTokens: usage?['completion_tokens'] as int? ?? 0,
           feature: 'nutrition',
         );
-        await StorageService.cacheAiResponse(cacheKey, messageContent);
-
         final rx = NutritionPrescription.fromMap(parsed);
-        if (rx.meals.isNotEmpty) return rx;
+        if (compatible(rx) && cacheOwner == StorageService.storageGeneration) {
+          await StorageService.cacheAiResponse(cacheKey, messageContent);
+          return rx;
+        }
       } catch (_) {}
     }
 

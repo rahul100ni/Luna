@@ -150,7 +150,7 @@ class LunaTokens {
 }
 
 /// Public semantic release label displayed in Settings, About, and Updates.
-const String kLunaAppVersion = 'v1.2.24.1';
+const String kLunaAppVersion = 'v1.2.24.2';
 
 /// Restrained, accessible motion tokens and one-shot entrance tracking across Luna.
 ///

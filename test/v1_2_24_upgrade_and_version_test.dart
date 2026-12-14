@@ -66,7 +66,7 @@ void _installStubFonts() {
 void main() {
   test('Version Manager preserves the installed split on both release links', () {
     const base = 'https://github.com/rahul100ni/Luna/releases/download/';
-    for (final tag in ['stable-1.2.24', 'v1.2.24.1']) {
+    for (final tag in ['stable-1.2.24', 'v1.2.24.1', 'v1.2.24.2', 'v1.2.25']) {
       final dir = '$base$tag/';
       final version = tag.replaceFirst('stable-', 'v');
       for (final asset in ['Luna-$version.apk', 'Luna-arm64-v8a.apk']) {
@@ -226,6 +226,7 @@ void main() {
         MaterialApp(
           home: VersionManagerScreen(
             key: const ValueKey('vm-installed'),
+            installedVersionOverride: 'v1.2.24.1',
             colors: PhaseConstants.neutralColors,
             onClose: () {},
           ),

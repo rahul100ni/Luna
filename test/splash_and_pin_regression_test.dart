@@ -407,11 +407,11 @@ void main() {
   group('Issue 2 — Admin PIN Gate Scope & Full PIN Lifecycle', () {
     Future<void> openVersionManagerFromSettings(WidgetTester tester) async {
       await tester.scrollUntilVisible(
-        find.text('Luna v1.2.24.1'),
+        find.text('Luna v1.2.24.2'),
         250,
         scrollable: find.byType(Scrollable).first,
       );
-      final footer = find.text('Luna v1.2.24.1');
+      final footer = find.text('Luna v1.2.24.2');
       await tester.ensureVisible(footer);
       await tester.pump();
       for (var i = 0; i < 5; i++) {

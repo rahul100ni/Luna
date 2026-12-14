@@ -1,7 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
+import '../../core/providers/cycle_provider.dart';
+import '../../core/services/storage_service.dart';
 
 import '../../core/constants/phase_constants.dart';
+import '../../core/models/log_entry.dart';
 import '../../core/models/period_entry.dart';
 import '../../core/services/cycle_engine.dart';
 import 'luna_dialogs.dart';
@@ -16,12 +19,10 @@ enum PeriodConflictOutcome {
 
 class PeriodConflictResolution {
   final PeriodConflictOutcome outcome;
-  final DateTime? stopPreviousDate;
   final PeriodEntry? movePeriodEntry;
 
   const PeriodConflictResolution({
     required this.outcome,
-    this.stopPreviousDate,
     this.movePeriodEntry,
   });
 
@@ -53,7 +54,7 @@ Future<PeriodConflictResolution> resolvePeriodStartConflictDialog(
           '${DateFormat('MMM d').format(normTarget)} falls inside your recorded period '
           '(${DateFormat('MMM d').format(overlap.startDate)}–'
           '${DateFormat('MMM d').format(overlap.endDate!)}). '
-          'Log ongoing flow instead, or end that period the day before?',
+          'Log ongoing flow instead, or change the final day to ${DateFormat('MMM d, yyyy').format(normTarget.addCalendarDays(-1))} and start a new cycle?',
       actions: const [
         LunaDialogAction(label: 'Cancel', value: null),
         LunaDialogAction(
@@ -78,7 +79,7 @@ Future<PeriodConflictResolution> resolvePeriodStartConflictDialog(
     }
     return PeriodConflictResolution(
       outcome: PeriodConflictOutcome.newStartClosingPrevious,
-      stopPreviousDate: normTarget.addCalendarDays(-1),
+      movePeriodEntry: overlap,
     );
   }
 
@@ -123,10 +124,6 @@ Future<PeriodConflictResolution> resolvePeriodStartConflictDialog(
   }
 
   if (daysSinceAnchor != null && daysSinceAnchor >= 1 && daysSinceAnchor < 14) {
-    final activeAnchor = normTarget.addCalendarDays(-daysSinceAnchor);
-    final matchingOpen = periodHistory
-        .where((p) => p.startDate.toCalendarDate() == activeAnchor)
-        .firstOrNull;
     final choice = await showLunaChoiceDialog<String>(
       context,
       colors: colors,
@@ -154,12 +151,6 @@ Future<PeriodConflictResolution> resolvePeriodStartConflictDialog(
     if (choice == 'flow') {
       return const PeriodConflictResolution(
         outcome: PeriodConflictOutcome.ongoingFlow,
-      );
-    }
-    if (matchingOpen != null && matchingOpen.endDate == null) {
-      return PeriodConflictResolution(
-        outcome: PeriodConflictOutcome.newStartClosingPrevious,
-        stopPreviousDate: normTarget.addCalendarDays(-1),
       );
     }
   }
@@ -216,7 +207,9 @@ Future<bool> confirmEndPeriodDialog(
     context,
     colors: colors,
     title: isToday ? 'End period today?' : 'Ended on Day $dayNumber?',
-    message: bodyCopy,
+    message: dayNumber > 14
+        ? 'Does this bleeding belong to the period starting ${DateFormat('MMM d, yyyy').format(endDate.addCalendarDays(1 - dayNumber))}? Confirming records $dayNumber days. Cancel to record a separate start.\n\n$bodyCopy'
+        : bodyCopy,
     actions: [
       const LunaDialogAction(label: 'Cancel', value: false),
       LunaDialogAction(
@@ -229,24 +222,84 @@ Future<bool> confirmEndPeriodDialog(
   return confirm == true;
 }
 
-Future<bool> confirmClearEndPeriodDialog(
+extension PeriodEndEditor on PeriodHistoryNotifier {
+  Future<bool> chooseEnd(
+      BuildContext context, DateTime endDate, PhaseColors colors) async {
+    final gen = StorageService.storageGeneration;
+    final entries = await StorageService.getPeriodHistory();
+    final p = entries.where((p) => p.endDate == endDate).firstOrNull;
+    if (p == null || !context.mounted) return false;
+    final next =
+        entries.where((e) => e.startDate.isAfter(p.startDate)).lastOrNull;
+    final last = next?.startDate.addCalendarDays(-1) ??
+        CycleEngine.currentNow().toCalendarDate();
+    final choice = await choosePeriodEnd(context,
+        colors: colors, period: p, lastDay: last);
+    if (choice == null ||
+        !context.mounted ||
+        gen != StorageService.storageGeneration) {
+      return false;
+    }
+    if (choice.date == null) {
+      await clearPeriodStop(endDate, expected: p);
+    } else {
+      final later = (await StorageService.getLogEntries())
+          .where((e) =>
+              e.date.isAfter(choice.date!) &&
+              (next == null || e.date.isBefore(next.startDate)) &&
+              e.flow != null &&
+              e.flow != FlowLevel.spotting)
+          .toList();
+      if (!context.mounted || gen != StorageService.storageGeneration) {
+        return false;
+      }
+      if (later.isNotEmpty) {
+        final ok = await showLunaChoiceDialog<bool>(context,
+            colors: colors,
+            title: 'Flow after this date',
+            message:
+                'Flow is also logged on ${DateFormat('MMM d').format(later.last.date)}. Keep that entry and change only the period end?',
+            actions: const [
+              LunaDialogAction(label: 'Cancel', value: false),
+              LunaDialogAction(
+                  label: 'Change end', value: true, isPrimary: true)
+            ]);
+        if (ok != true ||
+            !context.mounted ||
+            gen != StorageService.storageGeneration) {
+          return false;
+        }
+      }
+      await recordPeriodStop(choice.date!, expected: p);
+    }
+    return true;
+  }
+}
+
+Future<({DateTime? date})?> choosePeriodEnd(
   BuildContext context, {
   required PhaseColors colors,
+  required PeriodEntry period,
+  required DateTime lastDay,
 }) async {
-  final confirm = await showLunaChoiceDialog<bool>(
-    context,
-    colors: colors,
-    title: 'Change recorded end date',
-    message:
-        'Clear this recorded end date so you can extend your bleed or pick a different final day?',
-    actions: const [
-      LunaDialogAction(label: 'Cancel', value: false),
-      LunaDialogAction(
-        label: 'Clear end date',
-        value: true,
-        isDestructive: true,
-      ),
-    ],
-  );
-  return confirm == true;
+  final edit = await showLunaChoiceDialog<bool>(context,
+      colors: colors,
+      title: 'Change recorded end date',
+      message:
+          'The final bleeding day is ${DateFormat('MMM d, yyyy').format(period.endDate!)}.',
+      actions: const [
+        LunaDialogAction(label: 'Cancel', value: null),
+        LunaDialogAction(
+            label: 'Clear end date', value: false, isDestructive: true),
+        LunaDialogAction(label: 'Choose date', value: true, isPrimary: true),
+      ]);
+  if (!context.mounted || edit == null) return null;
+  if (!edit) return (date: null,);
+  final picked = await showDatePicker(
+      context: context,
+      firstDate: period.startDate,
+      initialDate: period.endDate!.isAfter(lastDay) ? lastDay : period.endDate,
+      lastDate: lastDay,
+      helpText: 'Final bleeding day');
+  return picked == null ? null : (date: picked,);
 }

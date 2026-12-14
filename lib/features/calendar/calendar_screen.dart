@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:intl/intl.dart';
+import '../../core/services/storage_service.dart';
 import '../../core/constants/phase_constants.dart';
 import '../../core/models/log_entry.dart';
 import '../../core/models/period_entry.dart';
@@ -64,7 +65,8 @@ class _CalendarScreenState extends ConsumerState<CalendarScreen> with WidgetsBin
     final profile = ref.watch(profileProvider);
     final logEntries = ref.watch(logEntriesProvider);
     final periodHistory = ref.watch(periodHistoryProvider);
-    final isCycleLengthUnknown = ref.watch(isCycleLengthUnknownProvider);
+    final isCycleLengthUnknown = ref.watch(isCycleLengthUnknownProvider) ||
+        CycleEngine.hasVariableIntervals(periodHistory);
     final today = ref.watch(currentCalendarDateProvider);
 
     if (today.calendarDaysDifference(_knownToday) != 0) {
@@ -152,7 +154,9 @@ class _CalendarScreenState extends ConsumerState<CalendarScreen> with WidgetsBin
                               const SizedBox(height: 1),
                               Text(
                                 ref.watch(hasCycleAnchorProvider)
-                                    ? (isCycleLengthUnknown
+                                    ? (isCycleLengthUnknown ||
+                                            CycleEngine.hasVariableIntervals(
+                                                periodHistory)
                                         ? 'Calibrating rhythm · Learning from your history'
                                         : '${profile?.averageCycleLength ?? 28}-day rhythm · Predictions synced')
                                     : 'Cycle Blueprint · Tap date to log',
@@ -467,11 +471,36 @@ class _LegendSheet extends StatelessWidget {
       return r.$1 == r.$2 ? 'Day ${r.$1}' : 'Days ${r.$1}-${r.$2}';
     }
     final items = [
-      (const Color(0xFFD94F6E), '🩸', 'Menstrual Phase', '${fmtRange(CyclePhase.menstrual)} · Period flow & deep system reset'),
-      (const Color(0xFF4CAF87), '🌱', 'Follicular Phase', '${fmtRange(CyclePhase.follicular)} · Rising estrogen & mental drive'),
-      (const Color(0xFFF2B43A), '✨', 'Ovulation Peak', '${fmtRange(CyclePhase.ovulatory)} · Peak energy, confidence & fertile window'),
-      (const Color(0xFFE8A87C), '🍂', 'Early Luteal', '${fmtRange(CyclePhase.earlyLuteal)} · Calming progesterone & focus'),
-      (const Color(0xFF9B84D4), '🌙', 'Late Luteal (PMS)', '${fmtRange(CyclePhase.lateLuteal)} · Amygdala sensitivity & gentle pacing'),
+      (
+        const Color(0xFFD94F6E),
+        '🩸',
+        'Menstrual Phase',
+        '${fmtRange(CyclePhase.menstrual)} · Period flow & deep system reset'
+      ),
+      (
+        const Color(0xFF4CAF87),
+        '🌱',
+        'Follicular Phase',
+        '${fmtRange(CyclePhase.follicular)} · Rising estrogen & mental drive'
+      ),
+      (
+        const Color(0xFFF2B43A),
+        '✨',
+        'Estimated ovulation',
+        '${fmtRange(CyclePhase.ovulatory)} · Timing varies by cycle'
+      ),
+      (
+        const Color(0xFFE8A87C),
+        '🍂',
+        'Early Luteal',
+        '${fmtRange(CyclePhase.earlyLuteal)} · Calming progesterone & focus'
+      ),
+      (
+        const Color(0xFF9B84D4),
+        '🌙',
+        'Late Luteal (PMS)',
+        '${fmtRange(CyclePhase.lateLuteal)} · Amygdala sensitivity & gentle pacing'
+      ),
     ];
 
     return Container(
@@ -490,7 +519,7 @@ class _LegendSheet extends StatelessWidget {
             children: [
               Expanded(
                 child: Text(
-                  'Phase Navigation Guide',
+                  'Typical phase ranges',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: GoogleFonts.cormorantGaramond(
@@ -652,7 +681,14 @@ class _CalendarGrid extends StatelessWidget {
                           : isConfirmedStart
                               ? const Color(0xFFD94F6E)
                               : isMenstrual
-                                  ? const Color(0xFFD94F6E).withValues(alpha: 0.18)
+                                  ? const Color(0xFFD94F6E).withValues(
+                                      alpha: hasActiveFlow ||
+                                              periodHistory.any((p) =>
+                                                  p.endDate != null &&
+                                                  !date.isBefore(p.startDate) &&
+                                                  !date.isAfter(p.endDate!))
+                                          ? 0.22
+                                          : 0.09)
                                   : isToday
                                       ? colors.primary.withValues(alpha: 0.14)
                                       : Colors.transparent,
@@ -780,6 +816,11 @@ class _SelectedDayCardState extends ConsumerState<_SelectedDayCard> {
     setState(() => _mutatingPeriod = true);
     try {
       await task();
+    } on StateError catch (e) {
+      if (mounted) {
+        showLunaSnackBar(context,
+            colors: widget.colors, message: e.message, isError: true);
+      }
     } finally {
       if (mounted) {
         setState(() => _mutatingPeriod = false);
@@ -798,11 +839,16 @@ class _SelectedDayCardState extends ConsumerState<_SelectedDayCard> {
 
     final hasAnchor = profile.lastPeriodStart != null || periodHistory.isNotEmpty;
     final today = ref.watch(currentCalendarDateProvider);
+    final savedFlow = logEntries
+        .where((e) => e.date.calendarDaysDifference(selectedDay) == 0)
+        .firstOrNull
+        ?.flow;
     final state = hasAnchor
         ? CycleEngine.calculateForDate(
             profile,
             selectedDay,
             asOf: today,
+            observedFlow: savedFlow != null && savedFlow != FlowLevel.spotting,
             periodHistory: periodHistory,
             isCycleLengthUnknown: isCycleLengthUnknown,
           )
@@ -859,6 +905,7 @@ class _SelectedDayCardState extends ConsumerState<_SelectedDayCard> {
             phase,
             cycleLength: ctxForDay?.cycleLength ?? profile.averageCycleLength,
             periodLength: ctxForDay?.periodLength ?? profile.averagePeriodLength,
+            observedFlow: entry?.flow,
             isCalibrating: state?.isPhaseCalibrating ?? false,
           )
         : null;
@@ -960,12 +1007,14 @@ class _SelectedDayCardState extends ConsumerState<_SelectedDayCard> {
                           isPhaseCalibrating
                               ? 'Calibrating · Day ${state?.dayOfCycle ?? 0}'
                               : phaseInfo != null
-                              ? (isFuture
-                                  ? 'Est. ${phaseInfo.name}'
-                                  : isExtendedCycleDay
-                                      ? 'Cycle Day ${daysDiff + 1}'
-                                      : '${(isConfirmedStart || isOngoingBleed || isRecordedEndDate || (entry?.flow != null && entry?.flow != FlowLevel.spotting)) ? '' : 'Est. '}${phaseInfo.name} · Day ${state?.dayOfCycle ?? 0}')
-                              : (hasAnchor ? 'Unrecorded Cycle' : 'Day View'),
+                                  ? (isFuture
+                                      ? 'Est. ${phaseInfo.name}'
+                                      : isExtendedCycleDay
+                                          ? 'Cycle Day ${daysDiff + 1}'
+                                          : '${(isConfirmedStart || (isOngoingBleed && decision.recordedEndDate != null) || isRecordedEndDate || (entry?.flow != null && entry?.flow != FlowLevel.spotting)) ? '' : 'Est. '}${phaseInfo.name} · Day ${state?.dayOfCycle ?? 0}')
+                                  : (hasAnchor
+                                      ? 'Unrecorded Cycle'
+                                      : 'Day View'),
                           style: GoogleFonts.dmSans(
                             fontSize: 11,
                             fontWeight: FontWeight.w700,
@@ -1344,6 +1393,7 @@ class _SelectedDayCardState extends ConsumerState<_SelectedDayCard> {
                                   colors,
                                   selectedDay,
                                   entry,
+                                  confirmOnly: true,
                                 ),
                       ),
                     ],
@@ -2110,7 +2160,9 @@ class _SelectedDayCardState extends ConsumerState<_SelectedDayCard> {
       final norm = picked.toCalendarDate();
       if (norm == entry.startDate.toCalendarDate()) return;
       try {
-        await ref.read(periodHistoryProvider.notifier).editPeriodEntry(entry.id, norm);
+        await ref
+            .read(periodHistoryProvider.notifier)
+            .editPeriodEntry(entry.id, norm, expected: entry);
         if (context.mounted) {
           showLunaSnackBar(
             context,
@@ -2131,36 +2183,30 @@ class _SelectedDayCardState extends ConsumerState<_SelectedDayCard> {
     });
   }
 
-  Future<void> _extendPeriodToDate(
-    BuildContext context,
-    WidgetRef ref,
-    PhaseColors colors,
-    DateTime targetDay,
-    LogEntry? entry,
-  ) async {
+  Future<void> _extendPeriodToDate(BuildContext context, WidgetRef ref,
+      PhaseColors colors, DateTime targetDay, LogEntry? entry,
+      {bool confirmOnly = false}) async {
     await _runGuarded(() async {
-      final normTarget = targetDay.toCalendarDate();
-      final history = ref.read(periodHistoryProvider);
-      final matchingCycle = history.where((p) {
-        final diff = normTarget.calendarDaysDifference(p.startDate.toCalendarDate());
-        return diff >= 0 && diff < 14;
-      }).firstOrNull;
-      if (matchingCycle != null &&
-          matchingCycle.endDate != null &&
-          matchingCycle.endDate!.toCalendarDate().isBefore(normTarget)) {
-        // Reopen a prematurely ended period rather than setting endDate = normTarget
-        // (which would falsely close an ongoing bleed or shorten a later end date).
+      final previous = ref
+          .read(periodHistoryProvider)
+          .where((p) => !p.startDate.isAfter(targetDay))
+          .firstOrNull;
+      if (confirmOnly &&
+          previous?.endDate != null &&
+          previous!.endDate!.isBefore(targetDay) &&
+          targetDay.calendarDaysDifference(previous.startDate) <
+              widget.profile.averagePeriodLength) {
         await ref
             .read(periodHistoryProvider.notifier)
-            .clearPeriodStop(normTarget);
+            .clearPeriodStop(targetDay, expected: previous);
+        if (context.mounted) {
+          showLunaSnackBar(context,
+              colors: colors,
+              message: 'End cleared. You can log flow for this date.');
+        }
+        return;
       }
-      if (context.mounted) {
-        showLunaSnackBar(
-          context,
-          colors: colors,
-          message: 'Period extended through ${DateFormat('MMMM d').format(normTarget)}',
-        );
-      }
+      if (context.mounted) await context.push('/log?flow=1', extra: targetDay);
     });
   }
 
@@ -2188,33 +2234,13 @@ class _SelectedDayCardState extends ConsumerState<_SelectedDayCard> {
         case PeriodConflictOutcome.cancelled:
           return;
         case PeriodConflictOutcome.ongoingFlow:
-          final normTarget = targetDay.toCalendarDate();
-          final matchingCycle = history.where((p) {
-            final diff = normTarget.calendarDaysDifference(p.startDate.toCalendarDate());
-            return diff >= 0 && diff < 14;
-          }).firstOrNull;
-          if (matchingCycle != null &&
-              matchingCycle.endDate != null &&
-              matchingCycle.endDate!.toCalendarDate().isBefore(normTarget)) {
-            await ref
-                .read(periodHistoryProvider.notifier)
-                .clearPeriodStop(normTarget);
-          }
-          if (context.mounted) {
-            showLunaSnackBar(
-              context,
-              colors: colors,
-              message: daysDiff != null
-                  ? 'Bleeding flow recorded for Day ${daysDiff + 1}'
-                  : 'Bleeding flow recorded',
-            );
-          }
+          await context.push('/log?flow=1', extra: targetDay);
           return;
         case PeriodConflictOutcome.moveExistingStart:
           try {
-            await ref
-                .read(periodHistoryProvider.notifier)
-                .editPeriodEntry(res.movePeriodEntry!.id, targetDay);
+            await ref.read(periodHistoryProvider.notifier).editPeriodEntry(
+                res.movePeriodEntry!.id, targetDay,
+                expected: res.movePeriodEntry);
           } on StateError catch (err) {
             if (context.mounted) {
               showLunaSnackBar(
@@ -2227,14 +2253,10 @@ class _SelectedDayCardState extends ConsumerState<_SelectedDayCard> {
           }
           return;
         case PeriodConflictOutcome.newStartClosingPrevious:
-          if (res.stopPreviousDate != null) {
-            await ref
-                .read(periodHistoryProvider.notifier)
-                .recordPeriodStop(res.stopPreviousDate!);
-          }
-          await ref
-              .read(periodHistoryProvider.notifier)
-              .addPeriodStart(targetDay, source: 'calendar');
+          await ref.read(periodHistoryProvider.notifier).addPeriodStart(
+              targetDay,
+              source: 'calendar',
+              closePrevious: res.movePeriodEntry);
           break;
         case PeriodConflictOutcome.newStartSeparate:
           await ref
@@ -2312,6 +2334,11 @@ class _SelectedDayCardState extends ConsumerState<_SelectedDayCard> {
     required bool isToday,
   }) async {
     await _runGuarded(() async {
+      final expected = widget.periodHistory
+          .where((p) => !p.startDate.isAfter(selectedDay))
+          .firstOrNull;
+      final generation = StorageService.storageGeneration;
+      if (expected == null) return;
       final confirmed = await confirmEndPeriodDialog(
         context,
         colors: colors,
@@ -2319,8 +2346,12 @@ class _SelectedDayCardState extends ConsumerState<_SelectedDayCard> {
         dayNumber: dayNumber,
         isToday: isToday,
       );
-      if (confirmed) {
-        await ref.read(periodHistoryProvider.notifier).recordPeriodStop(selectedDay);
+      if (confirmed &&
+          context.mounted &&
+          generation == StorageService.storageGeneration) {
+        await ref
+            .read(periodHistoryProvider.notifier)
+            .recordPeriodStop(selectedDay, expected: expected);
         if (context.mounted) {
           showLunaSnackBar(
             context,
@@ -2339,17 +2370,15 @@ class _SelectedDayCardState extends ConsumerState<_SelectedDayCard> {
     DateTime selectedDay,
   ) async {
     await _runGuarded(() async {
-      final confirmed = await confirmClearEndPeriodDialog(
-        context,
-        colors: colors,
-      );
-      if (confirmed) {
-        await ref.read(periodHistoryProvider.notifier).clearPeriodStop(selectedDay);
+      final changed = await ref
+          .read(periodHistoryProvider.notifier)
+          .chooseEnd(context, selectedDay, colors);
+      if (changed) {
         if (context.mounted) {
           showLunaSnackBar(
             context,
             colors: colors,
-            message: 'Period end date cleared. Rhythm updated',
+            message: 'Period dates updated',
           );
         }
       }

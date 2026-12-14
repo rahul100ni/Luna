@@ -483,7 +483,7 @@ class LunaAiOrchestrator {
         .replaceAll('‘', "'")
         .toLowerCase();
     return RegExp(
-      r'\b(?:please\s+)?(?:do\s+not|don\x27?t|never|stop)\s+(?:log|save|record|track|add|store)(?:ging)?(?:\s+(?:this|anything|it|that|my\s+\w+|any\s+\w+))?\b',
+      r'\b(?:do\s+not|don\x27?t|never|stop)\s+(?:(?:want|need)\s+(?:you\s+)?to\s+)?(?:log(?:ging)?|sav(?:e|ing)|record(?:ing)?|track(?:ing)?|add(?:ing)?|stor(?:e|ing)?)\b',
     ).hasMatch(norm);
   }
 
@@ -1515,6 +1515,7 @@ class LunaAiOrchestrator {
     required List<Map<String, dynamic>> llmActions,
     required AiExecutionReport priorReport,
     required LunaActionExecutor executor,
+    Future<bool> Function()? beforeExecute,
   }) async {
     if (llmActions.isEmpty) return null;
     final cleanText = sanitizeUntrustedInput(userText);
@@ -1542,7 +1543,9 @@ class LunaAiOrchestrator {
     );
     final newItems = workingItems.sublist(priorReport.items.length);
     if (newItems.isEmpty) return null;
-    final plan = AiActionPlan(turnId: turnId, rawText: cleanText, items: newItems);
+    if (beforeExecute != null && !await beforeExecute()) return null;
+    final plan =
+        AiActionPlan(turnId: turnId, rawText: cleanText, items: newItems);
     return executePlan(plan: plan, executor: executor);
   }
 
@@ -2108,6 +2111,22 @@ class LunaAiOrchestrator {
         !pendingOrPlannedStartItem.requiresConfirmation;
     final effectiveCorrection = isExplicitCorrection || isPairedExplicitCorrection;
 
+    if (pendingOrPlannedStartItem == null &&
+        enclosing?.endDate == null &&
+        normStop.calendarDaysDifference(effectiveStart) >= 14) {
+      final length = normStop.calendarDaysDifference(effectiveStart) + 1;
+      return AiActionItem(
+          actionId: actionId,
+          groupId: groupId,
+          type: AiActionType.endPeriod,
+          kind: AiStatementKind.fact,
+          targetDate: normStop,
+          sourceClause: sourceClause,
+          conflictKind: AiConflictKind.ambiguousPeriodTarget,
+          requiresConfirmation: true,
+          conflictDescription:
+              'I have a start on ${_fmtDate(effectiveStart)}. Did that period end on ${_fmtDate(normStop)} ($length days), or was there a later start?');
+    }
     final existingStop = enclosing?.endDate?.toCalendarDate();
     if (existingStop != null && existingStop.calendarDaysDifference(normStop) != 0 && !effectiveCorrection) {
       return AiActionItem(
@@ -2248,9 +2267,26 @@ class LunaAiOrchestrator {
             !PeriodDateExtractor.hasExplicitSymptomAttributionForDate(cleanUserText)) {
           continue;
         }
+        // A speculative model action cannot override a negation in the user's turn.
+        if (RegExp(r'\b(?:no|not|never|without|don\x27?t|didn\x27?t)\b')
+            .hasMatch(lowerUser)) {
+          continue;
+        }
         final llmPayload = <String, dynamic>{};
-        if (raw['mood'] is String) llmPayload['mood'] = raw['mood'];
-        if (raw['energy'] is num) llmPayload['energy'] = (raw['energy'] as num).toInt().clamp(1, 5);
+        // A model suggestion may flag an inconsistency for review. It cannot
+        // create a mood or energy rating absent from the user's own statement.
+        final existingLog = logs
+            .where((l) => l.date.calendarDaysDifference(logDate) == 0)
+            .firstOrNull;
+        final suggestions = <String, dynamic>{
+          if (existingLog?.mood != null && raw['mood'] is String)
+            'mood': raw['mood'],
+          if (existingLog?.energyLevel != null && raw['energy'] is int &&
+              (raw['energy'] as int) >= 1 && (raw['energy'] as int) <= 5)
+            'energy': raw['energy'],
+        };
+        final disputed = _detectConflictingLogFields(existingLog, suggestions);
+        if (disputed.isNotEmpty) llmPayload.addAll(suggestions);
         if (raw['sleep'] is String) llmPayload['sleep'] = raw['sleep'];
         if (raw['cramps'] is String) llmPayload['cramps'] = raw['cramps'];
         if (raw['flow'] is String) llmPayload['flow'] = raw['flow'];
@@ -2258,11 +2294,9 @@ class LunaAiOrchestrator {
           llmPayload['symptoms'] = (raw['symptoms'] as List).map((e) => e.toString()).toList();
         }
         if (llmPayload.isNotEmpty) {
-          final existingLog = logs
-              .where((l) => l.date.calendarDaysDifference(logDate) == 0)
-              .firstOrNull;
           final conflicts = _detectConflictingLogFields(existingLog, llmPayload);
-          final needsConfirm = conflicts.isNotEmpty && !_hasCorrectionCue(lowerUser);
+          final needsConfirm = disputed.isNotEmpty ||
+              (conflicts.isNotEmpty && !_hasCorrectionCue(lowerUser));
           existingItems.add(AiActionItem(
             actionId: nextActionId(AiActionType.logDailyObservation, logDate),
             groupId: 'log_llm_${_dayKey(logDate)}',
@@ -2297,7 +2331,8 @@ class LunaAiOrchestrator {
     final history = [...executor.readPeriodHistory()]
       ..sort((a, b) => b.startDate.toCalendarDate().compareTo(a.startDate.toCalendarDate()));
     final logs = executor.readLogEntries();
-    final isUnknown = StorageService.isCycleLengthUnknown();
+    final isUnknown = StorageService.isCycleLengthUnknown() ||
+        cycleState?.nextPeriodDate == null;
 
     if (lower.contains('remember') ||
         lower.contains('know about me') ||
@@ -2331,7 +2366,7 @@ class LunaAiOrchestrator {
               anchorDate == null)
           ? 'I cannot predict your next period yet because no cycle start date is logged.'
           : isUnknown
-              ? 'Your cycle length is still calibrating from your period history, so next-period predictions remain preliminary estimates until at least 3 cycles are logged.'
+              ? 'Your cycle length is still calibrating. I don’t have a reliable next-period date from this history yet.'
               : 'Based on your ${profile.averageCycleLength}-day baseline anchored on ${_fmtDate(anchorDate)}, your next period is estimated around ${cycleState.nextPeriodDate != null ? _fmtDate(cycleState.nextPeriodDate!) : 'unknown'} (${cycleState.daysUntilNextPeriod} days).';
       readAnswers.add(ans);
       return AiActionItem(
@@ -2592,6 +2627,11 @@ class LunaAiOrchestrator {
   }
 
   static bool _hasPeriodStopClauseIntent(String lower) {
+    if (RegExp(
+            r'\b(?:last|final)\s+(?:bleeding day|day of (?:my )?(?:bleeding|period))\s+(?:was|is)\b')
+        .hasMatch(lower)) {
+      return true;
+    }
     if (PeriodDateExtractor.hasPeriodStopIntent(lower)) return true;
     return RegExp(
       r'\b((?:it|bleeding|flow|period)\s+(?:actually\s+)?(?:ended|stopped|finished)|ended\s+(?:\d+|one|two|three|four|five)\s+days?\s+earlier|(?:^|\band\s+)?(?:ended|stopped|finished)\s+(?:on\s+)?(?:yesterday|today|kl|kal|parso|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|\d))\b',
@@ -2790,6 +2830,11 @@ class LunaAiOrchestrator {
         .replaceAll('”', '"');
     // Strip negated and contrasted concepts BEFORE matching positive biomarkers
     var sanitized = normClause
+        .replaceAll(
+            RegExp(
+                r'\b(?:no(?: more)?|without|not having|no longer have)\s+(?:any\s+)?(?:\w+\s+){0,2}\w+(?:\s+(?:or|and|nor)\s+(?:a\s+)?(?!i\b|my\b|today\b|yesterday\b)\w+)+\b',
+                caseSensitive: false),
+            ' ')
         .replaceAll(
           RegExp(
             r'\b(?:instead\s+of|rather\s+than)\s+(?:having\s+|feeling\s+)?(?:very\s+|really\s+)?\w+(?:\s+\w+)?',

@@ -328,7 +328,12 @@ class PeriodDateExtractor {
   /// unless an intended target day is explicitly mentioned (e.g. "it shows day 1 but today is day 4").
   static int? extractCycleDay(String text) {
     final lower = text.toLowerCase().trim();
-
+    // A day number qualified by a non-cycle topic is not a period instruction.
+    if (RegExp(
+            r'\b(?:day\s+(?:\d+|\w+)|\d+(?:st|nd|rd|th)\s+day)\s+(?:of|on|into)\s+(?!(?:(?:my|the|this|our|a)\s+)?(?:cycle|period|bleed|menstru)\w*\b)')
+        .hasMatch(lower)) {
+      return null;
+    }
     // Check if there is a discrepancy phrase like "it shows day 1" or "why does it show day 1"
     final hasDiscrepancy = isDiscrepancyReport(lower);
     if (hasDiscrepancy) {
@@ -788,6 +793,10 @@ class PeriodDateExtractor {
       (m) => 'between ${m.group(1)} __INTERVAL_AND__ ${m.group(2)}',
     );
 
+    protected = protected.replaceAll(
+        RegExp(r'\s+but\s+(?=today\b|yesterday\b|tomorrow\b)',
+            caseSensitive: false),
+        ', ');
     final rawSegments = protected.split(RegExp(r'(?<=[.!?\n;।])\s+|\n+|।\s*'));
     final clauses = <String>[];
     final commaTemporalSplit = RegExp(

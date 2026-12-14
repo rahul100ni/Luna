@@ -194,6 +194,16 @@ void main() {
         await tester.tap(find.text('30 days'));
         await tester.pump(const Duration(milliseconds: 200));
 
+        // Android system Back should match the in-page Previous action.
+        await tester.binding.handlePopRoute();
+        await _settle(tester);
+        expect(find.text('STEP 2 OF 5'), findsOneWidget);
+        expect(find.text('Aria'), findsOneWidget);
+        await tester.ensureVisible(find.text('Continue'));
+        await tester.tap(find.text('Continue'));
+        await _settle(tester);
+        expect(find.text('STEP 3 OF 5'), findsOneWidget);
+
         // Verify back button works between onboarding steps.
         await tester.tap(find.byTooltip('Previous step'));
         await _settle(tester);

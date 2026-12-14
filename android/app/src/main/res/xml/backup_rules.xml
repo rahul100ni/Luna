@@ -1,0 +1,3 @@
+<full-backup-content>
+    <exclude domain="root" path="app_flutter/recovery_points"/>
+</full-backup-content>

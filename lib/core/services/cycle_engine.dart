@@ -69,6 +69,7 @@ class CycleGapAnalysis {
   final int? lastCycleGap;
   final int? deviationFromBaseline;
   final int currentDaysOverdue;
+  final bool withholdPrediction;
   final CycleRegularity regularity;
   final String biologicalSummary;
   final String clinicalGuidanceDirective;
@@ -77,11 +78,21 @@ class CycleGapAnalysis {
     this.lastCycleGap,
     this.deviationFromBaseline,
     this.currentDaysOverdue = 0,
+    this.withholdPrediction = false,
     required this.regularity,
     required this.biologicalSummary,
     required this.clinicalGuidanceDirective,
   });
 
+  CycleGapAnalysis withoutPrediction() => CycleGapAnalysis(
+      lastCycleGap: lastCycleGap,
+      withholdPrediction: true,
+      regularity: CycleRegularity.unknown,
+      biologicalSummary: lastCycleGap == null
+          ? 'Timing is uncertain.'
+          : 'Latest recorded starts were $lastCycleGap days apart.',
+      clinicalGuidanceDirective:
+          'Timing is uncertain. Avoid assuming an overdue period or guessing hormone levels.');
   bool get hasAbnormality =>
       regularity == CycleRegularity.delayed ||
       regularity == CycleRegularity.early ||
@@ -197,7 +208,7 @@ class CycleEngine {
 
       final endNorm = current.endDate?.toCalendarDate();
       int bleedLength = endNorm != null
-          ? (endNorm.calendarDaysDifference(currentStart) + 1).clamp(1, 30)
+          ? endNorm.calendarDaysDifference(currentStart) + 1
           : (current.bleedDurationDays ?? (periodLength ?? profile.averagePeriodLength));
 
       if (nextStart != null) {
@@ -255,10 +266,13 @@ class CycleEngine {
     DateTime? asOf,
     List<PeriodEntry>? periodHistory,
     int? periodLength,
+    bool observedFlow = false,
     bool isCycleLengthUnknown = false,
   }) {
-    final lastPeriod = profile.lastPeriodStart;
-    if (lastPeriod == null && (periodHistory == null || periodHistory.isEmpty)) {
+    final today = (asOf ?? currentNow()).toCalendarDate();
+    final ctx = findCycleContext(today, profile, periodHistory,
+        periodLength: periodLength);
+    if (ctx == null) {
       return CycleState(
         dayOfCycle: 0,
         phase: CyclePhase.follicular,
@@ -271,24 +285,19 @@ class CycleEngine {
         isEstimate: true,
       );
     }
-    final now = asOf ?? currentNow();
-    final today = DateTime(now.year, now.month, now.day);
-    final ctx = findCycleContext(today, profile, periodHistory, periodLength: periodLength);
-    final cycleLen = ctx?.cycleLength ?? profile.averageCycleLength;
-    final periodLen = ctx?.periodLength ?? (periodLength ?? profile.averagePeriodLength);
-    final fallbackStart = (periodHistory != null && periodHistory.isNotEmpty)
-        ? ([...periodHistory]
-              ..sort((a, b) => b.startDate.toCalendarDate().compareTo(a.startDate.toCalendarDate())))
-            .first
-            .startDate
-        : lastPeriod;
-    final anchorRaw = ctx?.cycleStart ?? fallbackStart!;
-    final anchor = anchorRaw.toCalendarDate();
+    final cycleLen = ctx.cycleLength;
+    final periodLen = ctx.periodLength;
+    final anchor = ctx.cycleStart;
 
     final dayOfCycle = today.calendarDaysDifference(anchor) + 1;
-    final isClosed = ctx?.isClosed ?? false;
-    final isPhaseCalibrating =
-        isCycleLengthUnknown && !isClosed && dayOfCycle > periodLen;
+    final irregular = !ctx.isClosed && hasVariableIntervals(periodHistory);
+    final confirmedBleeding =
+        ctx.entry?.endDate != null && dayOfCycle <= periodLen;
+    final ambiguousFlow = observedFlow && dayOfCycle > periodLen;
+    final isPhaseCalibrating = ambiguousFlow ||
+        ((isCycleLengthUnknown || irregular) &&
+            !ctx.isClosed &&
+            dayOfCycle > periodLen);
     final phase = isPhaseCalibrating
         ? CyclePhase.follicular
         : PhaseConstants.phaseFromDay(
@@ -313,15 +322,33 @@ class CycleEngine {
       dayOfCycle: dayOfCycle,
       phase: phase,
       phaseInfo: phaseInfo,
-      nextPeriodDate: isCycleLengthUnknown ? null : nextPeriodDate,
+      nextPeriodDate: isCycleLengthUnknown ||
+              irregular ||
+              ambiguousFlow ||
+              (confirmedBleeding && dayOfCycle >= cycleLen)
+          ? null
+          : nextPeriodDate,
       daysUntilNextPeriod: daysUntilNextPeriod,
       daysUntilPhaseChange: daysUntilPhaseChange,
-      isPeriodOverdue: isCycleLengthUnknown ? false : daysUntilNextPeriod < -3,
-      isPeriodSoon: isCycleLengthUnknown ? false : (daysUntilNextPeriod >= 0 && daysUntilNextPeriod <= 3),
+      isPeriodOverdue: !isCycleLengthUnknown &&
+          !irregular &&
+          !ambiguousFlow &&
+          !confirmedBleeding &&
+          daysUntilNextPeriod < -3,
+      isPeriodSoon: !isCycleLengthUnknown &&
+          !irregular &&
+          !ambiguousFlow &&
+          !confirmedBleeding &&
+          daysUntilNextPeriod >= 0 &&
+          daysUntilNextPeriod <= 3,
       isAnchored: true,
       isCycleLengthUnknown: isCycleLengthUnknown,
       isPhaseCalibrating: isPhaseCalibrating,
-      isEstimate: isPhaseCalibrating,
+      isEstimate: isPhaseCalibrating ||
+          (!observedFlow &&
+              !confirmedBleeding &&
+              dayOfCycle > 1 &&
+              dayOfCycle <= periodLen),
     );
   }
 
@@ -339,13 +366,17 @@ class CycleEngine {
 
     if (!normDate.isAfter(today)) {
       final dayOfCycle = daysSinceStart + 1;
-      if (isCycleLengthUnknown && !ctx.isClosed && dayOfCycle > ctx.periodLength) {
+      if ((isCycleLengthUnknown || hasVariableIntervals(periodHistory)) &&
+          !ctx.isClosed &&
+          dayOfCycle > ctx.periodLength) {
         return null;
       }
       final phaseDay = dayOfCycle.clamp(1, ctx.cycleLength);
       return PhaseConstants.phaseFromDay(phaseDay, ctx.cycleLength, periodLength: ctx.periodLength);
     }
-    if (isCycleLengthUnknown) return null;
+    if (isCycleLengthUnknown || hasVariableIntervals(periodHistory)) {
+      return null;
+    }
     final todaySinceStart = today.calendarDaysDifference(ctx.cycleStart);
     if (!ctx.isClosed && todaySinceStart >= ctx.cycleLength) {
       // Expected start already passed without a confirmed log: never wrap into phantom bleed.
@@ -359,8 +390,15 @@ class CycleEngine {
   }
 
   static CycleState? calculateForDate(UserProfile profile, DateTime date,
-      {DateTime? asOf, List<PeriodEntry>? periodHistory, bool isCycleLengthUnknown = false, int? periodLength}) {
-    if (profile.lastPeriodStart == null && (periodHistory == null || periodHistory.isEmpty)) return null;
+      {DateTime? asOf,
+      List<PeriodEntry>? periodHistory,
+      bool isCycleLengthUnknown = false,
+      int? periodLength,
+      bool observedFlow = false}) {
+    if (profile.lastPeriodStart == null &&
+        (periodHistory == null || periodHistory.isEmpty)) {
+      return null;
+    }
     final normDate = DateTime(date.year, date.month, date.day);
     final now = asOf ?? currentNow();
     final today = DateTime(now.year, now.month, now.day);
@@ -370,7 +408,8 @@ class CycleEngine {
     final daysSinceStart = normDate.calendarDaysDifference(ctx.cycleStart);
     if (daysSinceStart < 0) return null;
     final isFuture = normDate.isAfter(today);
-
+    isCycleLengthUnknown = isCycleLengthUnknown ||
+        (!ctx.isClosed && hasVariableIntervals(periodHistory));
     int dayOfCycle;
     DateTime? nextPeriodDate;
     final int daysUntilNextPeriod;
@@ -409,8 +448,18 @@ class CycleEngine {
     final effectivePeriodLength = isFutureProjectedCycle
         ? (periodLength ?? profile.averagePeriodLength)
         : ctx.periodLength;
-    final isPhaseCalibrating =
-        isCycleLengthUnknown && !ctx.isClosed && dayOfCycle > effectivePeriodLength;
+    final confirmedBleeding = !isFuture &&
+        ctx.entry?.endDate != null &&
+        dayOfCycle <= effectivePeriodLength;
+    final ambiguousFlow = observedFlow && dayOfCycle > effectivePeriodLength;
+    if (!ctx.isClosed &&
+        (ambiguousFlow || (confirmedBleeding && dayOfCycle >= ctx.cycleLength))) {
+      nextPeriodDate = null;
+    }
+    final isPhaseCalibrating = ambiguousFlow ||
+        (isCycleLengthUnknown &&
+            !ctx.isClosed &&
+            dayOfCycle > effectivePeriodLength);
     final phase = isPhaseCalibrating
         ? CyclePhase.follicular
         : PhaseConstants.phaseFromDay(
@@ -426,12 +475,22 @@ class CycleEngine {
       nextPeriodDate: nextPeriodDate,
       daysUntilNextPeriod: daysUntilNextPeriod,
       daysUntilPhaseChange: 0,
-      isPeriodOverdue: isCycleLengthUnknown ? false : daysUntilNextPeriod < -3,
-      isPeriodSoon: isCycleLengthUnknown ? false : (daysUntilNextPeriod >= 0 && daysUntilNextPeriod <= 3),
+      isPeriodOverdue:
+          isCycleLengthUnknown || confirmedBleeding || ambiguousFlow
+              ? false
+              : daysUntilNextPeriod < -3,
+      isPeriodSoon: isCycleLengthUnknown || confirmedBleeding || ambiguousFlow
+          ? false
+          : (daysUntilNextPeriod >= 0 && daysUntilNextPeriod <= 3),
       isAnchored: true,
       isCycleLengthUnknown: isCycleLengthUnknown,
       isPhaseCalibrating: isPhaseCalibrating,
-      isEstimate: isFuture || isPhaseCalibrating,
+      isEstimate: isFuture ||
+          isPhaseCalibrating ||
+          (!observedFlow &&
+              !confirmedBleeding &&
+              dayOfCycle > 1 &&
+              dayOfCycle <= effectivePeriodLength),
     );
   }
 
@@ -451,6 +510,18 @@ class CycleEngine {
     final n = DateTime(date.year, date.month, date.day);
     return history.any((p) => p.startDate.year == n.year &&
         p.startDate.month == n.month && p.startDate.day == n.day);
+  }
+
+  static bool hasVariableIntervals(List<PeriodEntry>? history) {
+    if (history == null || history.length < 3) return false;
+    final starts = history.map((p) => p.startDate.toCalendarDate()).toList()
+      ..sort();
+    final gaps = [
+      for (int i = 1; i < starts.length; i++)
+        starts[i].calendarDaysDifference(starts[i - 1])
+    ];
+    final recent = gaps.reversed.take(3).toList()..sort();
+    return recent.last - recent.first >= 8 || recent.last > 60;
   }
 
   static CycleGapAnalysis analyzeGaps(UserProfile profile, List<PeriodEntry>? periodHistory, {DateTime? asOf, bool isCycleLengthUnknown = false}) {
@@ -496,10 +567,22 @@ class CycleEngine {
       final gap = sorted[i].startDate.calendarDaysDifference(sorted[i - 1].startDate);
       if (gap >= 14 && gap <= 60) gaps.add(gap);
     }
-
+    if (latestRawGap != null && latestRawGap > 60) {
+      return CycleGapAnalysis(
+        lastCycleGap: latestRawGap,
+        currentDaysOverdue:
+            isCycleLengthUnknown || overdueDays < 4 ? 0 : overdueDays,
+        regularity: CycleRegularity.unknown,
+        biologicalSummary:
+            'Latest recorded starts were $latestRawGap days apart. Some dates may be missing.',
+        clinicalGuidanceDirective:
+            'Keep this interval separate from the typical length. Avoid guessing the cause.',
+      );
+    }
     if (latestRawGap != null && latestRawGap > 0 && latestRawGap < 14 && !isCycleLengthUnknown) {
       return CycleGapAnalysis(
         lastCycleGap: latestRawGap,
+        currentDaysOverdue: overdueDays >= 4 ? overdueDays : 0,
         deviationFromBaseline: latestRawGap - baseline,
         regularity: CycleRegularity.early,
         biologicalSummary:
@@ -549,19 +632,23 @@ class CycleEngine {
       return CycleGapAnalysis(
         lastCycleGap: latestGap,
         deviationFromBaseline: deviation,
+        currentDaysOverdue: overdueDays >= 4 ? overdueDays : 0,
         regularity: CycleRegularity.delayed,
         biologicalSummary:
             'Last cycle was $latestGap days ($deviation days longer than $baselineRef).',
-        clinicalGuidanceDirective: 'Her cycle was delayed by $deviation days. Address this variation with deep endocrinological empathy: explain that the follicular phase stretched due to delayed ovulation (often caused by cortisol, psychological stress, circadian shift, travel, metabolic strain, or illness), while the luteal phase remains biologically fixed at 12-14 days. Reassure her that this is a healthy, protective nervous system response, not a failure of her body. Do not offer generic dos and donts.',
+        clinicalGuidanceDirective:
+            'The previous interval was $deviation days longer. Changes in the follicular phase or stress and cortisol are possible topics if asked. The dates alone cannot identify a cause.',
       );
     } else if (deviation <= -4) {
       return CycleGapAnalysis(
         lastCycleGap: latestGap,
         deviationFromBaseline: deviation,
+        currentDaysOverdue: overdueDays >= 4 ? overdueDays : 0,
         regularity: CycleRegularity.early,
         biologicalSummary:
             'Last cycle was $latestGap days (${-deviation} days shorter than $baselineRef).',
-        clinicalGuidanceDirective: 'Her cycle arrived ${-deviation} days early. Explain the biology: early follicular recruitment, anovulatory cycle, or a shorter luteal phase due to lower progesterone synthesis. Guide her with nourishing foods that support progesterone and nervous system grounding, without sounding clinical or giving generic clichés.',
+        clinicalGuidanceDirective:
+            'The previous start was ${-deviation} days early relative to baseline. Do not infer an individual hormonal cause from dates alone.',
       );
     } else if (overdueDays >= 4) {
       final summary =
@@ -578,6 +665,7 @@ class CycleEngine {
       return CycleGapAnalysis(
         lastCycleGap: latestGap,
         deviationFromBaseline: deviation,
+        currentDaysOverdue: overdueDays >= 4 ? overdueDays : 0,
         regularity: CycleRegularity.normal,
         biologicalSummary:
             'Cycle gap is $latestGap days (consistent with $baselineRef).',

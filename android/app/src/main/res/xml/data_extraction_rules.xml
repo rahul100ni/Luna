@@ -1,0 +1,8 @@
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="app_flutter/recovery_points"/>
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" path="app_flutter/recovery_points"/>
+    </device-transfer>
+</data-extraction-rules>

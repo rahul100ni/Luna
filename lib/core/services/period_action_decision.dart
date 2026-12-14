@@ -115,22 +115,8 @@ class PeriodActionDecision {
       startPromptPlacement == StartPromptPlacement.quietApproaching ||
       startPromptPlacement == StartPromptPlacement.quietPostExpected;
 
-  static bool hasIrregularCycleHistory(List<PeriodEntry> periodHistory) {
-    if (periodHistory.length < 3) return false;
-    final sortedAsc = [...periodHistory]
-      ..sort((a, b) => a.startDate.toCalendarDate().compareTo(b.startDate.toCalendarDate()));
-    final validGaps = <int>[];
-    for (var i = 1; i < sortedAsc.length; i++) {
-      final gap = sortedAsc[i].startDate.calendarDaysDifference(sortedAsc[i - 1].startDate);
-      if (gap >= 14 && gap <= 60) {
-        validGaps.add(gap);
-      }
-    }
-    if (validGaps.length < 2) return false;
-    final minGap = validGaps.reduce(math.min);
-    final maxGap = validGaps.reduce(math.max);
-    return (maxGap - minGap) >= 8;
-  }
+  static bool hasIrregularCycleHistory(List<PeriodEntry> history) =>
+      CycleEngine.hasVariableIntervals(history);
 
   static PeriodActionDecision evaluate({
     required DateTime selectedDate,
@@ -158,6 +144,8 @@ class PeriodActionDecision {
                 profile,
                 normDate,
                 asOf: normToday,
+                observedFlow:
+                    dayLog?.flow != null && dayLog?.flow != FlowLevel.spotting,
                 periodHistory: periodHistory,
                 isCycleLengthUnknown: isCycleLengthUnknown,
               ));
@@ -185,16 +173,17 @@ class PeriodActionDecision {
 
     final int openBleedSpan;
     if (recordedEndDate != null && cycleStart != null) {
-      openBleedSpan = (recordedEndDate.calendarDaysDifference(cycleStart) + 1).clamp(1, 30);
+      openBleedSpan = recordedEndDate.calendarDaysDifference(cycleStart) + 1;
     } else if (matchingPeriod?.bleedDurationDays != null) {
       openBleedSpan = matchingPeriod!.bleedDurationDays!.clamp(1, 14);
     } else {
       openBleedSpan = (profile?.averagePeriodLength ?? 5).clamp(1, 12);
     }
 
-    final int? recordedBleedLength = (recordedEndDate != null && cycleStart != null)
-        ? (recordedEndDate.calendarDaysDifference(cycleStart) + 1).clamp(1, 30)
-        : null;
+    final int? recordedBleedLength =
+        (recordedEndDate != null && cycleStart != null)
+            ? recordedEndDate.calendarDaysDifference(cycleStart) + 1
+            : null;
 
     final int maxOpenDayBound;
     if (ctx?.nextCycleStart != null && cycleStart != null) {
@@ -232,7 +221,6 @@ class PeriodActionDecision {
             (!isFuture &&
                 daysSinceStart != null &&
                 daysSinceStart >= 0 &&
-                daysSinceStart < 14 &&
                 recordedEndDate == null &&
                 hasSavedActiveBleed));
 
@@ -264,7 +252,8 @@ class PeriodActionDecision {
         ctx != null &&
         !ctx.isClosed &&
         !isCycleLengthUnknown &&
-        !irregular) {
+        !irregular &&
+        effectiveCycleState?.nextPeriodDate != null) {
       expectedNextStart = cycleStart.addCalendarDays(ctx.cycleLength);
     }
     final bool hasReliablePrediction = expectedNextStart != null;
@@ -392,7 +381,11 @@ class PeriodActionDecision {
       endActionLabel = null;
     } else if (isOngoingBleed && periodDayNumber != null) {
       statusHeadline = 'Period day $periodDayNumber';
-      statusDetail = cycleStart != null ? 'Started ${fmt.format(cycleStart)}' : null;
+      statusDetail = !hasSavedActiveBleed && recordedEndDate == null
+          ? 'Estimated · Still bleeding?'
+          : cycleStart != null
+              ? 'Started ${fmt.format(cycleStart)}'
+              : null;
       endActionLabel = recordedEndDate == null
           ? (isToday ? 'End period today' : 'Ended on this day')
           : null;

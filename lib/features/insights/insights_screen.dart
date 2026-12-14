@@ -518,7 +518,8 @@ class _CycleBlueprintCard extends ConsumerWidget {
     final periodLen = profile?.averagePeriodLength ?? 5;
     final hasCycle = ref.watch(hasCycleAnchorProvider) && cycleState != null;
     final dayNum = hasCycle ? cycleState!.dayOfCycle : 0;
-    final isUnknown = ref.watch(isCycleLengthUnknownProvider);
+    final isUnknown = ref.watch(isCycleLengthUnknownProvider) ||
+        (hasCycle && cycleState?.nextPeriodDate == null);
     final isPeriodUnknown = ref.watch(isPeriodLengthUnknownProvider);
     final drift = ref.watch(cycleBaselineDriftProvider);
 
@@ -530,8 +531,9 @@ class _CycleBlueprintCard extends ConsumerWidget {
     } else if (hasCycle) {
       final daysLeft = cycleState!.daysUntilNextPeriod;
       if (daysLeft > 0) {
-        nextPeriodText = 'In $daysLeft days';
-        nextPeriodSub = 'Est. ${_monthName(cycleState!.nextPeriodDate!.month)} ${cycleState!.nextPeriodDate!.day}';
+        nextPeriodText = daysLeft == 1 ? 'In 1 day' : 'In $daysLeft days';
+        nextPeriodSub =
+            'Est. ${_monthName(cycleState!.nextPeriodDate!.month)} ${cycleState!.nextPeriodDate!.day}';
       } else if (daysLeft == 0) {
         nextPeriodText = 'Expected Today';
         nextPeriodSub = 'Estimate only';
@@ -551,7 +553,14 @@ class _CycleBlueprintCard extends ConsumerWidget {
     final showPhaseBlueprint = hasCycle && !isUnknown && !isCalibrating;
 
     // Segment lengths derived directly from PhaseConstants.phaseFromDay via phaseRanges
-    final ranges = PhaseConstants.phaseRanges(cycleLen, periodLength: periodLen);
+    final currentLength = profile == null
+        ? periodLen
+        : CycleEngine.findCycleContext(ref.watch(currentCalendarDateProvider),
+                    profile!, ref.watch(periodHistoryProvider))
+                ?.periodLength ??
+            periodLen;
+    final ranges =
+        PhaseConstants.phaseRanges(cycleLen, periodLength: currentLength);
     String fmtRange(CyclePhase p) {
       if (!hasCycle) return 'Tap to read';
       if (isUnknown && p != CyclePhase.menstrual) return 'Calibrating';
@@ -2553,7 +2562,7 @@ class _PeriodHistorySection extends ConsumerWidget {
         colors: colors,
         title: 'Overlaps recorded period',
         message:
-            '${pickedNorm.day} ${_monthName(pickedNorm.month)} falls inside your recorded period (${overlap.startDate.day} ${_monthName(overlap.startDate.month)}–${overlap.endDate!.day} ${_monthName(overlap.endDate!.month)}). Log ongoing flow instead, or end that bleed the day before?',
+            '${pickedNorm.day} ${_monthName(pickedNorm.month)} falls inside your recorded period (${overlap.startDate.day} ${_monthName(overlap.startDate.month)}–${overlap.endDate!.day} ${_monthName(overlap.endDate!.month)}). Log ongoing flow instead, or change the last day to ${pickedNorm.addCalendarDays(-1).day} ${_monthName(pickedNorm.addCalendarDays(-1).month)} and start a new cycle?',
         actions: const [
           LunaDialogAction(label: 'Cancel', value: null),
           LunaDialogAction(
@@ -2570,25 +2579,11 @@ class _PeriodHistorySection extends ConsumerWidget {
       );
       if (!context.mounted || choice == null) return;
       if (choice == 'flow') {
-        final matchingCycle = history.where((p) {
-          final diff = pickedNorm.calendarDaysDifference(p.startDate.toCalendarDate());
-          return diff >= 0 && diff < 14;
-        }).firstOrNull;
-        if (matchingCycle != null &&
-            matchingCycle.endDate != null &&
-            matchingCycle.endDate!.toCalendarDate().isBefore(pickedNorm)) {
-          await ref
-              .read(periodHistoryProvider.notifier)
-              .clearPeriodStop(pickedNorm);
-        }
+        await context.push('/log?flow=1', extra: pickedNorm);
         return;
       }
-      await ref
-          .read(periodHistoryProvider.notifier)
-          .recordPeriodStop(pickedNorm.addCalendarDays(-1));
-      await ref
-          .read(periodHistoryProvider.notifier)
-          .addPeriodStart(pickedNorm, source: 'insights');
+      await ref.read(periodHistoryProvider.notifier).addPeriodStart(pickedNorm,
+          source: 'insights', closePrevious: overlap);
       return;
     }
 
@@ -2620,7 +2615,7 @@ class _PeriodHistorySection extends ConsumerWidget {
         try {
           await ref
               .read(periodHistoryProvider.notifier)
-              .editPeriodEntry(nextStart.id, pickedNorm);
+              .editPeriodEntry(nextStart.id, pickedNorm, expected: nextStart);
         } on StateError catch (err) {
           if (context.mounted) {
             ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err.message)));
@@ -2657,24 +2652,7 @@ class _PeriodHistorySection extends ConsumerWidget {
       );
       if (!context.mounted || choice == null) return;
       if (choice == 'flow') {
-        final matchingCycle = history.where((p) {
-          final diff = pickedNorm.calendarDaysDifference(p.startDate.toCalendarDate());
-          return diff >= 0 && diff < 14;
-        }).firstOrNull;
-        if (matchingCycle != null &&
-            matchingCycle.endDate != null &&
-            matchingCycle.endDate!.toCalendarDate().isBefore(pickedNorm)) {
-          await ref
-              .read(periodHistoryProvider.notifier)
-              .clearPeriodStop(pickedNorm);
-        }
-        if (context.mounted) {
-          showLunaSnackBar(
-            context,
-            colors: colors,
-            message: 'Bleeding flow recorded for Day ${daysDiff + 1}',
-          );
-        }
+        await context.push('/log?flow=1', extra: pickedNorm);
         return;
       }
     }
@@ -2726,7 +2704,9 @@ class _PeriodHistorySection extends ConsumerWidget {
       }
 
       try {
-        await ref.read(periodHistoryProvider.notifier).editPeriodEntry(entry.id, picked);
+        await ref
+            .read(periodHistoryProvider.notifier)
+            .editPeriodEntry(entry.id, picked, expected: entry);
       } on StateError catch (error) {
         if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(error.message)));
         return;
@@ -2847,7 +2827,13 @@ class _PeriodHistorySection extends ConsumerWidget {
                                 ).copyWith(fontFeatures: LunaTypography.liningDigits),
                               ),
                               Text(
-                                gapText ?? (i == 0 ? 'Latest period start · Tap to edit' : 'Period start · Tap to edit'),
+                                [
+                                  if (p.endDate == null)
+                                    'End not recorded'
+                                  else
+                                    'Ended ${DateFormat('MMM d').format(p.endDate!)} · ${p.endDate!.calendarDaysDifference(d) + 1} ${p.endDate == d ? 'day' : 'days'} of bleeding',
+                                  if (gapText != null) gapText,
+                                ].join(' · '),
                                 maxLines: 2,
                                 overflow: TextOverflow.ellipsis,
                                 style: LunaTypography.label(
@@ -3433,7 +3419,9 @@ class _PatternTileState extends State<_PatternTile> {
                     ),
                     const SizedBox(width: 5),
                     Text(
-                      'Days ${pattern.cycleDays.first}-${pattern.cycleDays.last}',
+                      pattern.cycleDays.length == 1
+                          ? 'Day ${pattern.cycleDays.first}'
+                          : 'Days ${pattern.cycleDays.join(", ")}',
                       style: GoogleFonts.dmSans(
                         fontSize: 11,
                         fontWeight: FontWeight.w500,

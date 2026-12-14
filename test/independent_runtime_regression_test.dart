@@ -749,6 +749,12 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.text('Wipe Device Only'));
         await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(find.text('Erase this device?'), findsOneWidget);
+        await tester.tap(find.text('Erase device'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        await tester.pump();
 
         // Pop SettingsScreen while _performDeviceWipe is awaiting finishPendingUploads()
         await tester.tap(find.byIcon(Icons.arrow_back_ios_new_rounded));

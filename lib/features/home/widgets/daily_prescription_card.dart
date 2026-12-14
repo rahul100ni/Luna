@@ -288,6 +288,7 @@ class _DailyPrescriptionCardState extends ConsumerState<DailyPrescriptionCard>
     }
 
     try {
+      final generation = StorageService.storageGeneration;
       final result = await DeepSeekService.getDailyPrescription(
         userName: profile?.name ?? 'Beautiful',
         hasCycleAnchor: hasAnchor,
@@ -309,11 +310,12 @@ class _DailyPrescriptionCardState extends ConsumerState<DailyPrescriptionCard>
         isPhaseCalibrating: isCalibrating,
       );
 
+      if (!mounted || generation != StorageService.storageGeneration) return;
       if (!result.isFallback) {
         await StorageService.cacheDailyPrescription(key, jsonEncode(result.toMap()));
       }
 
-      if (mounted) {
+      if (mounted && generation == StorageService.storageGeneration) {
         setState(() => _prescription = result);
       }
     } finally {
@@ -519,6 +521,7 @@ class _DailyPrescriptionCardState extends ConsumerState<DailyPrescriptionCard>
                               color: colors.onSurface.withValues(alpha: 0.62),
                             ),
                           ),
+                          if(MediaQuery.textScalerOf(context).scale(11)<17)...[
                           const SizedBox(width: 4),
                           Text(
                             _isFetching ? 'Updating...' : 'Refresh',
@@ -528,6 +531,7 @@ class _DailyPrescriptionCardState extends ConsumerState<DailyPrescriptionCard>
                               fontWeight: FontWeight.w500,
                             ),
                           ),
+                          ],
                         ],
                       ),
                     ),

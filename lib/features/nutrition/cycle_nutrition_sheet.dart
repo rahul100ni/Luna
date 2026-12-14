@@ -101,6 +101,9 @@ class _CycleNutritionSheetState extends ConsumerState<CycleNutritionSheet> {
     final hasCycleAnchor =
         hasAnchor && (cycleState?.isAnchored ?? false) && (cycleState?.dayOfCycle ?? 0) > 0;
 
+    final generation = StorageService.storageGeneration;
+    final requestedDiet = _selectedDiet;
+    final variation = _variation;
     final advice = await DeepSeekService.getCycleNutritionAdvice(
       userName: profile?.name ?? 'Beautiful',
       hasCycleAnchor: hasCycleAnchor,
@@ -116,6 +119,11 @@ class _CycleNutritionSheetState extends ConsumerState<CycleNutritionSheet> {
       variation: _variation,
     );
 
+    if (generation != StorageService.storageGeneration ||
+        _selectedDiet != requestedDiet ||
+        _variation != variation) {
+      return;
+    }
     _loadingTimer?.cancel();
 
     if (mounted) {

@@ -190,7 +190,10 @@ final _router = GoRouter(
         return _buildSubpageTransition(
           ctx,
           state.pageKey,
-          LogScreen(key: ValueKey(date), initialDate: date),
+          LogScreen(
+              key: ValueKey(date),
+              initialDate: date,
+              editFlow: state.uri.queryParameters['flow'] == '1'),
         );
       },
     ),

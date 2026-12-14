@@ -664,15 +664,23 @@ class _HeroPhaseCard extends StatelessWidget {
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      isCycleLengthUnknown || cycleState.nextPeriodDate == null
-                          ? 'Baseline calibrating · learning your rhythm'
-                          : cycleState.daysUntilNextPeriod > 0
-                              ? '${cycleState.daysUntilNextPeriod} days until next period'
-                              : cycleState.daysUntilNextPeriod == 0
-                                  ? 'Period expected today'
-                                  : (-cycleState.daysUntilNextPeriod <= 5
-                                      ? '${-cycleState.daysUntilNextPeriod}d past typical date'
-                                      : 'Cycle day ${cycleState.dayOfCycle}'),
+                      cycleState.isEstimate &&
+                              cycleState.phase == CyclePhase.menstrual
+                          ? (isCycleLengthUnknown
+                              ? 'Baseline calibrating · Still bleeding?'
+                              : 'Estimated · Still bleeding?')
+                          : isCycleLengthUnknown ||
+                                  cycleState.nextPeriodDate == null
+                              ? 'Baseline calibrating · learning your rhythm'
+                              : cycleState.daysUntilNextPeriod > 0
+                                  ? cycleState.daysUntilNextPeriod == 1
+                                      ? '1 day until next period'
+                                      : '${cycleState.daysUntilNextPeriod} days until next period'
+                                  : cycleState.daysUntilNextPeriod == 0
+                                      ? 'Period expected today'
+                                      : (-cycleState.daysUntilNextPeriod <= 5
+                                          ? '${-cycleState.daysUntilNextPeriod}d past typical date'
+                                          : 'Cycle day ${cycleState.dayOfCycle}'),
                       style: LunaTypography.label(
                         colors.onSurface.withValues(alpha: 0.56),
                         fontSize: 12,

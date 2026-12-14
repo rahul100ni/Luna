@@ -26,7 +26,25 @@ class OnboardingScreen extends ConsumerStatefulWidget {
   ConsumerState<OnboardingScreen> createState() => _OnboardingScreenState();
 }
 
-class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
+class _OnboardingScreenState extends ConsumerState<OnboardingScreen>
+    with WidgetsBindingObserver {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  // Onboarding can also be the router's only page. In that case the
+  // router has no stack to pop and delegates system Back to observers.
+  @override
+  Future<bool> didPopRoute() async {
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return false;
+    if (_isFinishing) return true;
+    if (_currentPage == 0) return false;
+    _previous();
+    return true;
+  }
+
   final PageController _pageController = PageController();
   int _currentPage = 0;
 
@@ -41,6 +59,7 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _pageController.dispose();
     _nameController.dispose();
     super.dispose();
@@ -134,7 +153,7 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
         LunaTokens.isCompactHeight(context) || LunaTokens.isCompactWidth(context);
     final gutter = LunaTokens.pageGutter(context);
 
-    return Scaffold(
+    final screen = Scaffold(
       backgroundColor: _onboardingBg,
       body: DecoratedBox(
         decoration: const BoxDecoration(
@@ -176,28 +195,31 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
                         ),
                       ),
                     ),
-                    const Spacer(),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 4,
-                      ),
-                      decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.05),
-                        borderRadius: BorderRadius.circular(LunaTokens.radiusPill),
-                        border: Border.all(
-                          color: Colors.white.withValues(alpha: 0.08),
-                        ),
-                      ),
-                      child: Text(
-                        'STEP ${_currentPage + 1} OF 5',
-                        style: LunaTypography.eyebrow(
-                          const Color(0xFFCBB8F6),
-                          fontSize: 10,
-                          letterSpacing: 1.0,
-                        ),
-                      ),
-                    ),
+                    Expanded(
+                        child: Align(
+                            alignment: Alignment.centerRight,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 4,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.white.withValues(alpha: 0.05),
+                                borderRadius: BorderRadius.circular(
+                                    LunaTokens.radiusPill),
+                                border: Border.all(
+                                  color: Colors.white.withValues(alpha: 0.08),
+                                ),
+                              ),
+                              child: Text(
+                                'STEP ${_currentPage + 1} OF 5',
+                                style: LunaTypography.eyebrow(
+                                  const Color(0xFFCBB8F6),
+                                  fontSize: 10,
+                                  letterSpacing: 1.0,
+                                ),
+                              ),
+                            ))),
                   ],
                 ),
               ),
@@ -253,6 +275,13 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
           ),
         ),
       ),
+    );
+    return PopScope(
+      canPop: _currentPage == 0 && !_isFinishing,
+      onPopInvokedWithResult: (didPop, result) {
+        if (!didPop && !_isFinishing) _previous();
+      },
+      child: screen,
     );
   }
 }
@@ -799,8 +828,6 @@ class _RhythmSectionCard extends StatelessWidget {
                     Text(
                       unitLabel,
                       textAlign: TextAlign.center,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
                       style: LunaTypography.body(
                         Colors.white.withValues(alpha: 0.6),
                         fontSize: 11.5,

@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -158,9 +159,9 @@ class NotificationService {
   static Future<void> _initInternal() async {
     try {
       try {
-        // 1. Initialize Timezone database and align with local device offset
+        // Use the region's transition rules when scheduling reminders.
         tz.initializeTimeZones();
-        _configureLocalTimezone();
+        await _configureLocalTimezone();
       } catch (e) {
         debugPrint('NotificationService timezone init error: $e');
       }
@@ -211,19 +212,19 @@ class NotificationService {
     }
   }
 
-  /// Sets the timezone location matching the device's current UTC offset
-  static void _configureLocalTimezone() {
+  static Future<void> _configureLocalTimezone() async {
     try {
-      final now = DateTime.now();
-      final offsetMs = now.timeZoneOffset.inMilliseconds;
-      for (final loc in tz.timeZoneDatabase.locations.values) {
-        if (loc.currentTimeZone.offset == offsetMs) {
-          tz.setLocalLocation(loc);
-          return;
-        }
-      }
-    } catch (_) {
-      // Graceful fallback to UTC if offset matching fails
+      final zone = await const MethodChannel('app.vakya.luna/device')
+          .invokeMethod<String>('timeZone');
+      if (zone != null) tz.setLocalLocation(tz.getLocation(zone));
+    } on Exception {
+      // A custom GMT offset has no seasonal transition rules.
+      final offset = DateTime.now().timeZoneOffset.inMilliseconds;
+      tz.setLocalLocation(tz.Location(
+          'GMT${offset < 0 ? '-' : '+'}${(offset.abs() ~/ 3600000).toString().padLeft(2, '0')}:${(offset.abs() ~/ 60000 % 60).toString().padLeft(2, '0')}',
+          [],
+          [],
+          [tz.TimeZone(offset, isDst: false, abbreviation: 'GMT')]));
     }
   }
 
@@ -341,8 +342,8 @@ class NotificationService {
         if (ovuTrigger.isAfter(now)) {
           planned.add(PlannedNotification(
             id: 40,
-            title: 'Peak energy window ✨',
-            body: 'Estrogen and LH are surging. Your verbal clarity and stamina are at their peak today! 💅',
+            title: 'Peak energy check-in ✨',
+            body: 'Your timing may vary. How does your energy feel today?',
             scheduledDate: ovuTrigger,
           ));
         }
@@ -360,7 +361,8 @@ class NotificationService {
           planned.add(PlannedNotification(
             id: 30,
             title: 'Sensitive week reminder 💜',
-            body: 'Hormonal reset is in motion. Be radically gentle with your energy tonight. 🌸',
+            body:
+                'You may be approaching your period. Take the evening at your pace. 🌸',
             scheduledDate: pmsTrigger,
           ));
         }
@@ -376,6 +378,7 @@ class NotificationService {
       await _initInFlight;
     }
     if (!_initialized) return;
+    await _configureLocalTimezone();
     await _plugin.cancelAll();
 
     final prefs = StorageService.isInitialized ? null : await SharedPreferences.getInstance();
@@ -457,7 +460,8 @@ class NotificationService {
     );
 
     if (scheduled.isBefore(now)) {
-      scheduled = scheduled.add(const Duration(days: 1));
+      scheduled = tz.TZDateTime(
+          tz.local, now.year, now.month, now.day + 1, hour, minute);
     }
 
     await _plugin.zonedSchedule(

@@ -220,7 +220,12 @@ class _PhaseDeepDiveState extends ConsumerState<_PhaseDeepDive> {
     final isCalibrating = cycleState?.isPhaseCalibrating ?? false;
     final hasKnownPhase = hasPeriod && cycleState != null && !isCalibrating;
     final cycleLen = profile?.averageCycleLength ?? 28;
-    final periodLen = profile?.averagePeriodLength ?? 5;
+    final periodLen = profile == null
+        ? 5
+        : CycleEngine.findCycleContext(ref.watch(currentCalendarDateProvider),
+                    profile, ref.watch(periodHistoryProvider))
+                ?.periodLength ??
+            profile.averagePeriodLength;
 
     final CyclePhase? selectedPhase =
         _overridePhase ?? (hasKnownPhase ? cycleState.phase : null);
@@ -875,6 +880,7 @@ class _AllPhasesViewState extends State<_AllPhasesView> {
       _matchedTopicTitle = null;
     });
 
+    final gen = StorageService.storageGeneration;
     final existingCustom = StorageService.getCustomScienceTiles();
     final reply = await DeepSeekService.answerScienceQuestion(
       q,
@@ -882,6 +888,10 @@ class _AllPhasesViewState extends State<_AllPhasesView> {
       recentContext: List<ScienceExchange>.of(_recentHistory),
     );
 
+    if (!mounted || gen != StorageService.storageGeneration) {
+      if (mounted) setState(() => _asking = false);
+      return;
+    }
     _ScienceSaveStatus status = _ScienceSaveStatus.privateOnly;
     String? matchedTitle = reply.duplicateOfTitle;
 

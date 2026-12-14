@@ -842,12 +842,65 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   Future<void> _performDeviceWipe({required bool wipeCloud}) async {
     if (_isWiping) return;
     _isWiping = true;
+    final generation = StorageService.storageGeneration;
+    final profiles = StorageService.listSavedAccountContainers();
+    final last = StorageService.lastVerifiedBackup?.toLocal();
+    final names = <String>{
+      'Guest',
+      ...profiles.map((p) => p.email ?? p.displayName ?? 'Saved profile'),
+      if (StorageService.googleVaultEmail != null)
+        StorageService.googleVaultEmail!
+    };
+    final cloud = <String>[
+      if (StorageService.isGoogleVaultEnabled)
+        StorageService.googleVaultEmail ?? 'active Google Vault',
+      if ((StorageService.getCloudSyncId() ?? '').isNotEmpty)
+        'active legacy Sync ID'
+    ];
+    final approved = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+              title: Text(wipeCloud
+                  ? 'Erase device and connected backup?'
+                  : 'Erase this device?'),
+              scrollable: true,
+              content: Text([
+                'This deletes local history and recovery copies for all profiles including ${names.join(", ")}.',
+                if (wipeCloud)
+                  cloud.isEmpty
+                      ? 'No connected backup to delete.'
+                      : 'Also delete ${cloud.join(" and ")}. Other cloud profiles stay unchanged.',
+                if (!wipeCloud) 'Cloud backups stay unchanged.',
+                last == null
+                    ? 'No verified backup for the current profile.'
+                    : 'Last sync for the current profile was ${last.toString().substring(0, 16)}.',
+                if (StorageService.hasPendingCloudSync())
+                  'This profile has unsynced changes.',
+                'Anything missing from a retained backup will be lost. This cannot be undone.',
+              ].join('\n\n')),
+              actions: [
+                TextButton(
+                    onPressed: () => Navigator.pop(ctx, false),
+                    child: const Text('Cancel')),
+                TextButton(
+                    onPressed: () => Navigator.pop(ctx, true),
+                    child: Text(
+                        wipeCloud ? 'Erase device and backup' : 'Erase device'))
+              ],
+            ));
+    if (approved != true ||
+        !mounted ||
+        generation != StorageService.storageGeneration) {
+      _isWiping = false;
+      return;
+    }
     final container = ProviderScope.containerOf(context, listen: false);
     final router = GoRouter.maybeOf(context);
     final messenger = ScaffoldMessenger.maybeOf(context);
     try {
       await CloudGroundTruthService.finishPendingUploads();
       await GoogleVaultService.finishPendingOperations();
+      if (generation != StorageService.storageGeneration) return;
       if (wipeCloud && StorageService.isGoogleVaultEnabled) {
         final session = await GoogleAuthBridge.sessionForActiveVaultAsync();
         if (session == null ||
@@ -864,6 +917,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           return;
         }
       }
+      if (generation != StorageService.storageGeneration) return;
       final syncId = StorageService.getCloudSyncId();
       if (wipeCloud && syncId != null && syncId.isNotEmpty) {
         if (!await CloudGroundTruthService.wipeCloudData(syncId)) {
@@ -877,6 +931,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       try {
         await NotificationService.cancelAll();
       } catch (_) {}
+      if (generation != StorageService.storageGeneration) return;
       await StorageService.clearAllDeviceData();
       await GoogleAuthBridge.signOutAuth();
       GoogleVaultService.refreshSyncStatusNotifier();
@@ -2515,7 +2570,8 @@ class _ResetDataSheet extends StatelessWidget {
             colors: colors,
             icon: Icons.phone_android_rounded,
             title: 'Wipe Device Only',
-            subtitle: 'Clears this phone. Your Cloud Vault remains safe for restore or multi-device use.',
+            subtitle:
+                'Removes all local profiles. Unsynced changes will be lost.',
             isDestructive: false,
             onTap: () {
               Navigator.of(context).pop();
@@ -2528,7 +2584,8 @@ class _ResetDataSheet extends StatelessWidget {
             colors: colors,
             icon: Icons.delete_forever_rounded,
             title: 'Wipe Everything (Device + Cloud)',
-            subtitle: 'Irreversibly destroys both local storage and your private cloud vault.',
+            subtitle:
+                'Removes all local profiles and the active connected backup.',
             isDestructive: true,
             onTap: () {
               Navigator.of(context).pop();

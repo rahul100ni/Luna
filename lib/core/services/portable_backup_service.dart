@@ -229,12 +229,16 @@ class PortableBackupService {
     bool requireExplicitResolution = false,
     Directory? recoveryDirOverride,
   }) async {
-    final resolved = plan.buildResolvedSnapshot(
+    final current = await plan.revalidated();
+    final resolved = current.buildResolvedSnapshot(
       choices,
       requireExplicitResolution: requireExplicitResolution,
     );
     await VaultMergePlanner.commitSnapshotToActiveContainer(
       resolved,
+      expectedGeneration: current.generation,
+      expectedRevision: current.local.revision,
+      requireCheckpoint: recoveryDirOverride != null || Platform.isAndroid,
       markDirty: true,
       recoveryDirOverride: recoveryDirOverride,
     );

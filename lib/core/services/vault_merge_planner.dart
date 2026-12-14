@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path_provider/path_provider.dart';
+import 'package:sqflite/sqflite.dart' show Transaction;
 import '../models/log_entry.dart';
 import '../models/luna_memory_entry.dart';
 import '../models/period_entry.dart';
@@ -52,10 +53,14 @@ class VaultSnapshotData {
       ChatHistoryService.hasGenuineUserTurn(chatSession) ||
       customScienceTiles.isNotEmpty;
 
-  static Future<VaultSnapshotData?> captureLocal() async {
+  static Future<VaultSnapshotData?> captureLocal({Transaction? transaction}) async {
+    final owner = StorageService.storageGeneration;
+    final tables = await StorageService.readSnapshotRows(transaction: transaction);
     final profile = StorageService.getProfile();
     if (profile == null) return null;
-    final tables = await StorageService.readSnapshotRows();
+    if (owner != StorageService.storageGeneration) {
+      throw StateError('Profile changed.');
+    }
     final periods = tables['period_history']!.map(PeriodEntry.fromMap).toList();
     final logs = tables['log_entries']!.map(LogEntry.fromMap).toList();
     final memories =
@@ -80,6 +85,11 @@ class VaultSnapshotData {
     );
   }
 
+  String get revision => jsonEncode(toVaultPayload(
+        accountKey: '',
+        displayId: '',
+        timestampUtc: DateTime.utc(2000),
+      ));
   Map<String, dynamic> toVaultPayload({
     required String accountKey,
     required String displayId,
@@ -284,6 +294,8 @@ class VaultConflict {
 }
 
 class VaultMergePlan {
+  final VaultSnapshotData? baseline;
+  final int generation;
   final VaultSnapshotData local;
   final VaultSnapshotData incoming;
   final List<VaultConflict> conflicts;
@@ -301,6 +313,8 @@ class VaultMergePlan {
   final _ProfileConflictPair? _profileConflict;
 
   const VaultMergePlan._({
+    required this.baseline,
+    required this.generation,
     required this.local,
     required this.incoming,
     required this.conflicts,
@@ -326,6 +340,19 @@ class VaultMergePlan {
         _profileConflict = profileConflict;
 
   bool get hasConflicts => conflicts.isNotEmpty;
+  Future<VaultMergePlan> revalidated() async {
+    final current = await VaultSnapshotData.captureLocal();
+    if (current == null || generation != StorageService.storageGeneration) {
+      throw StateError('Profile changed. Open the backup again.');
+    }
+    if (current.revision == local.revision) return this;
+    final refreshed = VaultMergePlanner.plan(
+        local: current, incoming: incoming, baseline: baseline ?? local);
+    if (hasConflicts || refreshed.hasConflicts) {
+      throw StateError('History changed. Review the backup again.');
+    }
+    return refreshed;
+  }
   bool get hasAutoMergedChanges =>
       autoMergedCycles > 0 ||
       autoMergedLogs > 0 ||
@@ -416,15 +443,30 @@ class VaultMergePlan {
         : VaultConflictChoice.keepLocal;
     final useIncomingProf = profChoice == VaultConflictChoice.useIncoming;
 
+    final base = baseline;
+    T resolve<T>(T l, T r, T? b) {
+      if (base != null) {
+        if (l == b) return r;
+        if (r == b) return l;
+      }
+      return useIncomingProf ? r : l;
+    }
     final chosenProfBase = useIncomingProf ? incoming.profile : local.profile;
     final newestAnchor = resolvedPeriods.isNotEmpty
         ? resolvedPeriods.first.startDate.toCalendarDate()
         : null;
     final mergedProfile = UserProfile(
       id: chosenProfBase.id,
-      name: chosenProfBase.name,
-      averageCycleLength: chosenProfBase.averageCycleLength,
-      averagePeriodLength: chosenProfBase.averagePeriodLength,
+      name: resolve(
+          local.profile.name, incoming.profile.name, base?.profile.name),
+      averageCycleLength: resolve(
+          local.profile.averageCycleLength,
+          incoming.profile.averageCycleLength,
+          base?.profile.averageCycleLength),
+      averagePeriodLength: resolve(
+          local.profile.averagePeriodLength,
+          incoming.profile.averagePeriodLength,
+          base?.profile.averagePeriodLength),
       lastPeriodStart: newestAnchor,
       createdAt: chosenProfBase.createdAt,
     );
@@ -435,8 +477,48 @@ class VaultMergePlan {
           local.customScienceTiles,
           incoming.customScienceTiles,
         );
-    final mergedLogs = logByDay.values.toList()
+    final mergedLogs = logByDay.values
+        .map((l) =>
+            l.copyWith(periodStarted: periodDayKeys.contains(_dayKey(l.date))))
+        .toList()
       ..sort((a, b) => b.date.compareTo(a.date));
+    // Reconcile observations only after resolving the authoritative starts and ends.
+    for (int i = 0; i < resolvedPeriods.length; i++) {
+      final p = resolvedPeriods[i];
+      final next = i == 0 ? null : resolvedPeriods[i - 1].startDate;
+      if (p.endDate != null) {
+        if (next != null && !p.endDate!.isBefore(next)) {
+          throw StateError('Overlapping period dates need review.');
+        }
+        continue;
+      }
+      final before = baseline?.periods.where((e) => e.id == p.id).firstOrNull;
+      int maxFlow(Iterable<LogEntry> logs) {
+        int length = 0;
+        for (final l in logs) {
+          if (l.flow == null ||
+              l.flow == FlowLevel.spotting ||
+              next != null && !l.date.isBefore(next)) {
+            continue;
+          }
+          final day = l.date.calendarDaysDifference(p.startDate) + 1;
+          if (day > length && day <= 14) length = day;
+        }
+        return length;
+      }
+
+      final observed = maxFlow(mergedLogs);
+      final wasDerived = before?.endDate == null &&
+          before?.bleedDurationDays != null &&
+          maxFlow(baseline!.logs) == before!.bleedDurationDays;
+      if (observed > mergedProfile.averagePeriodLength || wasDerived) {
+        final keep = observed > mergedProfile.averagePeriodLength;
+        resolvedPeriods[i] = p.copyWith(
+            bleedDurationDays: observed,
+            clearBleedDuration: !keep,
+            isUserSpecifiedDuration: keep);
+      }
+    }
     final mergedMems = memById.values.toList()
       ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
 
@@ -489,22 +571,34 @@ class VaultMergePlan {
       periods: resolvedPeriods,
       logs: mergedLogs,
       memories: mergedMems,
-      unknownCycle: useIncomingProf ? incoming.unknownCycle : local.unknownCycle,
-      unknownPeriod:
-          useIncomingProf ? incoming.unknownPeriod : local.unknownPeriod,
-      dietPreference:
-          useIncomingProf ? incoming.dietPreference : local.dietPreference,
-      onboardingComplete: local.onboardingComplete || incoming.onboardingComplete,
+      unknownCycle: resolve(
+          local.unknownCycle, incoming.unknownCycle, base?.unknownCycle),
+      unknownPeriod: resolve(
+          local.unknownPeriod, incoming.unknownPeriod, base?.unknownPeriod),
+      dietPreference: resolve(
+          local.dietPreference, incoming.dietPreference, base?.dietPreference),
+      onboardingComplete:
+          local.onboardingComplete || incoming.onboardingComplete,
       chatSession: mergedChat,
       customScienceTiles: mergedScienceTiles,
       syncMeta: mergedRevs,
       notifications: {
         ...local.notifications,
-        if (useIncomingProf) ...incoming.notifications,
+        for (final e in incoming.notifications.entries)
+          if (!local.notifications.containsKey(e.key) ||
+              useIncomingProf ||
+              (base != null &&
+                  base.notifications[e.key] == local.notifications[e.key]))
+            e.key: e.value,
       },
       refinement: {
         ...local.refinement,
-        if (useIncomingProf) ...incoming.refinement,
+        for (final e in incoming.refinement.entries)
+          if (!local.refinement.containsKey(e.key) ||
+              useIncomingProf ||
+              (base != null &&
+                  base.refinement[e.key] == local.refinement[e.key]))
+            e.key: e.value,
       },
       updatedAt: DateTime.now().toUtc(),
     );
@@ -582,6 +676,34 @@ class VaultMergePlanner {
     for (final lp in localSorted) {
       final lStart = lp.startDate.toCalendarDate();
       final lDk = _dayKey(lStart);
+      final original =
+          baseline?.periods.where((p) => p.id == lp.id).firstOrNull;
+      final sameId = incomingSorted.where((p) => p.id == lp.id).firstOrNull;
+      if (original != null &&
+          sameId != null &&
+          sameId.startDate != lp.startDate) {
+        matchedIncoming.add(sameId.id);
+        bool unchanged(PeriodEntry p) =>
+            p.startDate == original.startDate &&
+            p.endDate == original.endDate &&
+            p.bleedDurationDays == original.bleedDurationDays;
+        if (unchanged(lp) || unchanged(sameId)) {
+          basePeriods.add(unchanged(lp) ? sameId : lp);
+          hasAutoMergedOtherChanges = true;
+        } else {
+          final cid = 'moved_${lp.id}';
+          periodConflicts[cid] = _PeriodPair(local: lp, incoming: sameId);
+          conflicts.add(VaultConflict(
+              id: cid,
+              kind: VaultConflictKind.periodStartOverlap,
+              title: 'Different period dates',
+              description: 'Review this period before merging.',
+              localLabel: lDk,
+              incomingLabel: _dayKey(sameId.startDate),
+              dayKey: lDk));
+        }
+        continue;
+      }
       final incTombTs = incomingTombs[lp.id] ?? incomingTombs['day:$lDk'];
       if (incTombTs != null) {
         final localRevTs = localPeriodRevs[lp.id] ?? localPeriodRevs['day:$lDk'];
@@ -654,19 +776,28 @@ class VaultMergePlanner {
                 : null,
             isUserSpecifiedDuration: rEnd != null ? sameDay.isUserSpecifiedDuration : false,
           ));
-        } else if (lEnd != null &&
-            rEnd != null &&
-            lEnd.calendarDaysDifference(rEnd) != 0 &&
-            (lp.isUserSpecifiedDuration || sameDay.isUserSpecifiedDuration)) {
+        } else if (!_sameDayOpt(lEnd, rEnd) &&
+            ((bp != null &&
+                    !_sameDayOpt(lEnd, bEnd) &&
+                    !_sameDayOpt(rEnd, bEnd)) ||
+                (lEnd != null &&
+                    rEnd != null &&
+                    (lp.isUserSpecifiedDuration ||
+                        sameDay.isUserSpecifiedDuration)))) {
           final cid = 'period_end_$lDk';
           periodConflicts[cid] = _PeriodPair(local: lp, incoming: sameDay);
           conflicts.add(VaultConflict(
             id: cid,
             kind: VaultConflictKind.periodEndConflict,
             title: 'Conflicting period end date',
-            description: 'Both copies recorded different end dates for your cycle starting $lDk.',
-            localLabel: 'Ended ${_dayKey(lEnd)} (${lp.bleedDurationDays ?? (lEnd.calendarDaysDifference(lStart) + 1)}d)',
-            incomingLabel: 'Ended ${_dayKey(rEnd)} (${sameDay.bleedDurationDays ?? (rEnd.calendarDaysDifference(lStart) + 1)}d)',
+            description:
+                'Both copies recorded different end dates for your cycle starting $lDk.',
+            localLabel: lEnd == null
+                ? 'End cleared'
+                : 'Ended ${_dayKey(lEnd)} (${lEnd.calendarDaysDifference(lStart) + 1}d)',
+            incomingLabel: rEnd == null
+                ? 'End cleared'
+                : 'Ended ${_dayKey(rEnd)} (${rEnd.calendarDaysDifference(lStart) + 1}d)',
             dayKey: lDk,
           ));
         } else {
@@ -806,9 +937,12 @@ class VaultMergePlanner {
           hasAutoMergedOtherChanges = true;
           baseLogs.add(rl);
         } else {
-          final mismatches = _findLogFieldConflicts(ll, rl);
+          final mismatches =
+              bl == null ? _findLogFieldConflicts(ll, rl) : <String>[];
+          final combined = bl == null
+              ? _combineLogsExplicit(ll, rl, resolvedPeriodDayKeys)
+              : LogEntry.mergeEdits(bl, ll, rl, mismatches);
           if (mismatches.isEmpty) {
-            final combined = _combineLogsExplicit(ll, rl, resolvedPeriodDayKeys);
             if (_logsDiffer(ll, combined)) {
               hasAutoMergedOtherChanges = true;
             }
@@ -864,7 +998,22 @@ class VaultMergePlanner {
     for (final rm in incoming.memories) {
       final byId = localMemById[rm.id];
       if (byId != null) {
-        if (byId.content.trim() != rm.content.trim() || byId.category != rm.category) {
+        if (byId.content.trim() != rm.content.trim() ||
+            byId.category != rm.category) {
+          final prior =
+              baseline?.memories.where((m) => m.id == rm.id).firstOrNull;
+          if (prior != null) {
+            bool same(LunaMemoryEntry m) =>
+                m.content == prior.content && m.category == prior.category;
+            if (same(byId) || same(rm)) {
+              if (same(byId)) {
+                baseMemories.removeWhere((m) => m.id == rm.id);
+                baseMemories.add(rm);
+                hasAutoMergedOtherChanges = true;
+              }
+              continue;
+            }
+          }
           baseMemories.removeWhere((m) => m.id == rm.id);
           final cid = 'mem_conflict_${rm.id}';
           memoryConflicts[cid] = _MemoryPair(local: byId, incoming: rm);
@@ -909,20 +1058,46 @@ class VaultMergePlanner {
     _ProfileConflictPair? profileConflict;
     final lProf = local.profile;
     final rProf = incoming.profile;
-    if (lProf.name.trim() != rProf.name.trim() ||
-        lProf.averageCycleLength != rProf.averageCycleLength ||
-        lProf.averagePeriodLength != rProf.averagePeriodLength ||
-        local.unknownCycle != incoming.unknownCycle ||
-        local.dietPreference != incoming.dietPreference) {
+    final base = baseline;
+    bool divergent(Object? a, Object? b, Object? old) {
+      if (a == b) return false;
+      if (base != null && (a == old || b == old)) {
+        if (a == old) hasAutoMergedOtherChanges = true;
+        return false;
+      }
+      return true;
+    }
+
+    if (base != null &&
+        incoming.notifications.entries.any((e) =>
+            e.value != local.notifications[e.key] &&
+            local.notifications[e.key] == base.notifications[e.key])) {
+      hasAutoMergedOtherChanges = true;
+    }
+    if (divergent(
+            lProf.name.trim(), rProf.name.trim(), base?.profile.name.trim()) ||
+        divergent(lProf.averageCycleLength, rProf.averageCycleLength,
+            base?.profile.averageCycleLength) ||
+        divergent(lProf.averagePeriodLength, rProf.averagePeriodLength,
+            base?.profile.averagePeriodLength) ||
+        divergent(
+            local.unknownCycle, incoming.unknownCycle, base?.unknownCycle) ||
+        divergent(
+            local.unknownPeriod, incoming.unknownPeriod, base?.unknownPeriod) ||
+        divergent(local.dietPreference, incoming.dietPreference,
+            base?.dietPreference)) {
       const cid = 'profile_conflict';
       profileConflict = const _ProfileConflictPair(id: cid);
       conflicts.add(VaultConflict(
         id: cid,
         kind: VaultConflictKind.profileConflict,
         title: 'Different profile preferences',
-        description: 'Both histories contain different name, diet, or baseline cycle lengths.',
-        localLabel: '${lProf.name} · ${lProf.averageCycleLength}d cycle · ${local.dietPreference}',
-        incomingLabel: '${rProf.name} · ${rProf.averageCycleLength}d cycle · ${incoming.dietPreference}',
+        description:
+            'Both histories contain different name, diet, or baseline cycle lengths.',
+        localLabel:
+            '${lProf.name} · ${local.unknownCycle ? "Unknown" : "${lProf.averageCycleLength}d"} cycle · ${local.unknownPeriod ? "Unknown" : "${lProf.averagePeriodLength}d"} period · ${local.dietPreference}',
+        incomingLabel:
+            '${rProf.name} · ${incoming.unknownCycle ? "Unknown" : "${rProf.averageCycleLength}d"} cycle · ${incoming.unknownPeriod ? "Unknown" : "${rProf.averagePeriodLength}d"} period · ${incoming.dietPreference}',
       ));
     }
 
@@ -942,6 +1117,8 @@ class VaultMergePlanner {
     }
 
     return VaultMergePlan._(
+      baseline: baseline,
+      generation: StorageService.storageGeneration,
       local: local,
       incoming: incoming,
       conflicts: conflicts,
@@ -967,6 +1144,8 @@ class VaultMergePlanner {
   static Future<File?> createPreMergeRecoveryCheckpoint({
     Directory? directoryOverride,
   }) async {
+    final generation = StorageService.storageGeneration;
+    final scope = StorageService.activeScope;
     final snapshot = await VaultSnapshotData.captureLocal();
     if (snapshot == null) return null;
     try {
@@ -978,16 +1157,23 @@ class VaultMergePlanner {
       if (!await recoveryDir.exists()) {
         await recoveryDir.create(recursive: true);
       }
-      final ts = DateTime.now().toUtc().millisecondsSinceEpoch;
+      if (generation != StorageService.storageGeneration) return null;
+      final ts = DateTime.now().toUtc().microsecondsSinceEpoch;
       final file = File('${recoveryDir.path}/pre_merge_$ts.json');
       final payload = snapshot.toVaultPayload(
-        accountKey: StorageService.activeScope,
+        accountKey: scope,
         displayId: StorageService.googleVaultEmail ??
             StorageService.getCloudSyncId() ??
             'local',
         timestampUtc: DateTime.now().toUtc(),
       );
       await file.writeAsString(jsonEncode(payload), flush: true);
+      if (generation != StorageService.storageGeneration) {
+        await file.delete();
+        return null;
+      }
+      await StorageService.pruneRecoveryPoints(scope,
+          directory: recoveryDir, keep: 3);
       return file;
     } catch (_) {
       return null;
@@ -1000,12 +1186,29 @@ class VaultMergePlanner {
     bool markDirty = false,
     bool createRecoveryPoint = true,
     Directory? recoveryDirOverride,
+    int? expectedGeneration,
+    String? expectedRevision,
+    bool requireCheckpoint = false,
   }) async {
+    final generation = expectedGeneration ?? StorageService.storageGeneration;
+    void checkOwner() {
+      if (generation != StorageService.storageGeneration) {
+        throw StateError('Profile changed. Review again.');
+      }
+    }
+    checkOwner();
     if (createRecoveryPoint) {
-      await createPreMergeRecoveryCheckpoint(
+      final checkpoint = await createPreMergeRecoveryCheckpoint(
         directoryOverride: recoveryDirOverride,
       );
+      checkOwner();
+      if (requireCheckpoint &&
+          checkpoint == null &&
+          StorageService.getProfile() != null) {
+        throw StateError('Could not save recovery copy. No changes applied.');
+      }
     }
+    checkOwner();
     final now = DateTime.now().toUtc();
     final metadata = <String, Object>{
       'user_profile': jsonEncode(resolved.profile.toMap()),
@@ -1029,6 +1232,14 @@ class VaultMergePlanner {
       resolved.logs,
       resolved.memories,
       metadata,
+      validateBeforeWrite: (txn) async {
+        checkOwner();
+        if (expectedGeneration == null) return;
+        final current = await VaultSnapshotData.captureLocal(transaction: txn);
+        if (current?.revision != expectedRevision) {
+          throw StateError('History changed. Review the backup again.');
+        }
+      },
     );
   }
 }

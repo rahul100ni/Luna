@@ -154,6 +154,15 @@ class ChatHistoryService {
     return out;
   }
 
+  static Map<String, String> _turnDays(List<Map<String, dynamic>> messages) => {
+        for (final m in messages)
+          if (m['isUser'] == true &&
+              m['turnId'] is String &&
+              (m['turnId'] as String).isNotEmpty)
+            m['turnId'] as String: localDayKey(
+                _parseLocalTime(m['time'], fallback: CycleEngine.currentNow()))
+      };
+
   /// Trims normalized chat history cleanly by whole local calendar days so old
   /// days drop cleanly without splitting mid-conversation across midnight.
   static List<Map<String, dynamic>> trimPreservingWholeDays(
@@ -161,11 +170,13 @@ class ChatHistoryService {
     int maxMessages = maxPersistedMessages,
   }) {
     if (normalized.length <= maxMessages) return normalized;
+    final turnDays = _turnDays(normalized);
     final byDay = <String, List<Map<String, dynamic>>>{};
     final orderedKeys = <String>[];
     for (final msg in normalized) {
-      final dt = _parseLocalTime(msg['time'], fallback: CycleEngine.currentNow());
-      final dk = localDayKey(dt);
+      final dt =
+          _parseLocalTime(msg['time'], fallback: CycleEngine.currentNow());
+      final dk = turnDays[msg['turnId']] ?? localDayKey(dt);
       if (!byDay.containsKey(dk)) {
         orderedKeys.add(dk);
       }
@@ -331,10 +342,12 @@ class ChatHistoryService {
     final normalized = migrateAndNormalize(raw, nowOverride: nowOverride);
     if (normalized.isEmpty) return const [];
 
+    final turnDays = _turnDays(normalized);
     final byDay = <String, List<Map<String, dynamic>>>{};
     for (final msg in normalized) {
-      final dt = _parseLocalTime(msg['time'], fallback: CycleEngine.currentNow());
-      final dk = localDayKey(dt);
+      final dt =
+          _parseLocalTime(msg['time'], fallback: CycleEngine.currentNow());
+      final dk = turnDays[msg['turnId']] ?? localDayKey(dt);
       byDay.putIfAbsent(dk, () => []).add(msg);
     }
 

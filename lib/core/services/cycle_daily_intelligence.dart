@@ -1,3 +1,4 @@
+import '../models/log_entry.dart';
 import '../constants/phase_constants.dart';
 
 class DayGuidance {
@@ -201,6 +202,7 @@ class CycleDailyIntelligence {
     CyclePhase phase, {
     int cycleLength = 28,
     int periodLength = 5,
+    FlowLevel? observedFlow,
     bool isCalibrating = false,
   }) {
     if (dayOfCycle <= 0) {
@@ -231,6 +233,15 @@ class CycleDailyIntelligence {
       );
     }
 
+    if (phase == CyclePhase.menstrual && observedFlow != null) {
+      return DayGuidance(
+        dayHighlight: 'Day $dayOfCycle · ${observedFlow.name} flow logged',
+        biologicalContext:
+            'This is what you recorded today. Flow can vary from day to day.',
+        doThis: 'Let how you feel guide your pace today.',
+        avoidThis: 'Feeling you need to match a typical pattern.',
+      );
+    }
     if (cycleLength == 28 &&
         periodLength == 5 &&
         _dailyMap.containsKey(dayOfCycle) &&

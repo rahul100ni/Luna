@@ -33,7 +33,7 @@ android {
         // flag during build.
         versionCode = flutter.versionCode
         // Dart package versions have three components. Keep the Android patch label on local builds too.
-        versionName = if (flutter.versionName == "1.2.24") "1.2.24.1" else flutter.versionName
+        versionName = if (flutter.versionName == "1.2.24") "1.2.24.2" else flutter.versionName
     }
 
     packaging {

@@ -185,6 +185,10 @@ void main() {
         expect(CycleEngine.isConfirmedPeriodStart(dec9, history), isFalse);
 
         // Next period starts Jan 5 -> Dec cycle = 28 days, Jan 5 = new Day 1
+        // Advance the simulated present too. Future observations are invalid.
+        final oldClock = CycleEngine.clockOverride;
+        addTearDown(() => CycleEngine.clockOverride = oldClock);
+        CycleEngine.clockOverride = () => jan5;
         await container
             .read(periodHistoryProvider.notifier)
             .addPeriodStart(jan5, source: 'calendar');

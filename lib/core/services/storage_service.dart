@@ -1,4 +1,4 @@
-﻿import 'dart:convert';
+import 'dart:convert';
 import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
@@ -78,6 +78,8 @@ class StorageService {
     'diet_preference',
     'cycle_length_unknown',
     'period_length_unknown',
+    'cycle_learned',
+    'period_learned',
     'last_chat_session',
     'chat_fresh_after_v1',
     'custom_science_tiles',
@@ -578,7 +580,11 @@ class StorageService {
     }
   }
 
-  static Future<void> saveLogEntry(LogEntry entry, {bool reconcileStart = false,
+  static Future<void> saveLogEntry(LogEntry entry,
+      {bool reconcileStart = false,
+      LogEntry? expectedLog,
+      PeriodEntry? closePrevious,
+      PeriodEntry? movePrevious,
       bool removeStart = false}) async {
     final normalizedEntry = LogEntry(
       id: entry.id,
@@ -595,8 +601,17 @@ class StorageService {
     String? removedPeriodId;
     DateTime? removedPeriodDate;
     PeriodEntry? addedPeriod;
+    PeriodEntry? shortened;
     late LogEntry finalSaved;
     await _database.transaction((txn) async {
+      if (expectedLog != null) {
+        final rows = await _queryLogsForDay(txn, expectedLog.date);
+        if (rows.length != 1 ||
+            !mapEquals(
+                LogEntry.fromMap(rows.single).toMap(), expectedLog.toMap())) {
+          throw StateError('The log changed while saving. Please review it.');
+        }
+      }
       final sameIdRows = await txn.query('log_entries', columns: ['id'],
           where: 'id = ?', whereArgs: [normalizedEntry.id]);
       final conflicts =
@@ -631,12 +646,38 @@ class StorageService {
           await _updateCycleGaps(txn);
           saved = saved.copyWith(periodStarted: false);
         } else if (starts.isEmpty && saved.periodStarted) {
-          final period = PeriodEntry(
-              id: PeriodEntry.newId(), startDate: saved.date, source: 'log_entry');
+          shortened = await _splitAt(txn, closePrevious, saved.date);
+          final move = movePrevious;
+          if (move != null) {
+            await _checkPeriod(txn, move);
+            if (move.endDate?.isBefore(saved.date) == true) {
+              throw StateError('Start is after the recorded end.');
+            }
+            await _setStartFlag(txn, move.startDate, false);
+          }
+          final period = move == null
+              ? PeriodEntry(
+                  id: PeriodEntry.newId(),
+                  startDate: saved.date,
+                  source: 'log_entry')
+              : move.copyWith(
+                  startDate: saved.date,
+                  clearActualCycleLength: true,
+                  clearBleedDuration: move.endDate == null,
+                  bleedDurationDays:
+                      move.endDate?.calendarDaysDifference(saved.date) == null
+                          ? null
+                          : move.endDate!.calendarDaysDifference(saved.date) +
+                              1);
+          await _validatePeriod(txn, period);
           addedPeriod = period;
-          await txn.insert('period_history', period.toMap());
+          await txn.insert('period_history', period.toMap(),
+              conflictAlgorithm: ConflictAlgorithm.replace);
           await _updateCycleGaps(txn);
         } else if (starts.isNotEmpty) {
+          if (movePrevious != null || closePrevious != null) {
+            throw StateError('Dates changed. Review your history.');
+          }
           saved = saved.copyWith(periodStarted: true);
         }
       }
@@ -648,7 +689,9 @@ class StorageService {
     if (removedPeriodId != null && removedPeriodDate != null) {
       await _recordPeriodTombstone(removedPeriodId!, _dayKey(removedPeriodDate!));
     } else if (addedPeriod != null) {
-      await _recordPeriodMutation(addedPeriod!);
+      if (shortened != null) await _recordPeriodMutation(shortened!);
+      await _recordPeriodMutation(addedPeriod!,
+          previousStart: movePrevious?.startDate);
     }
   }
 
@@ -689,9 +732,19 @@ class StorageService {
     return maps.isEmpty ? null : LogEntry.fromMap(maps.first);
   }
 
-  static Future<void> deleteLogEntry(String id) async {
-    final rows = await _database.query('log_entries', where: 'id = ?', whereArgs: [id]);
-    await _database.delete('log_entries', where: 'id = ?', whereArgs: [id]);
+  static Future<void> deleteLogEntry(String id, {LogEntry? expected}) async {
+    final rows = await _database.transaction((txn) async {
+      final found =
+          await txn.query('log_entries', where: 'id = ?', whereArgs: [id]);
+      if (expected != null &&
+          (found.length != 1 ||
+              !mapEquals(
+                  LogEntry.fromMap(found.single).toMap(), expected.toMap()))) {
+        throw StateError('This log has changed. Review it before deleting.');
+      }
+      await txn.delete('log_entries', where: 'id = ?', whereArgs: [id]);
+      return found;
+    });
     for (final row in rows) {
       final dk = _rowDayKey(row['date'] as String?);
       if (dk.isNotEmpty) {
@@ -704,6 +757,8 @@ class StorageService {
   static Future<void> clearAllData() async {
     await _bumpStorageGeneration();
     final wipedScope = _activeScope;
+    await pruneRecoveryPoints(wipedScope);
+    if (wipedScope != _activeScope) throw StateError('Profile changed.');
     await _database.transaction((txn) async {
       await txn.execute('DROP TABLE IF EXISTS pending_restore');
       for (final table in ['log_entries', 'period_history', 'luna_memories']) {
@@ -818,8 +873,17 @@ class StorageService {
   }
 
   static Future<void> replaceSnapshotRows(List<PeriodEntry> periods,
-      List<LogEntry> logs, List<LunaMemoryEntry> memories, Map<String, Object> metadata) async {
+      List<LogEntry> logs, List<LunaMemoryEntry> memories, Map<String, Object> metadata,
+      {Future<void> Function(Transaction)? validateBeforeWrite}) async {
+    final generation = storageGeneration;
+    void checkOwner() {
+      if (generation != storageGeneration) {
+        throw StateError('Active profile changed during restore.');
+      }
+    }
     await _database.transaction((txn) async {
+      await validateBeforeWrite?.call(txn);
+      checkOwner();
       final batch = txn.batch();
       for (final table in ['period_history', 'log_entries', 'luna_memories']) {
         batch.delete(table);
@@ -841,7 +905,10 @@ class StorageService {
       await _consolidateDuplicateDailyLogs(txn);
       await _reconcilePeriodStartsInTxn(txn);
       await _alignPendingProfileAnchor(txn);
+      checkOwner();
     });
+    checkOwner();
+    await _bumpStorageGeneration();
     await _finishPendingRestore();
     _cachedMemories = await getMemories(limit: 20, includeMeta: false);
     await invalidateDailyAiCaches();
@@ -913,15 +980,17 @@ class StorageService {
   // Preferences and SQLite cannot share a transaction. Replay the committed
   // metadata on startup if the process stops between the two stores.
   static Future<void> _finishPendingRestore() async {
-    final table = await _database.rawQuery(
+    final owner = activeScope;
+    final db = _database;
+    final table = await db.rawQuery(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='pending_restore'");
     if (table.isEmpty) return;
-    await _alignPendingProfileAnchor(_database);
-    final pending = await _database.query('pending_restore', where: 'id = 1');
+    await _alignPendingProfileAnchor(db);
+    final pending = await db.query('pending_restore', where: 'id = 1');
     if (pending.isEmpty) return;
     final values = jsonDecode(pending.single['metadata'] as String) as Map<String, dynamic>;
     for (final entry in values.entries) {
-      final targetKey = _k(entry.key);
+      final targetKey = _k(entry.key, owner);
       final value = entry.value;
       final bool ok;
       if (value is bool) {
@@ -935,14 +1004,38 @@ class StorageService {
       }
       if (!ok) throw StateError('Could not restore local settings.');
     }
-    await _database.delete('pending_restore', where: 'id = 1');
+    await db.delete('pending_restore', where: 'id = 1');
   }
 
-  static Future<Map<String, List<Map<String, Object?>>>> readSnapshotRows() =>
-      _database.transaction((txn) async => {
-        for (final table in ['period_history', 'log_entries', 'luna_memories'])
-          table: await txn.query(table),
-      });
+  // One database request for both halves of the undo snapshot. Separately
+  // awaited reads can see different edits and double the platform round trips.
+  static Future<({List<PeriodEntry> periods, List<LogEntry> logs})>
+      readTurnRows() async {
+    final batch = _database.batch()
+      ..query('period_history', orderBy: 'start_date DESC')
+      ..query('log_entries', orderBy: 'date DESC');
+    final rows = await batch.apply();
+    return (
+      periods: (rows[0] as List)
+          .cast<Map<String, Object?>>()
+          .map(PeriodEntry.fromMap)
+          .toList(),
+      logs: (rows[1] as List)
+          .cast<Map<String, Object?>>()
+          .map(LogEntry.fromMap)
+          .toList()
+    );
+  }
+
+  static Future<Map<String, List<Map<String, Object?>>>> readSnapshotRows(
+      {Transaction? transaction}) {
+    Future<Map<String, List<Map<String, Object?>>>> read(Transaction txn) async =>
+        {
+          for (final table in ['period_history', 'log_entries', 'luna_memories'])
+            table: await txn.query(table),
+        };
+    return transaction == null ? _database.transaction(read) : read(transaction);
+  }
 
   static bool get onboardingComplete =>
       _prefs?.getBool(_k('onboarding_complete')) ?? false;
@@ -977,11 +1070,13 @@ class StorageService {
 
   // â”€â”€ Daily Prescription Cache â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   static String? getCachedDailyPrescription(String key) {
-    return _prefs?.getString('prescription_$key');
+    return _prefs
+        ?.getString('prescription_${activeScope}_${storageGeneration}_$key');
   }
 
   static Future<void> cacheDailyPrescription(String key, String jsonStr) async {
-    await _prefs?.setString('prescription_$key', jsonStr);
+    await _prefs?.setString(
+        'prescription_${activeScope}_${storageGeneration}_$key', jsonStr);
   }
 
   // â”€â”€ AI API Key & Budget Protection â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -1026,11 +1121,14 @@ class StorageService {
 
   // â”€â”€ Generic AI Response Cache â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   static String? getCachedAiResponse(String cacheKey) {
-    return _prefs?.getString('ai_cache_${_todayKey}_$cacheKey');
+    return _prefs?.getString(
+        'ai_cache_${activeScope}_${storageGeneration}_${_todayKey}_$cacheKey');
   }
 
   static Future<void> cacheAiResponse(String cacheKey, String response) async {
-    await _prefs?.setString('ai_cache_${_todayKey}_$cacheKey', response);
+    await _prefs?.setString(
+        'ai_cache_${activeScope}_${storageGeneration}_${_todayKey}_$cacheKey',
+        response);
   }
 
   // â”€â”€ Chat Session Persistence (Bug 10) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -1185,9 +1283,60 @@ class StorageService {
   }
 
   // ── Period History ────────────────────────────────────────────────────────
+  static Future<void> _checkPeriod(
+      Transaction txn, PeriodEntry expected) async {
+    final rows = await txn
+        .query('period_history', where: 'id = ?', whereArgs: [expected.id]);
+    if (rows.length != 1 ||
+        !mapEquals(
+            PeriodEntry.fromMap(rows.single).toMap(), expected.toMap())) {
+      throw StateError('Period dates changed. Please review them again.');
+    }
+  }
+
+  static Future<PeriodEntry?> _splitAt(
+      Transaction txn, PeriodEntry? previous, DateTime start) async {
+    if (previous == null) return null;
+    await _checkPeriod(txn, previous);
+    if (!start.isAfter(previous.startDate) ||
+        previous.endDate == null ||
+        start.isAfter(previous.endDate!)) {
+      throw StateError('The recorded overlap changed. Review the dates again.');
+    }
+    final shortened = previous.copyWith(
+        endDate: start.addCalendarDays(-1),
+        bleedDurationDays: start.calendarDaysDifference(previous.startDate),
+        isUserSpecifiedDuration: true);
+    await txn.update('period_history', shortened.toMap(),
+        where: 'id = ?', whereArgs: [previous.id]);
+    return shortened;
+  }
+
   /// Explicit corrections may move one record. A conflicting date never replaces another record.
+  static Future<void> _validatePeriod(
+      Transaction txn, PeriodEntry candidate) async {
+    final today = CycleEngine.currentNow().toCalendarDate();
+    final start = candidate.startDate.toCalendarDate();
+    final end = candidate.endDate?.toCalendarDate() ?? start;
+    if (start.isAfter(today) || end.isAfter(today)) {
+      throw StateError('Future dates are for estimates only.');
+    }
+    final rows = await txn
+        .query('period_history', where: 'id <> ?', whereArgs: [candidate.id]);
+    for (final row in rows) {
+      final other = PeriodEntry.fromMap(row);
+      if (!other.startDate.isAfter(end) &&
+          !(other.endDate ?? other.startDate).isBefore(start)) {
+        throw StateError(
+            'This overlaps a recorded period. Review the dates first.');
+      }
+    }
+  }
+
   static Future<void> savePeriodEntry(PeriodEntry entry, {
+    PeriodEntry? closePrevious,
     bool markStart = false, DateTime? previousStart, bool addOnly = false,
+    PeriodEntry? expected,
   }) async {
     final normStart = entry.startDate.toCalendarDate();
     final normEnd = entry.endDate?.toCalendarDate();
@@ -1205,13 +1354,19 @@ class StorageService {
       isUserSpecifiedDuration: entry.isUserSpecifiedDuration,
       actualCycleLength: entry.actualCycleLength,
     );
+    PeriodEntry? shortened;
     var saved = false;
     await _database.transaction((txn) async {
-      final sameDay =
-          await _queryPeriodsForDay(txn, normalized.startDate, excludeId: normalized.id);
+      if (expected != null) await _checkPeriod(txn, expected);
+      final sameDay = await _queryPeriodsForDay(txn, normalized.startDate,
+          excludeId: normalized.id);
       if (sameDay.isNotEmpty) {
         if (addOnly) return;
         throw StateError('A period already starts on this date.');
+      }
+      shortened = await _splitAt(txn, closePrevious, normStart);
+      if (markStart || expected != null) {
+        await _validatePeriod(txn, normalized);
       }
       await txn.insert('period_history', normalized.toMap(),
           conflictAlgorithm: ConflictAlgorithm.replace);
@@ -1225,6 +1380,7 @@ class StorageService {
       }
     });
     if (saved) {
+      if (shortened != null) await _recordPeriodMutation(shortened!);
       await _recordPeriodMutation(normalized, previousStart: previousStart);
     }
   }
@@ -1473,7 +1629,12 @@ class StorageService {
     await recordSettingsMutation();
   }
 
-  static Future<void> setCycleLengthCalibrated() async {
+  static bool get learnedCycle => _prefs?.getBool(_k('cycle_learned')) ?? false;
+  static bool get learnedPeriod =>
+      _prefs?.getBool(_k('period_learned')) ?? false;
+
+  static Future<void> setCycleLengthCalibrated({bool learned = false}) async {
+    await _prefs?.setBool(_k('cycle_learned'), learned);
     await _prefs?.setBool(_k('cycle_length_unknown'), false);
     await recordSettingsMutation();
   }
@@ -1488,7 +1649,8 @@ class StorageService {
     await recordSettingsMutation();
   }
 
-  static Future<void> setPeriodLengthCalibrated() async {
+  static Future<void> setPeriodLengthCalibrated({bool learned = false}) async {
+    await _prefs?.setBool(_k('period_learned'), learned);
     await _prefs?.setBool(_k('period_length_unknown'), false);
     await recordSettingsMutation();
   }
@@ -1550,6 +1712,8 @@ class StorageService {
     final count = _parsePrefInt(_prefs?.get(_k('cycle_refinement_count'))) ?? 0;
     final lastLen = _parsePrefInt(_prefs?.get(_k('last_refined_cycle_length')));
     return {
+      'cycle_learned': learnedCycle ? 1 : 0,
+      'period_learned': learnedPeriod ? 1 : 0,
       'cycle_refinement_count': count,
       if (lastLen != null) 'last_refined_cycle_length': lastLen,
     };
@@ -1578,6 +1742,9 @@ class StorageService {
   ) {
     if (raw == null) return const {};
     final out = <String, Object>{};
+    for (final key in ['cycle_learned', 'period_learned']) {
+      out[key] = raw[key] == 1;
+    }
     if (raw['cycle_refinement_count'] is num) {
       out['cycle_refinement_count'] =
           (raw['cycle_refinement_count'] as num).toInt();
@@ -1929,6 +2096,10 @@ class StorageService {
     await _prefs?.remove(_k('cloud_sync_id'));
   }
 
+  static DateTime? get lastVerifiedBackup => isGoogleVaultEnabled
+      ? DateTime.tryParse(
+          _prefs?.getString(_k('google_vault_last_verified_at')) ?? '')
+      : (getCloudSyncId()?.isNotEmpty == true ? getLastCloudSyncTime() : null);
   static DateTime? getLastCloudSyncTime() {
     final str = _prefs?.getString(_k('last_cloud_sync_time'));
     if (str == null) return null;
@@ -2224,7 +2395,42 @@ class StorageService {
   /// Removes only the specified local account container while leaving other local
   /// accounts and Cloud Vault intact. If deleting the active non-guest container,
   /// cleanly switches back to [guestScope].
+  // Only attribute a legacy recovery file when the payload identifies its
+  // owner. Unattributed files are included in a full device reset only.
+  static Future<void> pruneRecoveryPoints(String scope,
+      {Directory? directory, int keep = 0}) async {
+    if (directory == null) {
+      try {
+        final base = await getApplicationDocumentsDirectory()
+            .timeout(const Duration(seconds: 2));
+        directory = Directory('${base.path}/recovery_points');
+      } catch (_) {
+        if (Platform.isAndroid) rethrow;
+        return;
+      }
+    }
+    if (!await directory.exists()) return;
+    final owned = <File>[];
+    await for (final file in directory.list(followLinks: false)) {
+      if (file is! File ||
+          !RegExp(r'^pre_merge_\d+\.json$').hasMatch(path.basename(file.path))) {
+        continue;
+      }
+      try {
+        final data = jsonDecode(await file.readAsString());
+        if (data is Map && data['account_key'] == scope) owned.add(file);
+      } on FormatException {
+        continue;
+      }
+    }
+    owned.sort((a, b) => b.path.compareTo(a.path));
+    for (final file in owned.skip(keep)) {
+      if (await file.exists()) await file.delete();
+    }
+  }
+
   static Future<void> removeLocalAccountContainer(String targetScope) async {
+    if (targetScope != _activeScope) await pruneRecoveryPoints(targetScope);
     if (targetScope == guestScope) {
       if (_activeScope != guestScope) {
         await _clearScopedPreferencesOnly(guestScope);

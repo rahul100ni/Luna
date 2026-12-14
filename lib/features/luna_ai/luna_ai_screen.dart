@@ -465,6 +465,28 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     if (raw.isNotEmpty) {
       try {
         final messages = raw.map(_ChatMessage.fromMap).toList();
+        final answered = {
+          for (final m in messages)
+            if (!m.isUser) m.turnId
+        };
+        for (int i = messages.length - 1; i >= 0; i--) {
+          final m = messages[i];
+          if (m.isUser &&
+              m.turnId != null &&
+              !answered.contains(m.turnId) &&
+              m.deliveryState == 'failed') {
+            messages.insert(
+                i + 1,
+                _ChatMessage(
+                    text: 'Message interrupted before Luna answered.',
+                    isUser: false,
+                    time: m.time,
+                    turnId: m.turnId,
+                    deliveryState: 'failed',
+                    actionsExecuted: m.actionsExecuted,
+                    errorText: 'Message interrupted before Luna answered.'));
+          }
+        }
         final freshAfter = StorageService.getChatFreshAfter();
         DateTime? pending;
         List<AiActionItem> pendingActions = [];
@@ -486,7 +508,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
         }
         final resumable = ChatHistoryService.getResumablePreview(raw);
         final hasTodayMsgs = messages.any(
-          (m) => ChatHistoryService.localDayKey(m.time) == todayKey,
+          (m) => _messageDay(m, messages) == todayKey,
         );
         final freshStartIdx = freshAfter == null
             ? 0
@@ -496,7 +518,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
             resolvedFreshIdx < messages.length &&
             messages
                 .skip(resolvedFreshIdx)
-                .any((m) => ChatHistoryService.localDayKey(m.time) == todayKey);
+                .any((m) => _messageDay(m, messages) == todayKey);
         final lastDayKey = freshAfter != null
             ? todayKey
             : ((preferTodayWhenResumed && hasTodayMsgs)
@@ -533,6 +555,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     required String startScope,
     required int startGen,
     required _ChatMessage userMsg,
+    bool updateView = true,
     _ChatMessage? assistantMsg,
   }) async {
     if (!_isSameStorageSession(startScope, startGen)) return;
@@ -563,11 +586,12 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     final hasUserTurn = ChatHistoryService.hasGenuineUserTurn(outRaw);
     _isPersistingOwnChat = true;
     try {
-      await StorageService.saveLastChatSession(outRaw, markDirty: hasUserTurn);
+      await StorageService.saveLastChatSession(outRaw,
+          markDirty: hasUserTurn && updateView);
     } finally {
       _isPersistingOwnChat = false;
     }
-    if (mounted && _isSameStorageSession(startScope, startGen)) {
+    if (updateView && mounted && _isSameStorageSession(startScope, startGen)) {
       _chatHistory = list;
     }
   }
@@ -596,6 +620,13 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     return ChatHistoryService.hasGenuineUserTurn(rawList);
   }
 
+  String _messageDay(_ChatMessage m, List<_ChatMessage> messages) {
+    final user = m.isUser || m.turnId == null
+        ? null
+        : messages.where((x) => x.isUser && x.turnId == m.turnId).firstOrNull;
+    return ChatHistoryService.localDayKey(user?.time ?? m.time);
+  }
+
   List<({int globalIndex, _ChatMessage msg})> get _visibleChatItems {
     final todayKey = ChatHistoryService.localDayKey(CycleEngine.currentNow());
     final activeKey = _activeDayKey ?? todayKey;
@@ -604,7 +635,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     for (int i = 0; i < _chatHistory.length; i++) {
       if (i < minIdx) continue;
       final m = _chatHistory[i];
-      if (ChatHistoryService.localDayKey(m.time) == activeKey) {
+      if (_messageDay(m, _chatHistory) == activeKey) {
         items.add((globalIndex: i, msg: m));
       }
     }
@@ -862,6 +893,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
   /// Retries AI generation for the current check-in without duplicating saved
   /// local logs, symptoms, memories, or period records.
   Future<void> _retryCheckInResponse() async {
+    final generation = StorageService.storageGeneration;
     if (_loading) return;
     final profile = ref.read(profileProvider);
     final cycleState = ref.read(cycleStateProvider);
@@ -924,7 +956,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
       );
     }
 
-    if (!mounted) return;
+    if (!mounted || generation != StorageService.storageGeneration) return;
     final latestCycle = ref.read(cycleStateProvider);
     final latestCal = ref.read(currentCalendarDateProvider);
     final isFailedOffline = response.isFallback &&
@@ -1005,8 +1037,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
   }
 
   Future<_TurnStorageSnapshot> _captureTurnStorageSnapshot() async {
-    final periods = await StorageService.getPeriodHistory();
-    final logs = await StorageService.getLogEntries();
+    final (:periods, :logs) = await StorageService.readTurnRows();
     final logsByDayKey = <String, LogEntry>{};
     for (final log in logs) {
       logsByDayKey[_lunaAiDayKey(log.date)] = log;
@@ -1818,13 +1849,13 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     final gapAnalysis = ref.read(cycleGapAnalysisProvider);
     if (profile == null || cycleState == null) return;
 
-    final failedDayKey = ChatHistoryService.localDayKey(failedMsg.time);
+    final failedDayKey = _messageDay(failedMsg, _chatHistory);
     final conversationMessages = <Map<String, String>>[];
     for (int i = _freshConversationStartIndex; i < failedIndex; i++) {
       if (i < 0) continue;
       final m = _chatHistory[i];
       if (i != pairedUserIndex && m.deliveryState == 'failed') continue;
-      if (ChatHistoryService.localDayKey(m.time) != failedDayKey) continue;
+      if (_messageDay(m, _chatHistory) != failedDayKey) continue;
       conversationMessages.add({
         'role': m.isUser ? 'user' : 'assistant',
         'content': m.text,
@@ -2224,7 +2255,12 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
       _chatHistory.add(userMsg);
       _chatLoading = true;
     });
-    _persistChatHistory();
+    await _persistChatHistory();
+    bool currentTurn() =>
+        mounted &&
+        _isSameStorageSession(startScope, startGen) &&
+        sendEpoch == _chatEpoch;
+    if (!currentTurn()) return;
     _awaitingReplyAutoScroll = true;
     _scrollToBottom(force: true);
 
@@ -2233,12 +2269,15 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     await _captureMessageMeta(text);
 
     // Stage A: Deterministic multi-intent, multi-date planning & verified execution.
+    if (!currentTurn()) return;
     final beforeChatTurn = await _captureTurnStorageSnapshot();
+    if (!currentTurn()) return;
     var prePlan = await _orchestrator.planTurn(
       userText: text,
       referenceDate: sessionDate,
       executor: executor,
     );
+    if (!currentTurn()) return;
     prePlan = _enforcePeriodOverwriteConfirmation(
       prePlan,
       referenceDate: sessionDate,
@@ -2248,7 +2287,61 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
       plan: prePlan,
       executor: executor,
     );
+    if (!currentTurn()) return;
     final afterPreChatTurn = await _captureTurnStorageSnapshot();
+    if (!currentTurn()) return;
+    final preLogDayKeys = <String>{
+      for (final e in preReport.appliedEffects)
+        if (!e.isPeriodChange && e.memoryId == null) _lunaAiDayKey(e.date),
+    };
+    final preRollback = await _computeTurnRollback(
+      beforeChatTurn,
+      afterSnapshot: afterPreChatTurn,
+      allowedLogDayKeys: preLogDayKeys,
+      allowedPeriodIds: preReport.appliedEffects.any((e) => e.isPeriodChange)
+          ? null
+          : const <String>{},
+    );
+    // Store a retryable receipt before starting the network round trip. Retry
+    // replaces this same turn and never runs the local action plan again.
+    if (preReport.appliedEffects.isNotEmpty) {
+      if (!currentTurn()) return;
+      final effects = preReport.appliedEffects;
+      final memories =
+          effects.map((e) => e.memoryId).whereType<String>().toList();
+      final log = effects
+          .where((e) => !e.isPeriodChange && e.memoryId == null)
+          .firstOrNull;
+      await _commitTurnToLatestChatStorage(
+        startScope: startScope,
+        startGen: startGen,
+        userMsg: userMsg.copyWith(actionsExecuted: true),
+        updateView: false,
+        assistantMsg: _ChatMessage(
+          text: 'Saved on this phone. Retry to get Luna’s reply.',
+          isUser: false,
+          time: CycleEngine.currentNow(),
+          turnId: turnId,
+          deliveryState: 'sending',
+          actionsExecuted: true,
+          autoLogNote: effects.map((e) => e.summary).toSet().join(' · '),
+          autoLogDate: log?.date,
+          autoLogPreviousEntry: log?.previousEntry,
+          previousPeriodDate: effects
+              .where((e) => e.isPeriodChange)
+              .firstOrNull
+              ?.previousAnchor,
+          memoryIds: memories,
+          memoryId: memories.firstOrNull,
+          pendingActions: preReport.pendingItems,
+          periodRollbackRestore: preRollback.periodRestore,
+          periodRollbackDeleteIds: preRollback.periodDeleteIds,
+          periodRollbackCreated: preRollback.periodCreated,
+          logRollbacks: preRollback.logRollbacks,
+        ),
+      );
+      if (!currentTurn()) return;
+    }
 
     final profile = ref.read(profileProvider);
     final cycleState = ref.read(cycleStateProvider);
@@ -2305,14 +2398,17 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
     var cleanResponse = replyRes.ok
         ? LunaAiOrchestrator.stripControlTagsFromResponse(response)
         : '';
-    final beforePostChatTurn =
-        (replyRes.ok && mounted) ? await _captureTurnStorageSnapshot() : null;
-    final postReport = (replyRes.ok && mounted)
+    _TurnStorageSnapshot? beforePostChatTurn;
+    final postReport = (replyRes.ok && currentTurn() && llmActions.isNotEmpty)
         ? await _orchestrator.mergeAndExecuteLlmSupplement(
             userText: text,
             referenceDate: sessionDate,
             llmActions: llmActions,
             priorReport: preReport,
+            beforeExecute: () async {
+              beforePostChatTurn = await _captureTurnStorageSnapshot();
+              return currentTurn();
+            },
             executor: executor,
           )
         : null;
@@ -2334,18 +2430,6 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
       ...?postReport?.pendingItems,
     ];
 
-    final preLogDayKeys = <String>{
-      for (final e in preReport.appliedEffects)
-        if (!e.isPeriodChange && e.memoryId == null) _lunaAiDayKey(e.date),
-    };
-    final preRollback = await _computeTurnRollback(
-      beforeChatTurn,
-      afterSnapshot: afterPreChatTurn,
-      allowedLogDayKeys: preLogDayKeys,
-      allowedPeriodIds: preReport.appliedEffects.any((e) => e.isPeriodChange)
-          ? null
-          : const <String>{},
-    );
     final postEffects = postReport?.appliedEffects ?? const <AiAppliedLogEffect>[];
     final chatTurnRollback = (postEffects.isNotEmpty &&
             beforePostChatTurn != null &&
@@ -2353,7 +2437,7 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
         ? _mergeTurnRollbacks(
             preRollback,
             await _computeTurnRollback(
-              beforePostChatTurn,
+              beforePostChatTurn!,
               afterSnapshot: afterPostChatTurn,
               allowedLogDayKeys: <String>{
                 for (final e in postEffects)
@@ -5528,13 +5612,13 @@ class _LunaAiScreenState extends ConsumerState<LunaAiScreen>
                     paragraphSpacing: 10,
                   ),
           ),
-          if (!isFailed && msg.autoLogNote != null) ...[
+          if (msg.autoLogNote != null) ...[
             _buildChatLogBadge(msg, messageIndex, colors),
           ],
           if (!isFailed && msg.pendingPeriodDate != null) ...[
             _buildPeriodDateConfirmationCard(msg, messageIndex, colors),
           ],
-          if (!isFailed && msg.pendingActions.isNotEmpty) ...[
+          if (msg.pendingActions.isNotEmpty) ...[
             _buildPendingActionsCard(msg, messageIndex, colors),
           ],
         ],

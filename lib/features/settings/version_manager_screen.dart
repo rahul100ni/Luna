@@ -33,15 +33,34 @@ class VersionManagerScreen extends StatefulWidget {
   // its own ABI to keep the Android version code unchanged on rollback.
   static String apkUrlForAbi(String url, Abi abi) {
     const base = 'https://github.com/rahul100ni/Luna/releases/download/';
-    const releases = {'stable-1.2.24': 'v1.2.24', 'v1.2.24.1': 'v1.2.24.1'};
-    for (final tag in releases.entries) {
-      final dir = '$base${tag.key}/';
-      if (url != '${dir}Luna-${tag.value}.apk' &&
-          url != '${dir}Luna-arm64-v8a.apk') {
-        continue;
-      }
-      if (abi == Abi.androidX64) return '${dir}Luna-x86_64.apk';
-      if (abi == Abi.androidArm) return '${dir}Luna-armeabi-v7a.apk';
+    if (!url.startsWith(base)) return url;
+    final parts = url.substring(base.length).split('/');
+    if (parts.length != 2) return url;
+    final version = RegExp(r'^(?:stable-|v)(\d+\.\d+\.\d+(?:\.\d+)?)$')
+        .firstMatch(parts.first)
+        ?.group(1);
+    if (version == null ||
+        !{
+          'Luna-v$version.apk',
+          'Luna-arm64-v8a.apk',
+          'Luna-armeabi-v7a.apk',
+          'Luna-x86_64.apk'
+        }.contains(parts.last)) {
+      return url;
+    }
+    final v = version.split('.').map(int.parse).toList();
+    if (v[0] < 1 || (v[0] == 1 && (v[1] < 2 || (v[1] == 2 && v[2] < 24)))) {
+      return url;
+    }
+    final split = switch (abi) {
+      Abi.androidX64 => 'x86_64',
+      Abi.androidArm => 'armeabi-v7a',
+      Abi.androidArm64 => 'arm64-v8a',
+      _ => null,
+    };
+    if (split != null &&
+        !(abi == Abi.androidArm64 && parts.last == 'Luna-v$version.apk')) {
+      return '$base${parts.first}/Luna-$split.apk';
     }
     return url;
   }

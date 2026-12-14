@@ -621,6 +621,12 @@ void main() {
       await _settle(tester, steps: 4);
 
       await tester.tap(find.text('Wipe Device Only'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.text('Erase this device?'), findsOneWidget);
+      await tester.tap(find.text('Erase device'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
       for (var i = 0;
           i < 100 && find.text('ONBOARDING_ROUTE').evaluate().isEmpty;
           i++) {

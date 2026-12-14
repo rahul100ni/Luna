@@ -702,6 +702,8 @@ class GoogleVaultService {
 
     await VaultMergePlanner.commitSnapshotToActiveContainer(
       chosen,
+      expectedGeneration: generation,
+      expectedRevision: currentLocal.revision,
       markDirty: true,
       createRecoveryPoint: true,
       recoveryDirOverride: recoveryDirOverride,
@@ -860,7 +862,14 @@ class GoogleVaultService {
           );
         }
 
-        final etag = getRes.headers['etag'];
+        final vacant = getRes.statusCode == 404 || getRes.body.trim() == 'null';
+        final etag = vacant ? 'null_etag' : getRes.headers['etag'];
+        if (etag == null || etag.trim().isEmpty) {
+          const reason = 'Backup pending. Could not verify the cloud revision.';
+          await _setSyncState(VaultSyncStatus.waitingToSync,
+              email: session.email, detailMessage: reason);
+          return const SyncResult(success: false, message: reason);
+        }
         VaultSnapshotData? remoteSnap;
         if (getRes.statusCode >= 200 &&
             getRes.statusCode < 300 &&
@@ -888,7 +897,6 @@ class GoogleVaultService {
         var mergedRemote = false;
         final skipPlannerForReviewedEtag = hasReviewedResolution &&
             reviewedRemoteEtag != null &&
-            etag != null &&
             etag == reviewedRemoteEtag;
         if (remoteSnap != null && !skipPlannerForReviewedEtag) {
           final baselineSnap = _loadBaselineSnapshot();
@@ -940,7 +948,7 @@ class GoogleVaultService {
                 _vaultUrl(session.uid, token),
                 headers: {
                   'Content-Type': 'application/json',
-                  if (etag != null && etag.isNotEmpty) 'If-Match': etag,
+                  'If-Match': etag,
                 },
                 body: jsonEncode(payload),
               )
@@ -1005,6 +1013,8 @@ class GoogleVaultService {
         if (mergedRemote) {
           await VaultMergePlanner.commitSnapshotToActiveContainer(
             uploadSnap,
+            expectedGeneration: StorageService.storageGeneration,
+            expectedRevision: postSnap.revision,
             markDirty: false,
             createRecoveryPoint: false,
           );
@@ -1145,6 +1155,12 @@ class GoogleVaultService {
       );
     }
 
+    if (destPreview.hasData && (destPreview.etag?.trim().isEmpty ?? true)) {
+      return const AccountTransferResult(
+          success: false,
+          message:
+              'Could not verify the destination revision. Please try again.');
+    }
     VaultSnapshotData finalPayloadSnap = sourceData;
     if (destPreview.hasData && destPreview.snapshot != null) {
       final plan = VaultMergePlanner.plan(
@@ -1183,8 +1199,7 @@ class GoogleVaultService {
             _vaultUrl(destinationSession.uid, token),
             headers: {
               'Content-Type': 'application/json',
-              if (destPreview.etag != null && destPreview.etag!.isNotEmpty)
-                'If-Match': destPreview.etag!,
+              'If-Match': destPreview.hasData ? destPreview.etag! : 'null_etag',
             },
             body: jsonEncode(uploadBody),
           )

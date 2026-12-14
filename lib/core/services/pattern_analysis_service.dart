@@ -335,19 +335,23 @@ class PatternAnalysisService {
             .toList()
           ..sort();
         final crampCycles = countObservedCycles(crampLogEntries);
-        final crampDayLabel = crampDays.isEmpty
-            ? 'early bleeding'
-            : (crampDays.length == 1
-                ? 'Day ${crampDays.first}'
-                : 'Days ${crampDays.first}-${crampDays.last}');
+        final crampDayLabel = crampDays.length == 1
+            ? 'Day ${crampDays.single}'
+            : crampDays.last - crampDays.first + 1 == crampDays.length
+                ? 'Days ${crampDays.first}-${crampDays.last}'
+                : 'Days ${crampDays.join(", ")}';
         patterns.add(DiscoveredPattern(
           id: 'cramp_velocity',
-          title: 'Early-Bleed Prostaglandin Spike',
+          title: 'Cramping during bleeding',
           category: 'Symptoms',
           emoji: '🩸',
-          description: 'Uterine cramping clusters during $crampDayLabel of bleeding.',
-          clinicalInsight: 'Uterine contractions driven by PGF2-alpha prostaglandins peak early in bleeding. Early warmth and magnesium glycinate can help ease cramping.',
-          confidence: crampCycles >= 2 && menstrualLogs.length >= 5 ? 'Confirmed' : 'Emerging',
+          description:
+              'Uterine cramping clusters during $crampDayLabel of bleeding.',
+          clinicalInsight:
+              'These are the days you logged moderate or severe cramps. Does that match what you remember?',
+          confidence: crampCycles >= 2 && menstrualLogs.length >= 5
+              ? 'Confirmed'
+              : 'Emerging',
           cycleDays: crampDays,
           associatedPhase: CyclePhase.menstrual,
         ));
@@ -360,15 +364,24 @@ class PatternAnalysisService {
       final lutealCravingLogs = lutealCravingEntries.length;
       if (totalLogs >= 10 && lutealCravingLogs >= 2) {
         final cravingCycles = countObservedCycles(lutealCravingEntries);
+        final observed = lutealCravingEntries
+            .map((e) => logCycleDay[e.id])
+            .whereType<int>()
+            .toSet()
+            .toList()
+          ..sort();
+        final days = observed.length == 1
+            ? 'day ${observed.single}'
+            : 'days ${observed.join(", ")}';
         patterns.add(DiscoveredPattern(
           id: 'magnesium_sugar_craving',
-          title: 'Luteal Micronutrient Craving Signal',
+          title: 'Cravings across your cycle',
           category: 'Nutrition',
           emoji: '🍫',
-          description: 'Carbohydrate and chocolate cravings consistently emerge 24-72 hours prior to your period.',
-          clinicalInsight: 'Metabolic demand rises ~150-300 kcal/day in late luteal while cellular magnesium drops. Your cravings are intelligent biological signals for calories and magnesium.',
+          description: 'You logged cravings on cycle $days.',
+          clinicalInsight: 'Have you noticed that timing in other cycles too?',
           confidence: cravingCycles >= 2 && lutealCravingLogs >= 4 ? 'Confirmed' : 'Emerging',
-          cycleDays: [cycleLength - 3, cycleLength - 2, cycleLength - 1],
+          cycleDays: observed,
           associatedPhase: CyclePhase.lateLuteal,
         ));
       }

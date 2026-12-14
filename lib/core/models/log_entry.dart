@@ -163,6 +163,36 @@ class LogEntry {
             map['periodStarted'] == '1',
       );
 
+  /// Rebase edits on a common observation. Null is a deliberate clear.
+  static LogEntry mergeEdits(
+      LogEntry base, LogEntry local, LogEntry other, List<String> conflicts) {
+    T pick<T>(String name, T old, T left, T right) {
+      if (left == old) return right;
+      if (right != old && left != right) conflicts.add(name);
+      return left;
+    }
+
+    final removed = {...base.symptoms}..removeAll(local.symptoms);
+    removed.addAll(base.symptoms.where((s) => !other.symptoms.contains(s)));
+    return LogEntry(
+      id: local.id,
+      date: local.date,
+      periodStarted: pick('period start', base.periodStarted,
+          local.periodStarted, other.periodStarted),
+      flow: pick('flow', base.flow, local.flow, other.flow),
+      mood: pick('mood', base.mood, local.mood, other.mood),
+      energyLevel: pick(
+          'energy', base.energyLevel, local.energyLevel, other.energyLevel),
+      cramps: pick('cramps', base.cramps, local.cramps, other.cramps),
+      sleepQuality: pick(
+          'sleep', base.sleepQuality, local.sleepQuality, other.sleepQuality),
+      notes: pick('notes', base.notes, local.notes, other.notes),
+      symptoms: canonicalizeSymptoms(({...local.symptoms, ...other.symptoms}
+            ..removeAll(removed))
+          .toList()),
+    );
+  }
+
   LogEntry copyWith({
     String? id,
     DateTime? date,
