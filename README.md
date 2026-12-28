@@ -1,23 +1,33 @@
 <img src=".github/assets/luna.svg" alt="Luna" width="100%">
 
-**Luna is a free period tracker and cycle companion for Android.** Record a date, check in about how you feel, or look back over several months. You can start without an account and keep logging offline.
+**Luna is a free period tracker and cycle companion for Android.** Its colors change with your cycle. Log as much or as little as you want, even offline or without an account.
 
 **[Download Luna](https://github.com/rahul100ni/Luna/releases/latest)** · [Choose an APK](#install-on-android) · [Privacy](PRIVACY.md) · [Build from source](SETUP.md) · [Changes](CHANGELOG.md)
 
 > **Before you start** · Your diary is stored on your phone. Google Vault is optional. Even without signing in, Home can send personal context to DeepSeek to prepare a daily note. [See what can leave your phone](PRIVACY.md#when-luna-connects).
 
-## A day in Luna
+## Your cycle in color
+
+Rose during your period, green in the follicular phase, gold around estimated ovulation, then apricot and lavender. The palette follows you across screens while the controls stay in place.
+
+<img src=".github/assets/inside-luna.png" width="100%" alt="Luna on three different days. A green follicular check-in, rose menstrual Home and lavender late luteal Calendar.">
+
+<details>
+<summary><strong>See Home through all five phases</strong></summary>
 
 <p align="center">
-  <a href="docs/screens/today.png"><img src="docs/screens/today.png" width="23%" alt="Home on cycle day 20 with a Daily Dispatch and shortcuts to chat and logging"></a>
-  <a href="docs/screens/logging.png"><img src="docs/screens/logging.png" width="23%" alt="Check-in with mood, energy, symptoms and optional period dates"></a>
-  <a href="docs/screens/dates.png"><img src="docs/screens/dates.png" width="23%" alt="December calendar with period dates and an estimated phase for the selected day"></a>
-  <a href="docs/screens/patterns.png"><img src="docs/screens/patterns.png" width="23%" alt="Insights comparing a saved cycle length with the recent average"></a>
+  <img src="docs/screens/menstrual.png" width="258" alt="Menstrual, rose. Day 4 in this example.">
+  <img src="docs/screens/follicular.png" width="258" alt="Follicular, green. Day 9 in this example.">
+  <img src="docs/screens/ovulation.png" width="258" alt="Ovulation, gold. Day 16 in this example.">
+  <img src="docs/screens/early-luteal.png" width="258" alt="Early luteal, apricot. Day 20 in this example.">
+  <img src="docs/screens/late-luteal.png" width="258" alt="Late luteal, labeled PMS Phase in lavender. Day 28 in this example.">
 </p>
 
-[Home](docs/screens/today.png) · [Log](docs/screens/logging.png) · [Calendar](docs/screens/dates.png) · [Insights](docs/screens/patterns.png)
+The phase is also named on Home. Without a cycle start, or while the estimate is still uncertain, Luna uses a neutral periwinkle palette. These screen excerpts show a fictional profile on different days in Android v1.2.24.2. Your dates can differ.
 
-*Full-size screens from v1.2.24.2 with fictional entries.*
+</details>
+
+## What you can do
 
 Some months you remember the first day of your period and little else. Other months you want to know whether the headaches you wrote down keep turning up together. Both are good reasons to keep a diary.
 
